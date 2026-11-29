@@ -255,6 +255,13 @@ pub struct ToolApprovalRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpVaultOverrideRecord {
+    pub server_id: String,
+    pub enabled: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSessionRecord {
     pub id: String,
     pub title: String,
@@ -614,6 +621,108 @@ impl GlobalDb {
                 updated_at,
             ],
         )?;
+        Ok(())
+    }
+
+    /// Fetch a single global MCP server definition by ID.
+    pub fn get_mcp_server(&self, id: &str) -> Result<Option<McpServerRecord>, IndexError> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT id, name, transport, enabled, command, args_json, env_json,
+                    url, headers_json, auth_type, oauth_client_id, created_at, updated_at
+             FROM mcp_servers
+             WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(McpServerRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    transport: row.get(2)?,
+                    enabled: row.get::<_, i64>(3)? != 0,
+                    command: row.get(4)?,
+                    args_json: row.get(5)?,
+                    env_json: row.get(6)?,
+                    url: row.get(7)?,
+                    headers_json: row.get(8)?,
+                    auth_type: row.get(9)?,
+                    oauth_client_id: row.get(10)?,
+                    created_at: row.get(11)?,
+                    updated_at: row.get(12)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(IndexError::from)
+    }
+
+    /// Replace all global MCP server definitions atomically inside a transaction.
+    pub fn replace_mcp_servers(&self, servers: &[McpServerRecord]) -> Result<(), IndexError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let ts = now_ms();
+
+        let keep_ids: HashSet<&str> = servers.iter().map(|s| s.id.as_str()).collect();
+        let existing_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM mcp_servers")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        for old_id in existing_ids {
+            if !keep_ids.contains(old_id.as_str()) {
+                tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![old_id])?;
+            }
+        }
+
+        for server in servers {
+            let created_at = if server.created_at > 0 {
+                server.created_at
+            } else {
+                ts
+            };
+            let updated_at = if server.updated_at > 0 {
+                server.updated_at
+            } else {
+                ts
+            };
+            tx.execute(
+                "INSERT INTO mcp_servers (
+                    id, name, transport, enabled, command, args_json, env_json,
+                    url, headers_json, auth_type, oauth_client_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   transport = excluded.transport,
+                   enabled = excluded.enabled,
+                   command = excluded.command,
+                   args_json = excluded.args_json,
+                   env_json = excluded.env_json,
+                   url = excluded.url,
+                   headers_json = excluded.headers_json,
+                   auth_type = excluded.auth_type,
+                   oauth_client_id = excluded.oauth_client_id,
+                   updated_at = excluded.updated_at",
+                params![
+                    server.id,
+                    server.name,
+                    server.transport,
+                    i64::from(server.enabled),
+                    server.command,
+                    server.args_json,
+                    server.env_json,
+                    server.url,
+                    server.headers_json,
+                    server.auth_type,
+                    server.oauth_client_id,
+                    created_at,
+                    updated_at,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -1775,6 +1884,86 @@ impl VaultDb {
             },
         )
         .map_err(IndexError::from)
+    }
+
+    /// List all per-vault MCP server enable/disable overrides (`mcp_vault_overrides`).
+    pub fn get_mcp_vault_overrides(&self) -> Result<Vec<McpVaultOverrideRecord>, IndexError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT server_id, enabled, updated_at
+             FROM mcp_vault_overrides
+             ORDER BY server_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(McpVaultOverrideRecord {
+                    server_id: row.get(0)?,
+                    enabled: row.get::<_, i64>(1)? != 0,
+                    updated_at: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Return a map of `server_id -> enabled` overrides for the active Vault.
+    pub fn get_mcp_vault_overrides_map(&self) -> Result<HashMap<String, bool>, IndexError> {
+        Ok(self
+            .get_mcp_vault_overrides()?
+            .into_iter()
+            .map(|r| (r.server_id, r.enabled))
+            .collect())
+    }
+
+    /// Return the active Vault's explicit enable override for `server_id`, if configured.
+    pub fn get_mcp_vault_override(&self, server_id: &str) -> Result<Option<bool>, IndexError> {
+        let clean = server_id.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT enabled FROM mcp_vault_overrides WHERE server_id = ?1",
+            params![clean],
+            |row| Ok(row.get::<_, i64>(0)? != 0),
+        )
+        .optional()
+        .map_err(IndexError::from)
+    }
+
+    /// Persist (or remove when `enabled` is `None`) a per-vault MCP enable override.
+    pub fn set_mcp_vault_override(
+        &self,
+        server_id: &str,
+        enabled: Option<bool>,
+    ) -> Result<(), IndexError> {
+        let clean = server_id.trim();
+        if clean.is_empty() {
+            return Err(IndexError::Vault(VaultError::InvalidPath(
+                "server_id must not be empty".to_string(),
+            )));
+        }
+        let conn = self.lock_conn();
+        match enabled {
+            Some(flag) => {
+                let ts = now_ms();
+                conn.execute(
+                    "INSERT INTO mcp_vault_overrides (server_id, enabled, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(server_id) DO UPDATE SET
+                       enabled = excluded.enabled,
+                       updated_at = excluded.updated_at",
+                    params![clean, i64::from(flag), ts],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM mcp_vault_overrides WHERE server_id = ?1",
+                    params![clean],
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

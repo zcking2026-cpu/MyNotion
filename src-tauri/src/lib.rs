@@ -2,6 +2,7 @@ pub mod ai;
 pub mod app_paths;
 pub mod index;
 pub mod llm;
+pub mod mcp;
 pub mod secrets;
 pub mod vault;
 
@@ -9,6 +10,7 @@ use ai::SnapshotStore;
 use app_paths::AppPaths;
 use index::{GlobalDb, IndexError, VaultDb};
 use llm::StreamRegistry;
+use mcp::McpManager;
 use secrets::SecretStore;
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
@@ -32,13 +34,13 @@ pub struct ActiveVault {
 }
 
 /// Shared application state managed by Tauri.
-/// Subsequent tasks extend this with MCP managers.
 pub struct AppState {
     pub app_paths: AppPaths,
     pub global_db: GlobalDb,
     pub secrets: SecretStore,
     pub llm_streams: StreamRegistry,
     pub ai_snapshots: SnapshotStore,
+    pub mcp: McpManager,
     pub active_vault: Mutex<Option<ActiveVault>>,
     pub self_writes: Arc<SelfWriteTracker>,
 }
@@ -49,12 +51,14 @@ impl AppState {
         let global_dir = app_paths.ensure_global_dir()?;
         let global_db = GlobalDb::open(&global_dir.join("global.sqlite"))?;
         let secrets = SecretStore::for_global_dir(&global_dir);
+        let mcp = McpManager::new(global_db.clone(), secrets.clone());
         Ok(Self {
             app_paths,
             global_db,
             secrets,
             llm_streams: StreamRegistry::default(),
             ai_snapshots: SnapshotStore::default(),
+            mcp,
             active_vault: Mutex::new(None),
             self_writes: Arc::new(SelfWriteTracker::default()),
         })
@@ -80,13 +84,17 @@ pub mod commands {
     use crate::app_paths::{sha256_hex, AppPaths};
     use crate::index::{
         ApprovalPolicy, BacklinkHit, ChatMessageRecord, ChatSessionRecord, DatabaseQuery,
-        DatabaseRow, DatabaseViewSchema, LlmProviderRecord, RecentVault, SearchHit, SearchQuery,
-        TaskFilter, TaskItem, ToolApprovalRecord, VaultDb,
+        DatabaseRow, DatabaseViewSchema, LlmProviderRecord, McpVaultOverrideRecord, RecentVault,
+        SearchHit, SearchQuery, TaskFilter, TaskItem, ToolApprovalRecord, VaultDb,
     };
     use crate::llm::{
         delete_llm_provider_impl, list_llm_providers_impl, llm_abort_stream_impl,
         llm_stream_chat_impl, llm_test_connection_impl, save_llm_provider_impl, LlmChatRequest,
         LlmConnectionTestResult, LlmError, LlmStreamEvent, SaveLlmProviderInput,
+    };
+    use crate::mcp::{
+        export_mcp_servers_json, McpCapabilitiesSnapshot, McpGetPromptResult,
+        McpReadResourceResult, McpServerStatusInfo, McpToolCallResult,
     };
     use crate::vault::{
         apply_move_plan, extract_note_meta, fetch_bookmark_metadata as fetch_bookmark_impl,
@@ -613,6 +621,232 @@ pub mod commands {
             .map_err(|err| err.to_string())
     }
 
+    /// Export global MCP server definitions as `{ "mcpServers": { ... } }` JSON with
+    /// `${secret:...}` placeholders (never plaintext secrets).
+    #[tauri::command]
+    pub fn mcp_get_config_json(state: State<'_, AppState>) -> Result<String, String> {
+        let servers = state
+            .global_db
+            .list_mcp_servers()
+            .map_err(|err| err.to_string())?;
+        Ok(export_mcp_servers_json(&servers))
+    }
+
+    /// Import and persist `{ "mcpServers": { ... } }` JSON, extracting sensitive header/env
+    /// values into `SecretStore` as `${secret:...}` placeholders.
+    #[tauri::command]
+    pub async fn mcp_save_config_json(
+        raw_json: String,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<McpServerStatusInfo>, String> {
+        let overrides = active_vault_overrides_map(&state);
+        state
+            .mcp
+            .save_config_json(&raw_json, &overrides)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    /// List all global MCP servers with sanitized config, runtime status, and active vault overrides.
+    #[tauri::command]
+    pub fn mcp_list_servers(state: State<'_, AppState>) -> Result<Vec<McpServerStatusInfo>, String> {
+        let overrides = active_vault_overrides_map(&state);
+        state
+            .mcp
+            .list_status(&overrides)
+            .map_err(|err| err.to_string())
+    }
+
+    /// List per-vault MCP server enable/disable overrides for the active Vault.
+    #[tauri::command]
+    pub fn mcp_get_vault_overrides(
+        state: State<'_, AppState>,
+    ) -> Result<Vec<McpVaultOverrideRecord>, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.get_mcp_vault_overrides().map_err(|err| err.to_string())
+    }
+
+    /// Set (or clear when `enabled` is `null`) a per-vault enable/disable override for `server_id`.
+    #[tauri::command]
+    pub fn mcp_set_vault_override(
+        server_id: String,
+        enabled: Option<bool>,
+        state: State<'_, AppState>,
+    ) -> Result<(), String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.set_mcp_vault_override(&server_id, enabled)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Connect (or reconnect) a configured MCP server and refresh its discovered capabilities.
+    #[tauri::command]
+    pub async fn mcp_connect(
+        server_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<McpServerStatusInfo, String> {
+        state
+            .mcp
+            .connect_server(&server_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        find_server_status(&state, &server_id)
+    }
+
+    /// Disconnect an active MCP server connection and terminate any stdio child process.
+    #[tauri::command]
+    pub async fn mcp_disconnect(
+        server_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<McpServerStatusInfo, String> {
+        state
+            .mcp
+            .disconnect_server(&server_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        find_server_status(&state, &server_id)
+    }
+
+    /// Run OAuth 2.1 browser authorization + PKCE exchange for `server_id`, then connect it.
+    #[tauri::command]
+    pub async fn mcp_oauth_login(
+        server_id: String,
+        app: AppHandle,
+        state: State<'_, AppState>,
+    ) -> Result<McpServerStatusInfo, String> {
+        state
+            .mcp
+            .start_oauth_login(&server_id, &app)
+            .await
+            .map_err(|err| err.to_string())?;
+        if state
+            .global_db
+            .get_mcp_server(&server_id)
+            .map_err(|err| err.to_string())?
+            .is_some_and(|s| s.enabled)
+        {
+            state
+                .mcp
+                .connect_server(&server_id)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        find_server_status(&state, &server_id)
+    }
+
+    /// Remove stored OAuth tokens for `server_id` and disconnect its active session.
+    #[tauri::command]
+    pub async fn mcp_oauth_logout(
+        server_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<McpServerStatusInfo, String> {
+        state
+            .mcp
+            .logout_oauth(&server_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        find_server_status(&state, &server_id)
+    }
+
+    /// List discovered tools, resources, resource templates, and prompts across connected MCP servers.
+    #[tauri::command]
+    pub fn mcp_list_capabilities(
+        only_vault_enabled: Option<bool>,
+        state: State<'_, AppState>,
+    ) -> Result<McpCapabilitiesSnapshot, String> {
+        if only_vault_enabled.unwrap_or(false) {
+            let overrides = active_vault_overrides_map(&state);
+            Ok(state.mcp.list_capabilities(Some(&overrides)))
+        } else {
+            Ok(state.mcp.list_capabilities(None))
+        }
+    }
+
+    /// Execute a tool on a connected MCP server.
+    #[tauri::command]
+    pub async fn mcp_call_tool(
+        server_id: String,
+        tool_name: String,
+        args: serde_json::Value,
+        state: State<'_, AppState>,
+    ) -> Result<McpToolCallResult, String> {
+        ensure_server_enabled_in_active_vault(&state, &server_id)?;
+        state
+            .mcp
+            .call_tool(&server_id, &tool_name, args)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    /// Read a resource URI from a connected MCP server.
+    #[tauri::command]
+    pub async fn mcp_read_resource(
+        server_id: String,
+        uri: String,
+        state: State<'_, AppState>,
+    ) -> Result<McpReadResourceResult, String> {
+        ensure_server_enabled_in_active_vault(&state, &server_id)?;
+        state
+            .mcp
+            .read_resource(&server_id, &uri)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    /// Hydrate a prompt template from a connected MCP server.
+    #[tauri::command]
+    pub async fn mcp_get_prompt(
+        server_id: String,
+        name: String,
+        args: Option<HashMap<String, String>>,
+        state: State<'_, AppState>,
+    ) -> Result<McpGetPromptResult, String> {
+        ensure_server_enabled_in_active_vault(&state, &server_id)?;
+        state
+            .mcp
+            .get_prompt(&server_id, &name, args)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    fn active_vault_overrides_map(state: &AppState) -> HashMap<String, bool> {
+        let Ok(db) = active_db(state) else {
+            return HashMap::new();
+        };
+        db.get_mcp_vault_overrides_map().unwrap_or_default()
+    }
+
+    fn find_server_status(state: &AppState, server_id: &str) -> Result<McpServerStatusInfo, String> {
+        let overrides = active_vault_overrides_map(state);
+        state
+            .mcp
+            .list_status(&overrides)
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| format!("MCP server '{server_id}' not found"))
+    }
+
+    fn ensure_server_enabled_in_active_vault(
+        state: &AppState,
+        server_id: &str,
+    ) -> Result<(), String> {
+        let srv = state
+            .global_db
+            .get_mcp_server(server_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("MCP server '{server_id}' not found"))?;
+        let vault_override = active_db(state)
+            .ok()
+            .and_then(|db| db.get_mcp_vault_override(server_id).ok().flatten());
+        let effective = vault_override.unwrap_or(srv.enabled);
+        if !effective {
+            return Err(format!(
+                "MCP server '{server_id}' is disabled in the active Vault"
+            ));
+        }
+        Ok(())
+    }
+
     fn active_fs(state: &AppState) -> Result<VaultFs, VaultError> {
         let guard = state
             .active_vault
@@ -809,7 +1043,10 @@ pub use commands::{
     fetch_bookmark_metadata, get_backlinks, get_fold_state, get_folder_view_schema,
     get_global_setting, get_recent_vaults, get_tool_approval_policy, list_llm_providers,
     list_tool_approval_policies, list_vault_tool_definitions, list_vault_tree, llm_abort_stream,
-    llm_stream_chat, llm_test_connection, open_vault, patch_note_frontmatter, plan_move_note,
+    llm_stream_chat, llm_test_connection, mcp_call_tool, mcp_connect, mcp_disconnect,
+    mcp_get_config_json, mcp_get_prompt, mcp_get_vault_overrides, mcp_list_capabilities,
+    mcp_list_servers, mcp_oauth_login, mcp_oauth_logout, mcp_read_resource, mcp_save_config_json,
+    mcp_set_vault_override, open_vault, patch_note_frontmatter, plan_move_note,
     query_database_notes, read_note_file, revert_ai_snapshot, save_folder_view_schema,
     save_llm_provider, save_vault_asset, search_notes, set_fold_state, set_global_setting,
     set_tool_approval_policy, write_note_file, AppHealthInfo, VaultInfo,
@@ -867,6 +1104,19 @@ pub fn run() {
             commands::chat_list_messages,
             commands::chat_append_message,
             commands::chat_update_message,
+            commands::mcp_get_config_json,
+            commands::mcp_save_config_json,
+            commands::mcp_list_servers,
+            commands::mcp_get_vault_overrides,
+            commands::mcp_set_vault_override,
+            commands::mcp_connect,
+            commands::mcp_disconnect,
+            commands::mcp_oauth_login,
+            commands::mcp_oauth_logout,
+            commands::mcp_list_capabilities,
+            commands::mcp_call_tool,
+            commands::mcp_read_resource,
+            commands::mcp_get_prompt,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MyNotion application");
@@ -875,6 +1125,7 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
             state.llm_streams.cancel_all();
+            state.mcp.shutdown_sync();
         }
     });
 }
@@ -884,6 +1135,7 @@ mod tests {
     use super::*;
     use crate::vault::mover::plan_move_or_rename;
     use crate::vault::VaultWatchEvent;
+    use std::collections::HashMap;
 
     #[test]
     fn test_app_health_reports_version() {
@@ -1020,5 +1272,70 @@ mod tests {
 
         let on_disk = fs.read_note("work/task.md").unwrap();
         assert!(on_disk.content.ends_with("```ts\nconst status = \"unchanged\";\n```\n"));
+    }
+
+    #[test]
+    fn test_app_state_mcp_vault_override_isolation_and_sync_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_a_dir = tmp.path().join("vault_a");
+        let vault_b_dir = tmp.path().join("vault_b");
+        let app_dir = tmp.path().join("appdata");
+        std::fs::create_dir_all(&vault_a_dir).unwrap();
+        std::fs::create_dir_all(&vault_b_dir).unwrap();
+
+        let state = AppState::new(AppPaths::new(app_dir));
+        let fs_a = VaultFs::open(vault_a_dir).unwrap();
+        let db_a = VaultDb::open(&state.app_paths.ensure_vault_dir(fs_a.root()).unwrap().join("index.sqlite")).unwrap();
+        let fs_b = VaultFs::open(vault_b_dir).unwrap();
+        let db_b = VaultDb::open(&state.app_paths.ensure_vault_dir(fs_b.root()).unwrap().join("index.sqlite")).unwrap();
+
+        let raw_cfg = r#"{
+            "mcpServers": {
+                "demo": {
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": { "Authorization": "Bearer top_secret" }
+                }
+            }
+        }"#;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let status = state
+                .mcp
+                .save_config_json(raw_cfg, &HashMap::new())
+                .await
+                .unwrap();
+            assert_eq!(status.len(), 1);
+            assert!(status[0].headers["Authorization"].starts_with("${secret:"));
+        });
+
+        // Disable in Vault A, leave default in Vault B
+        db_a.set_mcp_vault_override("demo", Some(false)).unwrap();
+        assert_eq!(db_a.get_mcp_vault_override("demo").unwrap(), Some(false));
+        assert_eq!(db_b.get_mcp_vault_override("demo").unwrap(), None);
+
+        let status_a = state
+            .mcp
+            .list_status(&db_a.get_mcp_vault_overrides_map().unwrap())
+            .unwrap();
+        assert_eq!(status_a[0].vault_enabled, Some(false));
+        assert!(!status_a[0].effective_enabled);
+
+        let status_b = state
+            .mcp
+            .list_status(&db_b.get_mcp_vault_overrides_map().unwrap())
+            .unwrap();
+        assert_eq!(status_b[0].vault_enabled, None);
+        assert!(status_b[0].effective_enabled);
+
+        // Clearing override restores global enabled state
+        db_a.set_mcp_vault_override("demo", None).unwrap();
+        assert!(db_a.get_mcp_vault_overrides().unwrap().is_empty());
+
+        // Shutdown helper runs cleanly without panic
+        state.mcp.shutdown_sync();
     }
 }

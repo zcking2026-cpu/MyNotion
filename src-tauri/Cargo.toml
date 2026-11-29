@@ -34,6 +34,8 @@ eventsource-stream = "0.2"
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 tokio-util = "0.7"
+base64 = "0.23"
+rand = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
