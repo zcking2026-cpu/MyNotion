@@ -1006,7 +1006,16 @@ impl VaultDb {
                AND (
                     lower(w.target_norm) = lower(?2)
                  OR (?5 = 1 AND instr(w.target_norm, '/') = 0 AND lower(w.target_norm) = lower(?3))
-                 OR (?4 != '' AND lower(w.target_norm) = lower(?4))
+                 OR (
+                      ?4 != ''
+                      AND lower(?4) != lower(?3)
+                      AND lower(w.target_norm) = lower(?4)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM notes r
+                          WHERE lower(r.rel_path) = lower(?4 || '.md')
+                            AND lower(r.rel_path) != lower(?1)
+                      )
+                 )
                )
              ORDER BY w.source_rel_path ASC, w.line_no ASC",
         )?;
@@ -1690,5 +1699,95 @@ Quick scratchpad referencing [[notes/rust-async|Async Guide]].
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "Zebra");
+    }
+
+    #[test]
+    fn test_fts5_underscore_and_snake_case_queries_never_error() {
+        let db = VaultDb::open_in_memory().unwrap();
+        let code_note = "---\ntitle: Rust FFI\n---\n\nCalls `write_note_atomic` and `_internal_helper`.\n";
+        db.index_note(&extract_note_meta("ffi.md", code_note), "h_ffi", 1000)
+            .unwrap();
+
+        // Underscore-only queries must not raise `fts5: syntax error`.
+        let single_underscore = db
+            .search_notes(SearchQuery {
+                text: Some("_".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(single_underscore.len(), 1);
+        assert_eq!(single_underscore[0].rel_path, "ffi.md");
+
+        let triple_underscore = db
+            .search_notes(SearchQuery {
+                text: Some("___".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(triple_underscore.is_empty());
+
+        // Snake-case programming identifiers match cleanly as single tokens.
+        let snake = db
+            .search_notes(SearchQuery {
+                text: Some("write_note_atomic".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(snake.len(), 1);
+        assert_eq!(snake[0].rel_path, "ffi.md");
+    }
+
+    #[test]
+    fn test_backlinks_root_stem_precedence_not_bypassed_by_stem_title_fallback() {
+        let db = VaultDb::open_in_memory().unwrap();
+
+        // Neither note has Frontmatter title or # H1, so both fall back to title = "alpha".
+        db.index_note(
+            &extract_note_meta("alpha.md", "Root alpha note body."),
+            "h_root",
+            1000,
+        )
+        .unwrap();
+        db.index_note(
+            &extract_note_meta("sub/alpha.md", "Subfolder alpha note body."),
+            "h_sub",
+            1000,
+        )
+        .unwrap();
+        db.index_note(
+            &extract_note_meta("sub/custom.md", "---\ntitle: Custom Architecture\n---\nBody."),
+            "h_custom",
+            1000,
+        )
+        .unwrap();
+        db.index_note(
+            &extract_note_meta("custom.md", "Root custom note."),
+            "h_rcustom",
+            1000,
+        )
+        .unwrap();
+        db.index_note(
+            &extract_note_meta(
+                "index.md",
+                "Points to [[alpha]] and [[sub/alpha]] and [[Custom Architecture]].",
+            ),
+            "h_idx",
+            1000,
+        )
+        .unwrap();
+
+        let root_bl = db.get_backlinks("alpha.md").unwrap();
+        assert_eq!(root_bl.len(), 1);
+        assert_eq!(root_bl[0].target_raw, "[[alpha]]");
+
+        // sub/alpha.md must ONLY match explicit [[sub/alpha]], never stem-fallback [[alpha]].
+        let sub_bl = db.get_backlinks("sub/alpha.md").unwrap();
+        assert_eq!(sub_bl.len(), 1);
+        assert_eq!(sub_bl[0].target_raw, "[[sub/alpha]]");
+
+        // Distinct Frontmatter title still matches sub/custom.md even when root custom.md exists.
+        let custom_bl = db.get_backlinks("sub/custom.md").unwrap();
+        assert_eq!(custom_bl.len(), 1);
+        assert_eq!(custom_bl[0].target_raw, "[[Custom Architecture]]");
     }
 }

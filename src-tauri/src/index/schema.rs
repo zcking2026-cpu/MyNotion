@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 
 pub const GLOBAL_SCHEMA_VERSION: i32 = 1;
-pub const VAULT_SCHEMA_VERSION: i32 = 1;
+pub const VAULT_SCHEMA_VERSION: i32 = 2;
 
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
@@ -72,6 +72,16 @@ pub fn init_global_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
 /// Initialize the per-vault AppData SQLite + FTS5 schema (`index.sqlite`).
 pub fn init_vault_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     configure_connection(conn)?;
+    let existing_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if existing_version > 0 && existing_version < VAULT_SCHEMA_VERSION {
+        conn.execute_batch(
+            "
+            DROP TABLE IF EXISTS notes_fts;
+            DELETE FROM notes;
+            ",
+        )?;
+    }
+
     conn.execute_batch(&format!(
         "
         CREATE TABLE IF NOT EXISTS notes (
@@ -98,7 +108,7 @@ pub fn init_vault_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             tags,
             headings,
             plain_text,
-            tokenize='unicode61'
+            tokenize='unicode61 tokenchars ''_'''
         );
 
         CREATE TABLE IF NOT EXISTS wikilinks (

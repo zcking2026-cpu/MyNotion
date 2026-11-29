@@ -47,8 +47,20 @@ pub struct BookmarkMetadata {
 
 enum TargetResolution {
     LiteralIp,
-    PinnedDomain { domain: String, addr: SocketAddr },
+    PinnedDomain {
+        raw_domain: String,
+        clean_domain: String,
+        addrs: Vec<SocketAddr>,
+    },
     OfflineFallback,
+}
+
+#[derive(Clone, Default)]
+struct SsrfCheckContext {
+    #[cfg(test)]
+    allowed_test_loopback_port: Option<u16>,
+    #[cfg(test)]
+    test_dns_overrides: std::collections::HashMap<String, Vec<SocketAddr>>,
 }
 
 /// Return true if `ip` belongs to loopback, private RFC1918, link-local,
@@ -97,26 +109,39 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn validate_url_and_resolve(url: &Url) -> Result<Host<&str>, BookmarkError> {
+fn is_ip_blocked_with_ctx(ip: IpAddr, port: u16, ctx: &SsrfCheckContext) -> bool {
+    #[cfg(test)]
+    if ip.is_loopback() && ctx.allowed_test_loopback_port == Some(port) {
+        return false;
+    }
+    let _ = (port, ctx);
+    is_blocked_ip(ip)
+}
+
+fn validate_url_and_host<'a>(
+    url: &'a Url,
+    ctx: &SsrfCheckContext,
+) -> Result<Host<&'a str>, BookmarkError> {
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(BookmarkError::BlockedUrl(format!(
             "unsupported URL scheme '{}'",
             url.scheme()
         )));
     }
+    let port = url.port_or_known_default().unwrap_or(80);
     let host = url
         .host()
         .ok_or_else(|| BookmarkError::InvalidUrl(format!("missing host in '{url}'")))?;
     match &host {
         Host::Ipv4(v4) => {
-            if is_blocked_ip(IpAddr::V4(*v4)) {
+            if is_ip_blocked_with_ctx(IpAddr::V4(*v4), port, ctx) {
                 return Err(BookmarkError::BlockedUrl(format!(
                     "blocked IPv4 address {v4}"
                 )));
             }
         }
         Host::Ipv6(v6) => {
-            if is_blocked_ip(IpAddr::V6(*v6)) {
+            if is_ip_blocked_with_ctx(IpAddr::V6(*v6), port, ctx) {
                 return Err(BookmarkError::BlockedUrl(format!(
                     "blocked IPv6 address [{v6}]"
                 )));
@@ -141,17 +166,45 @@ fn validate_url_and_resolve(url: &Url) -> Result<Host<&str>, BookmarkError> {
     Ok(host)
 }
 
-async fn validate_and_resolve_dns(url: &Url) -> Result<TargetResolution, BookmarkError> {
-    let host = validate_url_and_resolve(url)?;
+async fn validate_and_resolve_dns(
+    url: &Url,
+    ctx: &SsrfCheckContext,
+) -> Result<TargetResolution, BookmarkError> {
+    let host = validate_url_and_host(url, ctx)?;
     match host {
         Host::Ipv4(_) | Host::Ipv6(_) => Ok(TargetResolution::LiteralIp),
         Host::Domain(domain) => {
-            let clean = domain.trim_end_matches('.').to_string();
+            let raw_domain = domain.to_string();
+            let clean_domain = domain.trim_end_matches('.').to_string();
             let port = url.port_or_known_default().unwrap_or(80);
+
+            #[cfg(test)]
+            if let Some(override_addrs) = ctx
+                .test_dns_overrides
+                .get(&clean_domain.to_ascii_lowercase())
+            {
+                if override_addrs.is_empty() {
+                    return Ok(TargetResolution::OfflineFallback);
+                }
+                for addr in override_addrs {
+                    if is_ip_blocked_with_ctx(addr.ip(), addr.port(), ctx) {
+                        return Err(BookmarkError::BlockedUrl(format!(
+                            "host '{domain}' resolved to blocked IP {}",
+                            addr.ip()
+                        )));
+                    }
+                }
+                return Ok(TargetResolution::PinnedDomain {
+                    raw_domain,
+                    clean_domain,
+                    addrs: override_addrs.clone(),
+                });
+            }
+
             let addrs: Vec<SocketAddr> = {
                 let lookup_res = tokio::time::timeout(
                     REQUEST_TIMEOUT,
-                    tokio::net::lookup_host((clean.as_str(), port)),
+                    tokio::net::lookup_host((clean_domain.as_str(), port)),
                 )
                 .await;
                 match lookup_res {
@@ -163,7 +216,7 @@ async fn validate_and_resolve_dns(url: &Url) -> Result<TargetResolution, Bookmar
                 return Ok(TargetResolution::OfflineFallback);
             }
             for addr in &addrs {
-                if is_blocked_ip(addr.ip()) {
+                if is_ip_blocked_with_ctx(addr.ip(), addr.port(), ctx) {
                     return Err(BookmarkError::BlockedUrl(format!(
                         "host '{domain}' resolved to blocked IP {}",
                         addr.ip()
@@ -171,11 +224,36 @@ async fn validate_and_resolve_dns(url: &Url) -> Result<TargetResolution, Bookmar
                 }
             }
             Ok(TargetResolution::PinnedDomain {
-                domain: clean,
-                addr: addrs[0],
+                raw_domain,
+                clean_domain,
+                addrs,
             })
         }
     }
+}
+
+fn build_pinned_http_client(
+    resolution: &TargetResolution,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent("MyNotion/0.1 (+local-bookmark-fetcher)");
+
+    if let TargetResolution::PinnedDomain {
+        raw_domain,
+        clean_domain,
+        addrs,
+    } = resolution
+    {
+        builder = builder.resolve_to_addrs(clean_domain, addrs);
+        if raw_domain != clean_domain {
+            builder = builder.resolve_to_addrs(raw_domain, addrs);
+        }
+    }
+
+    builder.build()
 }
 
 fn offline_fallback(url: &Url) -> BookmarkMetadata {
@@ -259,9 +337,9 @@ pub fn parse_bookmark_html(base_url: &Url, html: &str) -> BookmarkMetadata {
         let Some(rel) = el.value().attr("rel") else {
             continue;
         };
-        let is_icon = rel
-            .split_whitespace()
-            .any(|tok| tok.eq_ignore_ascii_case("icon") || tok.eq_ignore_ascii_case("apple-touch-icon"));
+        let is_icon = rel.split_whitespace().any(|tok| {
+            tok.eq_ignore_ascii_case("icon") || tok.eq_ignore_ascii_case("apple-touch-icon")
+        });
         if !is_icon {
             continue;
         }
@@ -292,10 +370,17 @@ pub fn parse_bookmark_html(base_url: &Url, html: &str) -> BookmarkMetadata {
 /// Fetch OpenGraph / HTML bookmark metadata with strict SSRF protection:
 /// - Rejects non-HTTP(S) schemes and loopback / private RFC1918 / link-local / CGNAT /
 ///   multicast host literals and DNS answers (`BookmarkError::BlockedUrl`)
-/// - Pins the validated `SocketAddr` per hop to eliminate DNS rebinding
+/// - Disables proxies (`.no_proxy()`) and pins validated `SocketAddr`s (including trailing-dot hostnames)
 /// - Validates every redirect hop (max 3 hops), enforces 5s timeout and 256KB body cap
 /// - Falls back gracefully on network/offline errors while never masking `BlockedUrl`
 pub async fn fetch_bookmark_metadata(raw_url: &str) -> Result<BookmarkMetadata, BookmarkError> {
+    fetch_bookmark_metadata_with_ctx(raw_url, &SsrfCheckContext::default()).await
+}
+
+async fn fetch_bookmark_metadata_with_ctx(
+    raw_url: &str,
+    ctx: &SsrfCheckContext,
+) -> Result<BookmarkMetadata, BookmarkError> {
     let trimmed = raw_url.trim();
     let initial_url =
         Url::parse(trimmed).map_err(|e| BookmarkError::InvalidUrl(e.to_string()))?;
@@ -304,23 +389,12 @@ pub async fn fetch_bookmark_metadata(raw_url: &str) -> Result<BookmarkMetadata, 
     let deadline = Instant::now() + REQUEST_TIMEOUT;
 
     for hop in 0..=MAX_REDIRECT_HOPS {
-        let resolution = validate_and_resolve_dns(&current_url).await?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent("MyNotion/0.1 (+local-bookmark-fetcher)");
-
-        match resolution {
-            TargetResolution::LiteralIp => {}
-            TargetResolution::PinnedDomain { domain, addr } => {
-                builder = builder.resolve(&domain, addr);
-            }
-            TargetResolution::OfflineFallback => {
-                return Ok(offline_fallback(&initial_url));
-            }
+        let resolution = validate_and_resolve_dns(&current_url, ctx).await?;
+        if matches!(resolution, TargetResolution::OfflineFallback) {
+            return Ok(offline_fallback(&initial_url));
         }
 
-        let Ok(client) = builder.build() else {
+        let Ok(client) = build_pinned_http_client(&resolution) else {
             return Ok(offline_fallback(&initial_url));
         };
 
@@ -329,16 +403,13 @@ pub async fn fetch_bookmark_metadata(raw_url: &str) -> Result<BookmarkMetadata, 
             return Ok(offline_fallback(&initial_url));
         }
 
-        let resp = match tokio::time::timeout(remaining, client.get(current_url.clone()).send()).await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(_)) | Err(_) => return Ok(offline_fallback(&initial_url)),
-        };
+        let resp =
+            match tokio::time::timeout(remaining, client.get(current_url.clone()).send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) | Err(_) => return Ok(offline_fallback(&initial_url)),
+            };
 
         if resp.status().is_redirection() {
-            if hop >= MAX_REDIRECT_HOPS {
-                return Ok(offline_fallback(&initial_url));
-            }
             let Some(loc_val) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
                 return Ok(offline_fallback(&initial_url));
             };
@@ -346,8 +417,11 @@ pub async fn fetch_bookmark_metadata(raw_url: &str) -> Result<BookmarkMetadata, 
                 Ok(u) => u,
                 Err(_) => return Ok(offline_fallback(&initial_url)),
             };
-            // Validate redirect target scheme/host immediately before looping.
-            let _ = validate_url_and_resolve(&next_url)?;
+            // Always validate redirect target against SSRF rules even on final hop.
+            let _ = validate_url_and_host(&next_url, ctx)?;
+            if hop >= MAX_REDIRECT_HOPS {
+                return Ok(offline_fallback(&initial_url));
+            }
             current_url = next_url;
             continue;
         }
@@ -395,13 +469,51 @@ pub async fn fetch_bookmark_metadata(raw_url: &str) -> Result<BookmarkMetadata, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    async fn spawn_mock_http_server<F>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String) -> Vec<u8> + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let resp = handler(req);
+                    let _ = socket.write_all(&resp).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    fn http_response(status_line: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut raw = format!("HTTP/1.1 {status_line}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        raw.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        let mut bytes = raw.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
 
     #[tokio::test]
     async fn test_bookmark_fetcher_blocks_ssrf_private_and_loopback_ips() {
         let blocked_urls = [
             "http://127.0.0.1:8080",
             "http://localhost/admin",
+            "http://localhost./admin",
             "http://169.254.169.254/latest",
             "http://10.0.0.1",
             "http://[::1]",
@@ -467,12 +579,142 @@ mod tests {
         let parsed_plain = parse_bookmark_html(&base, html_title_only);
         assert_eq!(parsed_plain.title, "Plain Title Only");
         assert_eq!(parsed_plain.description.as_deref(), Some("Meta desc"));
+    }
 
-        // Verify offline/non-existent domain gracefully falls back instead of failing.
-        let offline = fetch_bookmark_metadata("https://nonexistent.example.invalid/page")
-            .await
-            .unwrap();
-        assert!(offline.fetched_offline_fallback);
-        assert_eq!(offline.title, "nonexistent.example.invalid");
+    #[tokio::test]
+    async fn test_bookmark_trailing_dot_pinning_redirect_ssrf_cap_and_256kb_limit() {
+        let hit_final = Arc::new(AtomicUsize::new(0));
+        let hit_final_srv = hit_final.clone();
+
+        let (port, handle) = spawn_mock_http_server(move |req| {
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            match path {
+                "/trailing-dot" => http_response(
+                    "200 OK",
+                    &[("Content-Type", "text/html")],
+                    b"<html><head><title>Pinned Trailing Dot</title></head></html>",
+                ),
+                "/ssrf-redirect" => http_response(
+                    "302 Found",
+                    &[("Location", "http://169.254.169.254/latest/meta-data")],
+                    b"",
+                ),
+                "/hop0" => http_response("302 Found", &[("Location", "/hop1")], b""),
+                "/hop1" => http_response("302 Found", &[("Location", "/hop2")], b""),
+                "/hop2" => http_response("302 Found", &[("Location", "/hop3")], b""),
+                "/hop3" => http_response("302 Found", &[("Location", "/hop4")], b""),
+                "/hop4" => {
+                    hit_final_srv.fetch_add(1, Ordering::SeqCst);
+                    http_response(
+                        "200 OK",
+                        &[("Content-Type", "text/html")],
+                        b"<html><head><title>Too Deep</title></head></html>",
+                    )
+                }
+                "/ok3" => http_response(
+                    "200 OK",
+                    &[("Content-Type", "text/html")],
+                    b"<html><head><title>Reached Within 3 Hops</title></head></html>",
+                ),
+                "/r3_0" => http_response("302 Found", &[("Location", "/r3_1")], b""),
+                "/r3_1" => http_response("302 Found", &[("Location", "/r3_2")], b""),
+                "/r3_2" => http_response("302 Found", &[("Location", "/ok3")], b""),
+                "/large" => {
+                    let mut body = b"<html><head><title>Large Page</title><meta property=\"og:description\" content=\"Top desc\"></head><body>".to_vec();
+                    body.extend(vec![b'A'; 400 * 1024]);
+                    body.extend_from_slice(b"</body></html>");
+                    http_response("200 OK", &[("Content-Type", "text/html")], &body)
+                }
+                _ => http_response("500 Internal Server Error", &[], b"err"),
+            }
+        })
+        .await;
+
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(
+            "rebind.attacker.example".to_string(),
+            vec![SocketAddr::from(([127, 0, 0, 1], port))],
+        );
+        let ctx = SsrfCheckContext {
+            allowed_test_loopback_port: Some(port),
+            test_dns_overrides: overrides,
+        };
+
+        // 1. Trailing-dot host uses pinned SocketAddr instead of falling through to live DNS.
+        let trailing = fetch_bookmark_metadata_with_ctx(
+            &format!("http://rebind.attacker.example.:{port}/trailing-dot"),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!trailing.fetched_offline_fallback);
+        assert_eq!(trailing.title, "Pinned Trailing Dot");
+
+        // 2. Redirect hop to private/link-local IP is rejected with BlockedUrl.
+        let ssrf_redir = fetch_bookmark_metadata_with_ctx(
+            &format!("http://127.0.0.1:{port}/ssrf-redirect"),
+            &ctx,
+        )
+        .await;
+        assert!(matches!(ssrf_redir, Err(BookmarkError::BlockedUrl(_))));
+
+        // 3. 3 redirects succeed; 4th redirect exceeds MAX_REDIRECT_HOPS and falls back cleanly.
+        let within_cap = fetch_bookmark_metadata_with_ctx(
+            &format!("http://127.0.0.1:{port}/r3_0"),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!within_cap.fetched_offline_fallback);
+        assert_eq!(within_cap.title, "Reached Within 3 Hops");
+
+        let over_cap = fetch_bookmark_metadata_with_ctx(
+            &format!("http://127.0.0.1:{port}/hop0"),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(over_cap.fetched_offline_fallback);
+        assert_eq!(hit_final.load(Ordering::SeqCst), 0);
+
+        // 4. 400KB response is truncated at 256KB cap and still parses head metadata.
+        let large = fetch_bookmark_metadata_with_ctx(
+            &format!("http://127.0.0.1:{port}/large"),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!large.fetched_offline_fallback);
+        assert_eq!(large.title, "Large Page");
+        assert_eq!(large.description.as_deref(), Some("Top desc"));
+
+        // 5. HTTP 500 degrades to offline fallback with domain title (no external DNS).
+        let server_err = fetch_bookmark_metadata_with_ctx(
+            &format!("http://rebind.attacker.example:{port}/boom"),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(server_err.fetched_offline_fallback);
+        assert_eq!(server_err.title, "rebind.attacker.example");
+
+        // 6. Mixed DNS answer containing any blocked IP (on unallowed port) is rejected.
+        let mut mixed_ctx = ctx.clone();
+        mixed_ctx.test_dns_overrides.insert(
+            "dual-stack.example".to_string(),
+            vec![
+                SocketAddr::from(([93, 184, 216, 34], 80)),
+                SocketAddr::from(([127, 0, 0, 1], 8080)),
+            ],
+        );
+        let mixed_res =
+            fetch_bookmark_metadata_with_ctx("http://dual-stack.example./", &mixed_ctx).await;
+        assert!(matches!(mixed_res, Err(BookmarkError::BlockedUrl(_))));
+
+        handle.abort();
     }
 }

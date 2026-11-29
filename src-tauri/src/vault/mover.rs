@@ -93,7 +93,7 @@ fn validate_and_resolve_destination(
             "destination path cannot be empty".to_string(),
         ));
     }
-    if segments[0] == "assets" {
+    if segments[0].eq_ignore_ascii_case("assets") {
         return Err(VaultError::InvalidPath(
             "cannot move notes inside Vault-root assets directory".to_string(),
         ));
@@ -113,6 +113,15 @@ fn validate_and_resolve_destination(
     };
 
     let (parent_abs, parent_norm) = fs.resolve_safe(&parent_rel)?;
+    if parent_norm
+        .split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("assets"))
+    {
+        return Err(VaultError::InvalidPath(
+            "cannot move notes inside Vault-root assets directory".to_string(),
+        ));
+    }
     if let Ok(meta) = std::fs::symlink_metadata(&parent_abs) {
         if !meta.is_dir() {
             return Err(VaultError::InvalidPath(format!(
@@ -297,6 +306,17 @@ pub fn plan_move_or_rename(
 /// Atomically apply a previously computed `MovePlan`, verifying file hashes first and
 /// rolling back all written files + original note if any step fails.
 pub fn apply_move_plan(fs: &VaultFs, plan: &MovePlan) -> Result<MoveReceipt, VaultError> {
+    apply_move_plan_with_writer(fs, plan, |rel, content| fs.write_note_atomic(rel, content))
+}
+
+fn apply_move_plan_with_writer<W>(
+    fs: &VaultFs,
+    plan: &MovePlan,
+    mut write_note: W,
+) -> Result<MoveReceipt, VaultError>
+where
+    W: FnMut(&str, &str) -> Result<WriteReceipt, VaultError>,
+{
     let endpoints = resolve_move_endpoints(fs, &plan.from_rel, &plan.to_rel)?;
 
     let moved_patch = plan
@@ -338,7 +358,7 @@ pub fn apply_move_plan(fs: &VaultFs, plan: &MovePlan) -> Result<MoveReceipt, Vau
     let mut updated_files = Vec::with_capacity(plan.affected_files.len());
     let mut link_rollbacks: Vec<(String, String)> = Vec::new();
 
-    match fs.write_note_atomic(&endpoints.to_norm, &moved_patch.updated_content) {
+    match write_note(&endpoints.to_norm, &moved_patch.updated_content) {
         Ok(receipt) => updated_files.push(receipt),
         Err(err) => {
             let _ = std::fs::rename(&bak_abs, &endpoints.from_abs);
@@ -351,7 +371,7 @@ pub fn apply_move_plan(fs: &VaultFs, plan: &MovePlan) -> Result<MoveReceipt, Vau
         .iter()
         .filter(|p| p.kind == MovePatchKind::LinkUpdated)
     {
-        match fs.write_note_atomic(&patch.rel_path, &patch.updated_content) {
+        match write_note(&patch.rel_path, &patch.updated_content) {
             Ok(receipt) => {
                 link_rollbacks.push((patch.rel_path.clone(), patch.original_content.clone()));
                 updated_files.push(receipt);
@@ -602,15 +622,16 @@ fn resolve_relative_vault_asset(from_dirs: &[&str], raw_dest: &str) -> Option<St
 }
 
 fn rewrite_markdown_asset_links(line: &str, from_dirs: &[&str], to_depth: usize) -> String {
+    let masked = mask_inline_code_spans(line);
     let mut out = String::with_capacity(line.len());
     let mut cursor = 0usize;
 
-    while let Some(rel_idx) = line[cursor..].find("](") {
+    while let Some(rel_idx) = masked[cursor..].find("](") {
         let open_paren = cursor + rel_idx + 1;
         out.push_str(&line[cursor..=open_paren]);
 
         let after_paren = open_paren + 1;
-        let Some(close_offset) = find_closing_paren(&line[after_paren..]) else {
+        let Some(close_offset) = find_closing_paren(&masked[after_paren..]) else {
             cursor = after_paren;
             continue;
         };
@@ -692,21 +713,36 @@ fn rewrite_markdown_paren_inner(inner: &str, from_dirs: &[&str], to_depth: usize
 }
 
 fn rewrite_html_asset_srcs(line: &str, from_dirs: &[&str], to_depth: usize) -> String {
-    HTML_SRC_RE
-        .replace_all(line, |caps: &regex::Captures<'_>| {
-            let prefix = &caps[1];
-            if let Some(dq) = caps.get(2) {
-                if let Some(asset_rel) = resolve_relative_vault_asset(from_dirs, dq.as_str()) {
-                    return format!("{prefix}\"{}{asset_rel}\"", "../".repeat(to_depth));
-                }
-            } else if let Some(sq) = caps.get(3) {
-                if let Some(asset_rel) = resolve_relative_vault_asset(from_dirs, sq.as_str()) {
-                    return format!("{prefix}'{}{asset_rel}'", "../".repeat(to_depth));
-                }
-            }
-            caps[0].to_string()
-        })
-        .to_string()
+    let masked = mask_inline_code_spans(line);
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+
+    for caps in HTML_SRC_RE.captures_iter(&masked) {
+        let full = caps.get(0).expect("group 0");
+        out.push_str(&line[cursor..full.start()]);
+
+        let prefix = &line[caps.get(1).expect("group 1").range()];
+        let replacement = if let Some(dq) = caps.get(2) {
+            let raw = &line[dq.range()];
+            resolve_relative_vault_asset(from_dirs, raw)
+                .map(|asset_rel| format!("{prefix}\"{}{asset_rel}\"", "../".repeat(to_depth)))
+        } else if let Some(sq) = caps.get(3) {
+            let raw = &line[sq.range()];
+            resolve_relative_vault_asset(from_dirs, raw)
+                .map(|asset_rel| format!("{prefix}'{}{asset_rel}'", "../".repeat(to_depth)))
+        } else {
+            None
+        };
+
+        match replacement {
+            Some(rewritten) => out.push_str(&rewritten),
+            None => out.push_str(&line[full.start()..full.end()]),
+        }
+        cursor = full.end();
+    }
+
+    out.push_str(&line[cursor..]);
+    out
 }
 
 fn detect_line_ending(content: &str) -> &'static str {
@@ -1023,5 +1059,95 @@ Link by stem with alias: [[note|My Note]]
             apply_move_plan(&fs, &stale_plan),
             Err(VaultError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn test_move_note_preserves_inline_code_assets_and_blocks_case_insensitive_assets_dir() {
+        let tmp = tempdir().unwrap();
+        let fs = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+
+        let raw = concat!(
+            "Example markdown snippet: `![img](../../assets/pic.png)`\n",
+            "Example HTML snippet: `<img src=\"../../assets/pic.png\">`\n",
+            "Real image ![alt `code`](../../assets/pic.png) and <img src=\"../../assets/pic.png\" alt=\"`k`\">\n",
+        );
+        fs.write_note_atomic("a/b/doc.md", raw).unwrap();
+        std::fs::create_dir_all(fs.root().join("assets")).unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        // Moving into `Assets/` or `ASSETS/` must be blocked even on case-insensitive filesystems.
+        assert!(matches!(
+            plan_move_or_rename(&fs, &db, "a/b/doc.md", "Assets/doc.md"),
+            Err(VaultError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            plan_move_or_rename(&fs, &db, "a/b/doc.md", "ASSETS/sub/doc.md"),
+            Err(VaultError::InvalidPath(_))
+        ));
+
+        let plan = plan_move_or_rename(&fs, &db, "a/b/doc.md", "doc.md").unwrap();
+        apply_move_plan(&fs, &plan).unwrap();
+
+        let moved = fs.read_note("doc.md").unwrap();
+        assert!(moved
+            .content
+            .contains("Example markdown snippet: `![img](../../assets/pic.png)`"));
+        assert!(moved
+            .content
+            .contains("Example HTML snippet: `<img src=\"../../assets/pic.png\">`"));
+        assert!(moved
+            .content
+            .contains("Real image ![alt `code`](assets/pic.png)"));
+        assert!(moved
+            .content
+            .contains("<img src=\"assets/pic.png\" alt=\"`k`\">"));
+    }
+
+    #[test]
+    fn test_move_note_rollback_restores_original_and_reverts_written_links_on_failure() {
+        let tmp = tempdir().unwrap();
+        let fs = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+
+        let note_orig = "![Pic](../../assets/pic.png)\n";
+        let link1_orig = "First ref: [[a/b/note]]\n";
+        let link2_orig = "Second ref: [[a/b/note]]\n";
+
+        fs.write_note_atomic("a/b/note.md", note_orig).unwrap();
+        fs.write_note_atomic("link1.md", link1_orig).unwrap();
+        fs.write_note_atomic("link2.md", link2_orig).unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let plan = plan_move_or_rename(&fs, &db, "a/b/note.md", "note.md").unwrap();
+        assert_eq!(plan.affected_files.len(), 3);
+
+        let err = apply_move_plan_with_writer(&fs, &plan, |rel, content| {
+            if rel == "link2.md" {
+                Err(VaultError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated mid-apply write failure",
+                )))
+            } else {
+                fs.write_note_atomic(rel, content)
+            }
+        });
+        assert!(err.is_err());
+
+        // Original note restored, destination removed, already-written link1 reverted.
+        assert_eq!(fs.read_note("a/b/note.md").unwrap().content, note_orig);
+        assert!(matches!(
+            fs.read_note("note.md"),
+            Err(VaultError::NotFound(_))
+        ));
+        assert_eq!(fs.read_note("link1.md").unwrap().content, link1_orig);
+        assert_eq!(fs.read_note("link2.md").unwrap().content, link2_orig);
+
+        let leftovers: Vec<String> = std::fs::read_dir(fs.root().join("a").join("b"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers, vec!["note.md".to_string()]);
     }
 }
