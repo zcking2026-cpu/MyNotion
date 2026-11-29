@@ -304,6 +304,120 @@ export interface ChatMessageRecord {
   created_at: number;
 }
 
+export type McpConnectionState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "auth_required"
+  | "error";
+
+export interface McpServerStatusInfo {
+  id: string;
+  name: string;
+  transport: "stdio" | "http";
+  enabled: boolean;
+  vault_enabled: boolean | null;
+  effective_enabled: boolean;
+  command: string | null;
+  args: string[];
+  env: Record<string, string>;
+  url: string | null;
+  headers: Record<string, string>;
+  auth_type: "none" | "headers" | "oauth";
+  oauth_client_id: string | null;
+  oauth_authenticated: boolean;
+  status: McpConnectionState;
+  error: string | null;
+  protocol_version: string | null;
+  server_info: unknown | null;
+  tool_count: number;
+  resource_count: number;
+  prompt_count: number;
+}
+
+export interface McpVaultOverrideRecord {
+  server_id: string;
+  enabled: boolean;
+  updated_at: number;
+}
+
+export interface McpTool {
+  server_id: string;
+  server_name: string;
+  name: string;
+  namespaced_name: string;
+  description: string | null;
+  input_schema: Record<string, unknown>;
+}
+
+export interface McpToolCallResult {
+  content: unknown[];
+  structured_content?: unknown;
+  is_error: boolean;
+  text: string;
+}
+
+export interface McpResource {
+  server_id: string;
+  server_name: string;
+  uri: string;
+  name: string;
+  description: string | null;
+  mime_type: string | null;
+}
+
+export interface McpResourceTemplate {
+  server_id: string;
+  server_name: string;
+  uri_template: string;
+  name: string;
+  description: string | null;
+  mime_type: string | null;
+}
+
+export interface McpResourceContent {
+  uri: string;
+  mime_type: string | null;
+  text: string | null;
+  blob: string | null;
+}
+
+export interface McpReadResourceResult {
+  contents: McpResourceContent[];
+}
+
+export interface McpPromptArgument {
+  name: string;
+  description: string | null;
+  required: boolean;
+}
+
+export interface McpPrompt {
+  server_id: string;
+  server_name: string;
+  name: string;
+  description: string | null;
+  arguments: McpPromptArgument[];
+}
+
+export interface McpPromptMessage {
+  role: string;
+  content: unknown;
+  text: string;
+}
+
+export interface McpGetPromptResult {
+  description: string | null;
+  messages: McpPromptMessage[];
+}
+
+export interface McpCapabilitiesSnapshot {
+  tools: McpTool[];
+  resources: McpResource[];
+  resource_templates: McpResourceTemplate[];
+  prompts: McpPrompt[];
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -921,6 +1035,179 @@ export async function chatUpdateMessage(
   return invoke<ChatMessageRecord>("chat_update_message", {
     messageId,
     contentJson,
+  });
+}
+
+/**
+ * Export global MCP server configuration JSON with `${secret:...}` placeholders (never plaintext secrets).
+ */
+export async function mcpGetConfigJson(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return '{\n  "mcpServers": {}\n}';
+  }
+  return invoke<string>("mcp_get_config_json");
+}
+
+/**
+ * Import and persist `{ "mcpServers": { ... } }` JSON, extracting sensitive values into Rust `SecretStore`.
+ */
+export async function mcpSaveConfigJson(
+  rawJson: string,
+): Promise<McpServerStatusInfo[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<McpServerStatusInfo[]>("mcp_save_config_json", { rawJson });
+}
+
+/**
+ * List all global MCP servers with sanitized configuration, connection status, and active Vault overrides.
+ */
+export async function mcpListServers(): Promise<McpServerStatusInfo[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<McpServerStatusInfo[]>("mcp_list_servers");
+}
+
+/**
+ * List per-vault MCP server enable/disable overrides for the active Vault.
+ */
+export async function mcpGetVaultOverrides(): Promise<McpVaultOverrideRecord[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<McpVaultOverrideRecord[]>("mcp_get_vault_overrides");
+}
+
+/**
+ * Set (or clear with `null`) a per-vault enable/disable override for an MCP server.
+ */
+export async function mcpSetVaultOverride(
+  serverId: string,
+  enabled: boolean | null,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("mcp_set_vault_override", { serverId, enabled });
+}
+
+/**
+ * Connect (or reconnect) a configured MCP server and refresh its capabilities.
+ */
+export async function mcpConnect(serverId: string): Promise<McpServerStatusInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("MCP connections require the Tauri desktop runtime.");
+  }
+  return invoke<McpServerStatusInfo>("mcp_connect", { serverId });
+}
+
+/**
+ * Disconnect an active MCP server connection and terminate any stdio child process.
+ */
+export async function mcpDisconnect(
+  serverId: string,
+): Promise<McpServerStatusInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("MCP connections require the Tauri desktop runtime.");
+  }
+  return invoke<McpServerStatusInfo>("mcp_disconnect", { serverId });
+}
+
+/**
+ * Run OAuth 2.1 browser authorization + PKCE flow for `serverId` and connect if enabled.
+ */
+export async function mcpOauthLogin(
+  serverId: string,
+): Promise<McpServerStatusInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("MCP OAuth requires the Tauri desktop runtime.");
+  }
+  return invoke<McpServerStatusInfo>("mcp_oauth_login", { serverId });
+}
+
+/**
+ * Remove stored OAuth tokens for `serverId` and disconnect any active session.
+ */
+export async function mcpOauthLogout(
+  serverId: string,
+): Promise<McpServerStatusInfo> {
+  if (!isTauriRuntime()) {
+    throw new Error("MCP OAuth requires the Tauri desktop runtime.");
+  }
+  return invoke<McpServerStatusInfo>("mcp_oauth_logout", { serverId });
+}
+
+/**
+ * List discovered tools, resources, resource templates, and prompts across connected MCP servers.
+ */
+export async function mcpListCapabilities(
+  onlyVaultEnabled: boolean | { onlyVaultEnabled?: boolean } = false,
+): Promise<McpCapabilitiesSnapshot> {
+  const flag =
+    typeof onlyVaultEnabled === "boolean"
+      ? onlyVaultEnabled
+      : Boolean(onlyVaultEnabled?.onlyVaultEnabled);
+  if (!isTauriRuntime()) {
+    return {
+      tools: [],
+      resources: [],
+      resource_templates: [],
+      prompts: [],
+    };
+  }
+  return invoke<McpCapabilitiesSnapshot>("mcp_list_capabilities", {
+    onlyVaultEnabled: flag,
+  });
+}
+
+/**
+ * Execute a tool on a connected MCP server (enforces active Vault enablement in Rust).
+ */
+export async function mcpCallTool(
+  serverId: string,
+  toolName: string,
+  args: Record<string, unknown> = {},
+): Promise<McpToolCallResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("MCP tool execution requires the Tauri desktop runtime.");
+  }
+  return invoke<McpToolCallResult>("mcp_call_tool", {
+    serverId,
+    toolName,
+    args,
+  });
+}
+
+/**
+ * Read a resource URI from a connected MCP server (enforces active Vault enablement in Rust).
+ */
+export async function mcpReadResource(
+  serverId: string,
+  uri: string,
+): Promise<McpReadResourceResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("MCP resource reading requires the Tauri desktop runtime.");
+  }
+  return invoke<McpReadResourceResult>("mcp_read_resource", { serverId, uri });
+}
+
+/**
+ * Hydrate a prompt template from a connected MCP server (enforces active Vault enablement in Rust).
+ */
+export async function mcpGetPrompt(
+  serverId: string,
+  name: string,
+  args?: Record<string, string> | null,
+): Promise<McpGetPromptResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("MCP prompt hydration requires the Tauri desktop runtime.");
+  }
+  return invoke<McpGetPromptResult>("mcp_get_prompt", {
+    serverId,
+    name,
+    args: args ?? null,
   });
 }
 

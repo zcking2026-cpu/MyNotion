@@ -39,6 +39,7 @@ import {
   searchNotes,
   setGlobalSetting,
 } from "../lib/tauri";
+import { mapMcpToolsToToolDefinitions, useMcpStore } from "./mcpStore";
 import { normalizeVaultPath, useVaultStore } from "./vaultStore";
 
 const ACTIVE_PROVIDER_SETTING_KEY = "ai.active_provider_id";
@@ -240,26 +241,24 @@ async function resolveContextTextBlocks(
         contextSections.push(`[Attached Folder: ${folderRel || "/"}]`);
       }
     } else if (att.kind === "mcp_resource") {
-      if (options.onReadMcpResource) {
-        try {
-          const resourceText = await options.onReadMcpResource({
-            serverId: att.serverId,
-            serverName: att.serverName,
-            uri: att.uri,
-            name: att.name,
-            mimeType: att.mimeType,
-          });
-          contextSections.push(
-            `[Attached MCP Resource (${att.serverName}): ${att.name} (${att.uri})]\n${resourceText}`,
-          );
-        } catch (err) {
-          contextSections.push(
-            `[Attached MCP Resource (${att.serverName}): ${att.uri}] (error reading resource: ${err instanceof Error ? err.message : String(err)})`,
-          );
-        }
-      } else {
+      const readResourceFn =
+        options.onReadMcpResource ??
+        ((resource: McpResourceItem) =>
+          useMcpStore.getState().readMcpResourceItem(resource));
+      try {
+        const resourceText = await readResourceFn({
+          serverId: att.serverId,
+          serverName: att.serverName,
+          uri: att.uri,
+          name: att.name,
+          mimeType: att.mimeType,
+        });
         contextSections.push(
-          `[Attached MCP Resource (${att.serverName}): ${att.name} (${att.uri})]`,
+          `[Attached MCP Resource (${att.serverName}): ${att.name} (${att.uri})]\n${resourceText}`,
+        );
+      } catch (err) {
+        contextSections.push(
+          `[Attached MCP Resource (${att.serverName}): ${att.uri}] (error reading resource: ${err instanceof Error ? err.message : String(err)})`,
         );
       }
     }
@@ -851,13 +850,34 @@ export const useAiStore = create<AiState>((set, get) => ({
         });
       };
 
+      const storeMcpTools = mapMcpToolsToToolDefinitions(
+        useMcpStore.getState().activeCapabilities.tools,
+      );
+      const effectiveExternalTools = (() => {
+        if (!options.externalTools || options.externalTools.length === 0) {
+          return storeMcpTools;
+        }
+        const seen = new Set(options.externalTools.map((t) => t.name));
+        return [
+          ...options.externalTools,
+          ...storeMcpTools.filter((t) => !seen.has(t.name)),
+        ];
+      })();
+      const effectiveExecuteExternalTool =
+        options.executeExternalTool ??
+        ((name: string, args: Record<string, unknown>) =>
+          useMcpStore.getState().executeMcpTool(name, args));
+
       const outcome = await runAgentTurn({
         sessionId,
         providerId,
         history: llmHistory,
         signal: controller.signal,
-        externalTools: options.externalTools,
-        executeExternalTool: options.executeExternalTool,
+        externalTools: effectiveExternalTools,
+        executeExternalTool: effectiveExecuteExternalTool,
+        onApprovalPolicyChanged: (toolName, policy) => {
+          useMcpStore.getState().syncToolPolicyLocal(toolName, policy);
+        },
         onStatusChange: (status) => {
           if (
             activeRunGeneration !== myRunGen ||

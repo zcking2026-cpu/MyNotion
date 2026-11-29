@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
 import { useAiStore } from "../../../stores/aiStore";
 import { useEditorStore } from "../../../stores/editorStore";
+import { useMcpStore } from "../../../stores/mcpStore";
 import { useVaultStore } from "../../../stores/vaultStore";
 import { WorkspaceLayout } from "../../workspace/WorkspaceLayout";
 import { SettingsModal } from "../SettingsModal";
@@ -12,6 +13,7 @@ describe("SettingsModal, LlmSettings & aiStore", () => {
     cleanup();
     vi.restoreAllMocks();
     useAiStore.getState().resetStore();
+    useMcpStore.getState().resetStore();
     useVaultStore.getState().resetStore?.();
     useEditorStore.getState().clearToast();
   });
@@ -78,8 +80,10 @@ describe("SettingsModal, LlmSettings & aiStore", () => {
       expect(screen.getByRole("status").textContent).toContain("42ms");
     });
 
-    // Switch to MCP placeholder tab
-    fireEvent.click(screen.getByRole("tab", { name: "MCP Servers" }));
+    // Switch to MCP tab
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: "MCP Servers" }));
+    });
     expect(screen.getByText(/Global MCP Server configuration/i)).toBeTruthy();
   });
 

@@ -80,6 +80,7 @@ export interface ParsedUnifiedDiff {
 
 export interface ToolDefinition {
   name: string;
+  originalName?: string;
   description: string;
   parameters: Record<string, unknown>;
   mutating?: boolean;

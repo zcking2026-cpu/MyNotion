@@ -281,6 +281,11 @@ export function ToolApprovalCard({
           <span className="truncate font-mono text-[11px] font-semibold text-[var(--mn-text)]">
             {toolCall.name}
           </span>
+          {toolCall.source === "mcp" && (
+            <span className="shrink-0 rounded bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-medium text-purple-700 dark:text-purple-300">
+              MCP
+            </span>
+          )}
           {toolCall.summary && (
             <span className="truncate text-[11px] text-[var(--mn-muted)]">
               {toolCall.summary}

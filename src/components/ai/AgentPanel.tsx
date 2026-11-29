@@ -27,6 +27,12 @@ import type {
 } from "../../lib/ai/types";
 import { useAiStore } from "../../stores/aiStore";
 import { useEditorStore } from "../../stores/editorStore";
+import {
+  mapMcpPromptsToItems,
+  mapMcpResourcesToItems,
+  mapMcpToolsToToolDefinitions,
+  useMcpStore,
+} from "../../stores/mcpStore";
 import { useVaultStore } from "../../stores/vaultStore";
 import type { NoteSummary } from "../editor/types";
 import {
@@ -35,11 +41,14 @@ import {
 } from "../editor/extensions/WikilinkNode";
 import {
   buildContextPickerItems,
-  buildPromptPickerItems,
   ContextPicker,
-  PromptPicker,
   toContextAttachment,
 } from "./ContextPicker";
+import {
+  buildPromptPickerItems,
+  PromptArgumentModal,
+  PromptPicker,
+} from "./PromptPicker";
 import { ToolApprovalCard } from "./ToolApprovalCard";
 
 export interface AgentPanelProps {
@@ -55,6 +64,7 @@ export interface AgentPanelProps {
   onReadMcpResource?: (resource: McpResourceItem) => Promise<string>;
   onRunMcpPrompt?: (
     prompt: McpPromptItem,
+    args?: Record<string, string>,
   ) => Promise<string | void> | string | void;
 }
 
@@ -308,6 +318,10 @@ export function AgentPanel({
   const undoToolSnapshot = useAiStore((s) => s.undoToolSnapshot);
   const clearChatError = useAiStore((s) => s.clearChatError);
 
+  const activeMcpCapabilities = useMcpStore((s) => s.activeCapabilities);
+  const syncMcpVaultContext = useMcpStore((s) => s.syncVaultContext);
+  const hydrateMcpPrompt = useMcpStore((s) => s.hydrateMcpPrompt);
+
   const [draft, setDraft] = useState("");
   const [includeCurrentNote, setIncludeCurrentNote] = useState(true);
   const [attachments, setAttachments] = useState<ChatContextAttachment[]>([]);
@@ -319,6 +333,15 @@ export function AgentPanel({
     null,
   );
   const [renameDraft, setRenameDraft] = useState("");
+  const [pendingPromptState, setPendingPromptState] = useState<{
+    prompt: McpPromptItem;
+    trigger: { start: number; end: number } | null;
+  } | null>(null);
+  const [isHydratingPrompt, setIsHydratingPrompt] = useState(false);
+  const [promptModalError, setPromptModalError] = useState<string | null>(null);
+  const [dismissedSlashKey, setDismissedSlashKey] = useState<string | null>(
+    null,
+  );
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -335,7 +358,45 @@ export function AgentPanel({
     if (vaultKey && useAiStore.getState().activeVaultKey !== vaultKey) {
       void syncVaultContext(vaultKey);
     }
-  }, [syncVaultContext, vaultKey]);
+    if (vaultKey && useMcpStore.getState().activeVaultKey !== vaultKey) {
+      void syncMcpVaultContext(vaultKey);
+    }
+  }, [syncMcpVaultContext, syncVaultContext, vaultKey]);
+
+  const mergedExternalTools = useMemo(() => {
+    const storeTools = mapMcpToolsToToolDefinitions(
+      activeMcpCapabilities.tools,
+    );
+    if (externalTools.length === 0) {
+      return storeTools;
+    }
+    const seen = new Set(externalTools.map((t) => t.name));
+    return [...externalTools, ...storeTools.filter((t) => !seen.has(t.name))];
+  }, [activeMcpCapabilities.tools, externalTools]);
+
+  const mergedMcpResources = useMemo(() => {
+    const storeRes = mapMcpResourcesToItems(activeMcpCapabilities.resources);
+    if (mcpResources.length === 0) {
+      return storeRes;
+    }
+    const seen = new Set(mcpResources.map((r) => `${r.serverId}:${r.uri}`));
+    return [
+      ...mcpResources,
+      ...storeRes.filter((r) => !seen.has(`${r.serverId}:${r.uri}`)),
+    ];
+  }, [activeMcpCapabilities.resources, mcpResources]);
+
+  const mergedMcpPrompts = useMemo(() => {
+    const storePrompts = mapMcpPromptsToItems(activeMcpCapabilities.prompts);
+    if (mcpPrompts.length === 0) {
+      return storePrompts;
+    }
+    const seen = new Set(mcpPrompts.map((p) => `${p.serverId}:${p.name}`));
+    return [
+      ...mcpPrompts,
+      ...storePrompts.filter((p) => !seen.has(`${p.serverId}:${p.name}`)),
+    ];
+  }, [activeMcpCapabilities.prompts, mcpPrompts]);
 
   const activeNoteTab = useMemo(() => {
     const targetId =
@@ -364,6 +425,9 @@ export function AgentPanel({
     () => (atTrigger ? null : detectTriggerQuery(draft, cursorPos, "/")),
     [atTrigger, cursorPos, draft],
   );
+  const slashKey = slashTrigger
+    ? `${slashTrigger.start}:${slashTrigger.query}`
+    : null;
 
   const contextPickerOpen = manualContextOpen || atTrigger !== null;
   const contextQuery = atTrigger?.query ?? "";
@@ -373,16 +437,20 @@ export function AgentPanel({
         query: contextQuery,
         notesCatalog,
         tree,
-        mcpResources,
+        mcpResources: mergedMcpResources,
       }),
-    [contextQuery, mcpResources, notesCatalog, tree],
+    [contextQuery, mergedMcpResources, notesCatalog, tree],
   );
 
-  const promptPickerOpen = !contextPickerOpen && slashTrigger !== null;
+  const promptPickerOpen =
+    !contextPickerOpen &&
+    !pendingPromptState &&
+    slashTrigger !== null &&
+    dismissedSlashKey !== slashKey;
   const promptQuery = slashTrigger?.query ?? "";
   const promptItems = useMemo(
-    () => buildPromptPickerItems(mcpPrompts, promptQuery),
-    [mcpPrompts, promptQuery],
+    () => buildPromptPickerItems(mergedMcpPrompts, promptQuery),
+    [mergedMcpPrompts, promptQuery],
   );
 
   const handleOpenCitation = (relPath: string) => {
@@ -409,26 +477,95 @@ export function AgentPanel({
     setTimeout(() => textareaRef.current?.focus(), 0);
   };
 
+  const applyHydratedPromptText = async (
+    inserted: string,
+    trigger: { start: number; end: number } | null,
+    sendImmediately: boolean,
+  ) => {
+    const nextText = trigger
+      ? `${draft.slice(0, trigger.start)}${inserted}${draft.slice(trigger.end)}`
+      : inserted;
+    const nextCursor = (trigger?.start ?? 0) + inserted.length;
+
+    if (sendImmediately && nextText.trim() && agentStatus === "idle") {
+      const chosenAttachments = attachments;
+      const useCurrent = includeCurrentNote && Boolean(activeNoteTab);
+      setDraft("");
+      setAttachments([]);
+      setManualContextOpen(false);
+      setCursorPos(0);
+      await sendPrompt({
+        text: nextText.trim(),
+        attachments: chosenAttachments,
+        includeCurrentNote: useCurrent,
+        externalTools: mergedExternalTools,
+        executeExternalTool,
+        onReadMcpResource,
+      });
+      return;
+    }
+
+    setDraft(nextText);
+    setCursorPos(nextCursor);
+    setTimeout(() => textareaRef.current?.focus(), 0);
+  };
+
   const handleSelectPrompt = async (prompt: McpPromptItem) => {
     const cleanTrigger = slashTrigger;
     setPickerIndex(0);
+    setDismissedSlashKey(null);
+
+    if (prompt.arguments && prompt.arguments.length > 0) {
+      setPromptModalError(null);
+      setPendingPromptState({ prompt, trigger: cleanTrigger });
+      return;
+    }
+
     let inserted = "";
-    if (onRunMcpPrompt) {
-      const result = await onRunMcpPrompt(prompt);
-      if (typeof result === "string") {
-        inserted = result;
+    try {
+      if (onRunMcpPrompt) {
+        const result = await onRunMcpPrompt(prompt);
+        if (typeof result === "string") {
+          inserted = result;
+        }
+      } else {
+        inserted = await hydrateMcpPrompt(prompt);
       }
+      await applyHydratedPromptText(inserted, cleanTrigger, false);
+    } catch (err) {
+      useAiStore.setState({
+        chatError: err instanceof Error ? err.message : String(err),
+      });
     }
-    if (cleanTrigger) {
-      const before = draft.slice(0, cleanTrigger.start);
-      const after = draft.slice(cleanTrigger.end);
-      const nextText = inserted
-        ? `${before}${inserted}${after}`
-        : `${before}${after}`;
-      setDraft(nextText);
-      setCursorPos(before.length + inserted.length);
+  };
+
+  const handleSubmitPromptArguments = async (
+    args: Record<string, string>,
+    sendImmediately: boolean,
+  ) => {
+    if (!pendingPromptState) {
+      return;
     }
-    setTimeout(() => textareaRef.current?.focus(), 0);
+    const { prompt, trigger } = pendingPromptState;
+    setIsHydratingPrompt(true);
+    setPromptModalError(null);
+    try {
+      let inserted = "";
+      if (onRunMcpPrompt) {
+        const result = await onRunMcpPrompt(prompt, args);
+        if (typeof result === "string") {
+          inserted = result;
+        }
+      } else {
+        inserted = await hydrateMcpPrompt(prompt, args);
+      }
+      setPendingPromptState(null);
+      setIsHydratingPrompt(false);
+      await applyHydratedPromptText(inserted, trigger, sendImmediately);
+    } catch (err) {
+      setIsHydratingPrompt(false);
+      setPromptModalError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleSend = async () => {
@@ -447,7 +584,7 @@ export function AgentPanel({
       text: clean,
       attachments: chosenAttachments,
       includeCurrentNote: useCurrent,
-      externalTools,
+      externalTools: mergedExternalTools,
       executeExternalTool,
       onReadMcpResource,
     });
@@ -863,6 +1000,20 @@ export function AgentPanel({
           onSelect={(prompt) => void handleSelectPrompt(prompt)}
         />
 
+        <PromptArgumentModal
+          prompt={pendingPromptState?.prompt ?? null}
+          isSubmitting={isHydratingPrompt}
+          error={promptModalError}
+          onCancel={() => {
+            setPendingPromptState(null);
+            setPromptModalError(null);
+            setTimeout(() => textareaRef.current?.focus(), 0);
+          }}
+          onSubmit={(args, sendImmediately) =>
+            handleSubmitPromptArguments(args, sendImmediately)
+          }
+        />
+
         {/* Context Pills Row */}
         <div className="mb-1.5 flex flex-wrap items-center gap-1">
           <button
@@ -926,6 +1077,7 @@ export function AgentPanel({
               setDraft(e.target.value);
               setCursorPos(e.target.selectionStart ?? e.target.value.length);
               setPickerIndex(0);
+              setDismissedSlashKey(null);
             }}
             onClick={(e) => {
               setCursorPos(e.currentTarget.selectionStart ?? draft.length);
@@ -985,6 +1137,11 @@ export function AgentPanel({
                   if (chosen) {
                     void handleSelectPrompt(chosen);
                   }
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setDismissedSlashKey(slashKey);
                   return;
                 }
               }

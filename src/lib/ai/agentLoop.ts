@@ -69,6 +69,11 @@ export interface AgentLoopDeps {
     onEvent: (event: LlmStreamEvent) => void,
   ) => Promise<string>;
   llmAbortStream?: (streamId: string) => Promise<boolean>;
+  mcpCallTool?: (
+    serverId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<tauriApi.McpToolCallResult>;
 }
 
 export interface AgentTurnParams {
@@ -84,6 +89,7 @@ export interface AgentTurnParams {
     args: Record<string, unknown>,
   ) => Promise<ExternalToolExecutionOutput>;
   requestApproval: (req: PendingApprovalRequest) => Promise<ApprovalDecision>;
+  onApprovalPolicyChanged?: (toolName: string, policy: ApprovalPolicy) => void;
   onAssistantMessageStart?: (msg: AgentChatMessage) => void | Promise<void>;
   onAssistantMessageUpdate?: (msg: AgentChatMessage) => void | Promise<void>;
   onAssistantMessageComplete?: (msg: AgentChatMessage) => void | Promise<void>;
@@ -534,6 +540,7 @@ async function executeToolInvocation(options: {
   rec: ToolInvocationRecord;
   args: Record<string, unknown>;
   vaultDef: VaultToolDefinition | undefined;
+  extDef?: ToolDefinition;
   executeVaultToolFn: (
     name: string,
     args: Record<string, unknown>,
@@ -543,6 +550,11 @@ async function executeToolInvocation(options: {
     name: string,
     args: Record<string, unknown>,
   ) => Promise<ExternalToolExecutionOutput>;
+  mcpCallToolFn?: (
+    serverId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<tauriApi.McpToolCallResult>;
   prepareAffectedPathsBeforeTool?: (
     paths: string[],
     isMutating: boolean,
@@ -560,8 +572,10 @@ async function executeToolInvocation(options: {
     rec,
     args,
     vaultDef,
+    extDef,
     executeVaultToolFn,
     executeExternalTool,
+    mcpCallToolFn,
     prepareAffectedPathsBeforeTool,
     syncAfterMutation,
     candidatePaths,
@@ -616,21 +630,45 @@ async function executeToolInvocation(options: {
       return;
     }
 
-    if (!executeExternalTool) {
-      throw new Error(
-        `No external tool executor configured for '${rec.name}'.`,
+    if (executeExternalTool) {
+      const extOut = normalizeExternalOutput(
+        await executeExternalTool(rec.name, args),
       );
+      rec.status = extOut.isError ? "error" : "applied";
+      rec.isError = extOut.isError;
+      rec.summary = extOut.summary;
+      rec.resultText = extOut.content;
+      if (extOut.isError) {
+        rec.errorMessage = extOut.content;
+      }
+      return;
     }
-    const extOut = normalizeExternalOutput(
-      await executeExternalTool(rec.name, args),
+
+    const parsedMcp = rec.name.match(/^mcp__(.+?)__(.+)$/);
+    const serverId = extDef?.serverId ?? parsedMcp?.[1];
+    const toolName = extDef?.originalName ?? parsedMcp?.[2];
+    if (serverId && toolName && mcpCallToolFn) {
+      const mcpRes = await mcpCallToolFn(serverId, toolName, args);
+      const textContent =
+        mcpRes.text ||
+        (mcpRes.structured_content !== undefined
+          ? JSON.stringify(mcpRes.structured_content)
+          : JSON.stringify(mcpRes.content));
+      rec.status = mcpRes.is_error ? "error" : "applied";
+      rec.isError = mcpRes.is_error;
+      rec.summary = mcpRes.is_error
+        ? `MCP error: ${textContent.slice(0, 120) || toolName}`
+        : textContent.slice(0, 140) || `Executed ${toolName}`;
+      rec.resultText = textContent;
+      if (mcpRes.is_error) {
+        rec.errorMessage = textContent;
+      }
+      return;
+    }
+
+    throw new Error(
+      `No external tool executor configured for '${rec.name}'.`,
     );
-    rec.status = extOut.isError ? "error" : "applied";
-    rec.isError = extOut.isError;
-    rec.summary = extOut.summary;
-    rec.resultText = extOut.content;
-    if (extOut.isError) {
-      rec.errorMessage = extOut.content;
-    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     rec.status = "error";
@@ -655,6 +693,7 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
     externalTools = [],
     executeExternalTool,
     requestApproval,
+    onApprovalPolicyChanged,
     onAssistantMessageStart,
     onAssistantMessageUpdate,
     onAssistantMessageComplete,
@@ -674,6 +713,7 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
     deps?.setToolApprovalPolicy ?? tauriApi.setToolApprovalPolicy;
   const streamChatFn = deps?.llmStreamChat ?? tauriApi.llmStreamChat;
   const abortStreamFn = deps?.llmAbortStream ?? tauriApi.llmAbortStream;
+  const mcpCallToolFn = deps?.mcpCallTool ?? tauriApi.mcpCallTool;
 
   const vaultTools = await listVaultToolsFn();
   const vaultToolMap = new Map<string, VaultToolDefinition>();
@@ -966,8 +1006,10 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
             rec,
             args,
             vaultDef,
+            extDef,
             executeVaultToolFn,
             executeExternalTool,
+            mcpCallToolFn,
             prepareAffectedPathsBeforeTool,
             syncAfterMutation,
             candidatePaths: extractCandidatePathsFromTool(rec.name, args),
@@ -1130,6 +1172,7 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
         if (decision.action === "always_allow") {
           await setPolicyFn(rec.name, "always_allow");
           rec.alwaysAllowed = true;
+          onApprovalPolicyChanged?.(rec.name, "always_allow");
         }
 
         rec.status = "applying";
@@ -1143,8 +1186,10 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
           rec,
           args,
           vaultDef,
+          extDef,
           executeVaultToolFn,
           executeExternalTool,
+          mcpCallToolFn,
           prepareAffectedPathsBeforeTool,
           syncAfterMutation,
           candidatePaths: previewAffectedPaths,

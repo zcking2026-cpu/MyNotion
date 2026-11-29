@@ -1,6 +1,7 @@
 import { Cpu, Plug, Settings, X } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { LlmSettings } from "./LlmSettings";
+import { McpSettings } from "./McpSettings";
 
 export type SettingsTabId = "llm" | "mcp";
 
@@ -116,14 +117,7 @@ export function SettingsModal({
           ) : renderMcpTab ? (
             renderMcpTab()
           ) : (
-            <div className="rounded-xl border border-dashed border-[var(--mn-border)] px-6 py-10 text-center">
-              <Plug className="mx-auto mb-2 h-6 w-6 text-[var(--mn-muted)]" />
-              <h3 className="text-xs font-semibold">MCP Servers</h3>
-              <p className="mt-1 text-xs text-[var(--mn-muted)]">
-                Global MCP Server configuration (stdio, Streamable HTTP, and
-                OAuth 2.1) will appear here once the MCP host UI is connected.
-              </p>
-            </div>
+            <McpSettings />
           )}
         </div>
       </div>

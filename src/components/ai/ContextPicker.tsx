@@ -2,11 +2,16 @@ import { FileText, Folder, Plug } from "lucide-react";
 import { useMemo } from "react";
 import type {
   ChatContextAttachment,
-  McpPromptItem,
   McpResourceItem,
 } from "../../lib/ai/types";
 import type { VaultTreeNode } from "../../lib/tauri";
 import type { NoteSummary } from "../editor/types";
+
+export {
+  buildPromptPickerItems,
+  PromptPicker,
+  type PromptPickerProps,
+} from "./PromptPicker";
 
 export type ContextPickerItem =
   | {
@@ -256,101 +261,6 @@ export function ContextPicker({
                     : item.kind === "folder"
                       ? "Folder"
                       : "MCP"}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
-export function buildPromptPickerItems(
-  prompts: McpPromptItem[],
-  query: string,
-): McpPromptItem[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) {
-    return prompts.slice(0, 12);
-  }
-  return prompts
-    .filter(
-      (p) =>
-        p.name.toLowerCase().includes(needle) ||
-        p.serverName.toLowerCase().includes(needle) ||
-        (p.description ?? "").toLowerCase().includes(needle),
-    )
-    .slice(0, 12);
-}
-
-export interface PromptPickerProps {
-  open: boolean;
-  query: string;
-  items: McpPromptItem[];
-  selectedIndex: number;
-  onSelectedIndexChange: (idx: number) => void;
-  onSelect: (prompt: McpPromptItem) => void;
-}
-
-export function PromptPicker({
-  open,
-  query,
-  items,
-  selectedIndex,
-  onSelectedIndexChange,
-  onSelect,
-}: PromptPickerProps) {
-  const safeIndex = useMemo(
-    () => (items.length === 0 ? 0 : Math.min(selectedIndex, items.length - 1)),
-    [items.length, selectedIndex],
-  );
-
-  if (!open) {
-    return null;
-  }
-
-  return (
-    <div
-      role="listbox"
-      aria-label="MCP prompt picker"
-      className="absolute bottom-full left-0 right-0 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-xs shadow-xl"
-    >
-      <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-[var(--mn-muted)]">
-        <span>MCP Prompts (/)</span>
-        {query && <span className="truncate font-normal">/{query}</span>}
-      </div>
-
-      {items.length === 0 ? (
-        <div className="px-2.5 py-3 text-center text-[11px] text-[var(--mn-muted)]">
-          No MCP prompts available. Connect an MCP server in Settings to expose slash prompts.
-        </div>
-      ) : (
-        <div className="space-y-0.5">
-          {items.map((item, idx) => {
-            const selected = idx === safeIndex;
-            return (
-              <button
-                key={`${item.serverId}:${item.name}`}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                onMouseEnter={() => onSelectedIndexChange(idx)}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => onSelect(item)}
-                className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                  selected
-                    ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
-                    : "text-[var(--mn-text)] hover:bg-[var(--mn-hover)]/60"
-                }`}
-              >
-                <Plug className="h-3.5 w-3.5 shrink-0 text-purple-600 dark:text-purple-400" />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium">/{item.name}</span>
-                  <span className="block truncate text-[10px] text-[var(--mn-muted)]">
-                    {item.serverName}
-                    {item.description ? ` · ${item.description}` : ""}
-                  </span>
                 </span>
               </button>
             );

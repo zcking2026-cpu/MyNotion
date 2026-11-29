@@ -38,6 +38,7 @@ import {
   registerTabEditor,
   useEditorStore,
 } from "../../stores/editorStore";
+import { useMcpStore } from "../../stores/mcpStore";
 import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
 import { SettingsModal, type SettingsTabId } from "../settings/SettingsModal";
 import { CommandPalette } from "./CommandPalette";
@@ -67,6 +68,7 @@ export interface WorkspaceLayoutProps {
   onReadMcpResource?: (resource: McpResourceItem) => Promise<string>;
   onRunMcpPrompt?: (
     prompt: McpPromptItem,
+    args?: Record<string, string>,
   ) => Promise<string | void> | string | void;
 }
 
@@ -128,18 +130,23 @@ export function WorkspaceLayout({
   const statusToast = useEditorStore((s) => s.statusToast);
   const clearToast = useEditorStore((s) => s.clearToast);
   const syncVaultContext = useAiStore((s) => s.syncVaultContext);
+  const syncMcpVaultContext = useMcpStore((s) => s.syncVaultContext);
 
   const aiVaultKey = vaultHash ?? vaultPath ?? null;
   useEffect(() => {
     if (useAiStore.getState().activeVaultKey !== aiVaultKey) {
       void syncVaultContext(aiVaultKey);
     }
-  }, [aiVaultKey, syncVaultContext]);
+    if (useMcpStore.getState().activeVaultKey !== aiVaultKey) {
+      void syncMcpVaultContext(aiVaultKey);
+    }
+  }, [aiVaultKey, syncMcpVaultContext, syncVaultContext]);
 
-  // Abort active AI turns and clear vault chat state if WorkspaceLayout unmounts (e.g., on closeVault)
+  // Abort active AI turns and clear vault-scoped AI/MCP policies if WorkspaceLayout unmounts (e.g., on closeVault)
   useEffect(() => {
     return () => {
       void useAiStore.getState().syncVaultContext(null);
+      void useMcpStore.getState().syncVaultContext(null);
     };
   }, []);
 

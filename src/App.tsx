@@ -3,6 +3,7 @@ import { WelcomeScreen } from "./components/workspace/WelcomeScreen";
 import { WorkspaceLayout } from "./components/workspace/WorkspaceLayout";
 import { useAiStore } from "./stores/aiStore";
 import { useEditorStore } from "./stores/editorStore";
+import { useMcpStore } from "./stores/mcpStore";
 import { useVaultStore } from "./stores/vaultStore";
 
 export default function App() {
@@ -16,6 +17,7 @@ export default function App() {
   useEffect(() => {
     if (!vaultPath) {
       void useAiStore.getState().syncVaultContext(null);
+      void useMcpStore.getState().syncVaultContext(null);
     }
   }, [vaultPath]);
 
