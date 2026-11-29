@@ -1,6 +1,6 @@
 import {
   AlertCircle,
-  FilePlus,
+  Plus,
   Search,
   Trash2,
 } from "lucide-react";
@@ -11,22 +11,6 @@ import type {
   McpResourceItem,
   ToolDefinition,
 } from "../../lib/ai/types";
-import { AgentPanel } from "../ai/AgentPanel";
-import { InlineAiPopover } from "../ai/InlineAiPopover";
-import {
-  EmbeddedDatabaseView,
-  FolderDatabaseView,
-} from "../database/DatabaseView";
-import {
-  type InlineAiTrigger,
-  NotionEditor,
-} from "../editor/NotionEditor";
-import {
-  applyInlineAiToEditor,
-  extractInlineAiContext,
-} from "../editor/inlineAiApply";
-import { splitWikilinkTarget } from "../editor/extensions/WikilinkNode";
-import { resolveWikilinkNote } from "../editor/extensions/WikilinkNode";
 import {
   isTauriRuntime,
   listenVaultFsEvents,
@@ -40,6 +24,24 @@ import {
 } from "../../stores/editorStore";
 import { useMcpStore } from "../../stores/mcpStore";
 import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
+import { AgentPanel } from "../ai/AgentPanel";
+import { InlineAiPopover } from "../ai/InlineAiPopover";
+import {
+  EmbeddedDatabaseView,
+  FolderDatabaseView,
+} from "../database/DatabaseView";
+import {
+  applyInlineAiToEditor,
+  extractInlineAiContext,
+} from "../editor/inlineAiApply";
+import {
+  resolveWikilinkNote,
+  splitWikilinkTarget,
+} from "../editor/extensions/WikilinkNode";
+import {
+  type InlineAiTrigger,
+  NotionEditor,
+} from "../editor/NotionEditor";
 import { SettingsModal, type SettingsTabId } from "../settings/SettingsModal";
 import { CommandPalette } from "./CommandPalette";
 import { ConflictBanner } from "./ConflictBanner";
@@ -98,6 +100,11 @@ export function WorkspaceLayout({
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("llm");
   const [inlineAiSession, setInlineAiSession] =
     useState<InlineAiSession | null>(null);
+  const [addPropertyRequest, setAddPropertyRequest] = useState<{
+    primary: { tabId: string; nonce: number } | null;
+    split: { tabId: string; nonce: number } | null;
+  }>({ primary: null, split: null });
+
   const vaultPath = useVaultStore((s) => s.vaultPath);
   const vaultHash = useVaultStore((s) => s.vaultHash);
   const openTabs = useVaultStore((s) => s.openTabs);
@@ -295,13 +302,26 @@ export function WorkspaceLayout({
   const primaryTab = openTabs.find((t) => t.id === activeTabId) ?? null;
   const splitTab = openTabs.find((t) => t.id === splitTabId) ?? null;
 
+  useEffect(() => {
+    setAddPropertyRequest((prev) => {
+      const nextPrimary =
+        prev.primary && prev.primary.tabId === activeTabId ? prev.primary : null;
+      const nextSplit =
+        prev.split && prev.split.tabId === splitTabId ? prev.split : null;
+      if (nextPrimary === prev.primary && nextSplit === prev.split) {
+        return prev;
+      }
+      return { primary: nextPrimary, split: nextSplit };
+    });
+  }, [activeTabId, splitTabId]);
+
   const renderEditorPane = (
     tab: OpenNoteTab,
     pane: "primary" | "split",
   ) => {
     const editorWidthClass = tab.fullWidth
-      ? "w-full px-6 sm:px-10 pb-20"
-      : "mx-auto w-full max-w-3xl px-4 sm:px-8 pb-20";
+      ? "w-full px-8 sm:px-14 pb-28"
+      : "mx-auto w-full max-w-[680px] px-8 sm:px-14 pb-28";
 
     const isFocused = focusedPane === pane;
 
@@ -310,7 +330,7 @@ export function WorkspaceLayout({
         key={`${pane}:${tab.id}`}
         onMouseDown={() => setFocusedPane(pane)}
         className={`flex min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--mn-bg)] ${
-          splitTab && isFocused ? "ring-1 ring-inset ring-blue-500/20" : ""
+          splitTab && isFocused ? "ring-1 ring-inset ring-[var(--mn-accent)]/20" : ""
         }`}
       >
         {tab.conflict && (
@@ -326,10 +346,10 @@ export function WorkspaceLayout({
         {tab.deletedOnDisk && (
           <div
             role="alert"
-            className="flex items-center justify-between gap-2 border-b border-red-300 bg-red-50 px-4 py-2 text-xs text-red-950 dark:border-red-800 dark:bg-red-950/50 dark:text-red-100"
+            className="flex items-center justify-between gap-2 border-b border-red-500/20 bg-red-500/8 px-4 py-2 text-xs text-red-700 dark:text-red-300"
           >
             <div className="flex items-center gap-2">
-              <AlertCircle className="h-4 w-4 text-red-600" />
+              <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
               <span>
                 <strong>{tab.relPath}</strong> was deleted on disk, but your
                 unsaved buffer is preserved.
@@ -339,14 +359,14 @@ export function WorkspaceLayout({
               <button
                 type="button"
                 onClick={() => void restoreDeletedTab(tab.id)}
-                className="rounded bg-red-700 px-2.5 py-1 font-medium text-white hover:bg-red-800"
+                className="rounded-md bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700"
               >
                 Save to Restore
               </button>
               <button
                 type="button"
                 onClick={() => void closeTab(tab.id)}
-                className="inline-flex items-center gap-1 rounded border border-red-300 px-2 py-1 hover:bg-red-100 dark:border-red-700 dark:hover:bg-red-900"
+                className="inline-flex items-center gap-1 rounded-md border border-red-500/30 px-2 py-1 hover:bg-red-500/10"
               >
                 <Trash2 className="h-3 w-3" />
                 <span>Discard &amp; Close</span>
@@ -355,8 +375,29 @@ export function WorkspaceLayout({
           </div>
         )}
 
-        <PageHeader key={`hdr:${pane}:${tab.id}`} tab={tab} />
-        <PropertiesBar key={`props:${pane}:${tab.id}`} tab={tab} />
+        <PageHeader
+          key={`hdr:${pane}:${tab.id}`}
+          tab={tab}
+          onRequestAddProperty={() =>
+            setAddPropertyRequest((prev) => ({
+              ...prev,
+              [pane]: {
+                tabId: tab.id,
+                nonce:
+                  prev[pane]?.tabId === tab.id ? prev[pane]!.nonce + 1 : 1,
+              },
+            }))
+          }
+        />
+        <PropertiesBar
+          key={`props:${pane}:${tab.id}`}
+          tab={tab}
+          openAddSignal={
+            addPropertyRequest[pane]?.tabId === tab.id
+              ? addPropertyRequest[pane]!.nonce
+              : 0
+          }
+        />
 
         <div className={editorWidthClass}>
           <NotionEditor
@@ -399,17 +440,17 @@ export function WorkspaceLayout({
             role="status"
             className={`flex items-center justify-between border-b px-4 py-1.5 text-xs ${
               statusToast.kind === "error"
-                ? "border-red-300 bg-red-50 text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-100"
+                ? "border-red-500/20 bg-red-500/8 text-red-700 dark:text-red-300"
                 : statusToast.kind === "warning"
-                  ? "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-100"
-                  : "border-blue-200 bg-blue-50 text-blue-900 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-100"
+                  ? "border-amber-500/20 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                  : "border-[var(--mn-border)] bg-[var(--mn-elevated)] text-[var(--mn-text-secondary)]"
             }`}
           >
             <span>{statusToast.message}</span>
             <button
               type="button"
               onClick={clearToast}
-              className="ml-3 text-[11px] underline"
+              className="ml-3 text-[11px] font-medium text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
             >
               Dismiss
             </button>
@@ -433,29 +474,31 @@ export function WorkspaceLayout({
               )}
             </main>
           ) : !primaryTab ? (
-            <main className="flex flex-1 flex-col items-center justify-center px-6 text-center">
+            <main className="flex flex-1 flex-col items-center justify-center bg-[var(--mn-bg)] px-6 text-center">
               <div className="max-w-sm space-y-3">
-                <h2 className="text-base font-semibold">No note open</h2>
-                <p className="text-xs text-[var(--mn-muted)]">
-                  Pick a page from the sidebar, search with{" "}
-                  <kbd className="rounded border border-[var(--mn-border)] px-1">
+                <h2 className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--mn-text)]">
+                  No page open
+                </h2>
+                <p className="text-[13px] leading-relaxed text-[var(--mn-muted)]">
+                  Select a page from the sidebar, search with{" "}
+                  <kbd className="rounded bg-[var(--mn-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--mn-text-secondary)]">
                     Ctrl+K
                   </kbd>
-                  , or create a fresh note.
+                  , or start a blank page.
                 </p>
-                <div className="flex items-center justify-center gap-2 pt-1">
+                <div className="flex items-center justify-center gap-2 pt-2">
                   <button
                     type="button"
                     onClick={() => void createNote("", "Untitled")}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] hover:opacity-90"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
                   >
-                    <FilePlus className="h-3.5 w-3.5" />
-                    <span>New Note</span>
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>New Page</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setCommandPaletteOpen(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs hover:bg-[var(--mn-hover)]"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                   >
                     <Search className="h-3.5 w-3.5" />
                     <span>Search Vault</span>

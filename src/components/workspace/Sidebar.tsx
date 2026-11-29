@@ -3,15 +3,12 @@ import {
   ChevronDown,
   ChevronRight,
   Columns2,
-  FilePlus,
-  FileText,
-  Folder,
-  FolderOpen,
-  FolderPlus,
   Kanban,
   Moon,
+  MoreHorizontal,
   PanelLeftClose,
   Pencil,
+  Plus,
   Search,
   Settings,
   Star,
@@ -20,28 +17,36 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
-import { pickVaultFolder, type VaultTreeNode } from "../../lib/tauri";
-import { useEditorStore } from "../../stores/editorStore";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  type FolderViewMode,
-  noteStemFromPath,
-  useVaultStore,
-} from "../../stores/vaultStore";
+  buildPageTree,
+  countDescendantPages,
+  isDescendantPath,
+  isReservedAssetsChildDir,
+  type PageTreeNode,
+} from "../../lib/pageTree";
+import { pickVaultFolder, toggleMaximizeWindow } from "../../lib/tauri";
+import { useEditorStore } from "../../stores/editorStore";
+import { noteStemFromPath, useVaultStore } from "../../stores/vaultStore";
 
 export interface SidebarProps {
   onOpenSettings?: () => void;
 }
 
-const VIEW_MODES: { mode: FolderViewMode; label: string; Icon: typeof FileText }[] = [
-  { mode: "documents", label: "Docs", Icon: FileText },
-  { mode: "table", label: "Table", Icon: Table2 },
-  { mode: "kanban", label: "Kanban", Icon: Kanban },
-];
-
 function reportSidebarError(err: unknown): void {
   const message = err instanceof Error ? err.message : String(err);
   useEditorStore.getState().showToast(message, "error");
+}
+
+function flattenPageNodes(nodes: PageTreeNode[]): PageTreeNode[] {
+  const result: PageTreeNode[] = [];
+  for (const node of nodes) {
+    result.push(node);
+    if (node.children.length > 0) {
+      result.push(...flattenPageNodes(node.children));
+    }
+  }
+  return result;
 }
 
 export function Sidebar({ onOpenSettings }: SidebarProps) {
@@ -53,17 +58,16 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
   const openTabs = useVaultStore((s) => s.openTabs);
   const activeTabId = useVaultStore((s) => s.activeTabId);
   const splitTabId = useVaultStore((s) => s.splitTabId);
-  const folderViewModes = useVaultStore((s) => s.folderViewModes);
   const activeFolderView = useVaultStore((s) => s.activeFolderView);
 
   const openVault = useVaultStore((s) => s.openVault);
   const createStarterVault = useVaultStore((s) => s.createStarterVault);
   const closeVault = useVaultStore((s) => s.closeVault);
   const openNoteTab = useVaultStore((s) => s.openNoteTab);
+  const openVirtualParentTab = useVaultStore((s) => s.openVirtualParentTab);
   const createNote = useVaultStore((s) => s.createNote);
-  const createFolder = useVaultStore((s) => s.createFolder);
-  const deleteEntry = useVaultStore((s) => s.deleteEntry);
-  const renameOrMoveEntry = useVaultStore((s) => s.renameOrMoveEntry);
+  const moveOrRenamePageNode = useVaultStore((s) => s.moveOrRenamePageNode);
+  const deletePageNode = useVaultStore((s) => s.deletePageNode);
   const toggleFavorite = useVaultStore((s) => s.toggleFavorite);
   const setFolderViewMode = useVaultStore((s) => s.setFolderViewMode);
 
@@ -75,34 +79,71 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
-  const [creatingKind, setCreatingKind] = useState<
-    { kind: "note" | "folder"; dirRel: string } | null
-  >(null);
+  const [creatingTarget, setCreatingTarget] = useState<{ dirRel: string } | null>(
+    null,
+  );
   const [createDraft, setCreateDraft] = useState("");
-  const [renamingRel, setRenamingRel] = useState<string | null>(null);
+  const [menuNodeId, setMenuNodeId] = useState<string | null>(null);
+  const [renamingNodeId, setRenamingNodeId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [confirmDeleteRel, setConfirmDeleteRel] = useState<string | null>(null);
+  const [confirmDeleteNodeId, setConfirmDeleteNodeId] = useState<string | null>(
+    null,
+  );
   const [dragOverDir, setDragOverDir] = useState<string | null>(null);
 
+  const draggingDirRef = useRef<string | null>(null);
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+  const activeMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!switcherOpen && !menuNodeId) {
+      return;
+    }
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (switcherOpen && switcherRef.current && !switcherRef.current.contains(target)) {
+        setSwitcherOpen(false);
+      }
+      if (menuNodeId && activeMenuRef.current && !activeMenuRef.current.contains(target)) {
+        setMenuNodeId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSwitcherOpen(false);
+        setMenuNodeId(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuNodeId, switcherOpen]);
+
   const catalogMap = useMemo(() => {
-    const map = new Map<string, { title: string; icon: string | null }>();
+    const map = new Map<string, { title: string }>();
     for (const item of notesCatalog) {
-      map.set(item.relPath, {
-        title: item.title,
-        icon: item.icon ?? null,
-      });
+      map.set(item.relPath, { title: item.title });
     }
     for (const tab of openTabs) {
-      map.set(tab.relPath, {
-        title: tab.title,
-        icon: tab.icon,
-      });
+      map.set(tab.relPath, { title: tab.title });
     }
     return map;
   }, [notesCatalog, openTabs]);
 
-  const activeNoteRel = openTabs.find((t) => t.id === activeTabId)?.relPath ?? null;
-  const splitNoteRel = openTabs.find((t) => t.id === splitTabId)?.relPath ?? null;
+  const pageTree = useMemo(
+    () => buildPageTree(tree, catalogMap),
+    [tree, catalogMap],
+  );
+
+  const allPageNodes = useMemo(() => flattenPageNodes(pageTree), [pageTree]);
+
+  const activeNoteRel =
+    openTabs.find((t) => t.id === activeTabId)?.relPath ?? null;
+  const splitNoteRel =
+    openTabs.find((t) => t.id === splitTabId)?.relPath ?? null;
 
   const vaultName = useMemo(() => {
     if (!vaultPath) {
@@ -112,63 +153,105 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     return parts[parts.length - 1] ?? vaultPath;
   }, [vaultPath]);
 
-  const isDirExpanded = (dirRel: string): boolean => {
-    if (dirRel in expandedDirs) {
-      return expandedDirs[dirRel];
+  const isNodeExpanded = (node: PageTreeNode, depth: number): boolean => {
+    if (node.childDirRel in expandedDirs) {
+      return expandedDirs[node.childDirRel];
     }
-    return true;
+    return depth === 0 && node.children.length > 0;
   };
 
-  const toggleDir = (dirRel: string) => {
+  const toggleNode = (node: PageTreeNode, depth: number) => {
+    const currentlyExpanded = isNodeExpanded(node, depth);
     setExpandedDirs((prev) => ({
       ...prev,
-      [dirRel]: !isDirExpanded(dirRel),
+      [node.childDirRel]: !currentlyExpanded,
     }));
+  };
+
+  const findDraggedNode = (e: React.DragEvent): PageTreeNode | null => {
+    const byDir =
+      e.dataTransfer?.getData("text/mynotion-pagedir") ||
+      draggingDirRef.current ||
+      "";
+    const byRel = e.dataTransfer?.getData("text/mynotion-relpath") || "";
+
+    if (byDir) {
+      const match = allPageNodes.find(
+        (n) => n.childDirRel.toLowerCase() === byDir.toLowerCase(),
+      );
+      if (match) {
+        return match;
+      }
+    }
+    if (byRel) {
+      const normRel = byRel.replace(/\\/g, "/").toLowerCase();
+      const match = allPageNodes.find(
+        (n) =>
+          (n.noteRelPath && n.noteRelPath.toLowerCase() === normRel) ||
+          n.childDirRel.toLowerCase() === normRel,
+      );
+      if (match) {
+        return match;
+      }
+    }
+    return null;
+  };
+
+  const hasDragPayload = (e: React.DragEvent): boolean => {
+    if (draggingDirRef.current !== null) {
+      return true;
+    }
+    const types = e.dataTransfer?.types;
+    if (!types) {
+      return false;
+    }
+    return (
+      types.includes("text/mynotion-pagedir") ||
+      types.includes("text/mynotion-relpath")
+    );
   };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!creatingKind) {
+    if (!creatingTarget) {
       return;
     }
     const trimmed = createDraft.trim();
     if (!trimmed) {
-      setCreatingKind(null);
+      setCreatingTarget(null);
+      setCreateDraft("");
       return;
     }
+    if (isReservedAssetsChildDir(creatingTarget.dirRel)) {
+      showToast(
+        "Cannot create sub-pages inside Vault-root assets directory.",
+        "error",
+      );
+      setCreatingTarget(null);
+      setCreateDraft("");
+      return;
+    }
+    const targetDir = creatingTarget.dirRel;
+    setCreatingTarget(null);
+    setCreateDraft("");
     try {
-      if (creatingKind.kind === "note") {
-        await createNote(creatingKind.dirRel, trimmed);
-      } else {
-        const nextFolder = creatingKind.dirRel
-          ? `${creatingKind.dirRel}/${trimmed}`
-          : trimmed;
-        await createFolder(nextFolder);
-        setExpandedDirs((prev) => ({ ...prev, [nextFolder]: true }));
+      await createNote(targetDir, trimmed);
+      if (targetDir) {
+        setExpandedDirs((prev) => ({ ...prev, [targetDir]: true }));
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setCreatingKind(null);
-      setCreateDraft("");
     }
   };
 
-  const handleRenameSubmit = async (fromRel: string) => {
-    const cleanStem = renameDraft.trim().replace(/\.md$/i, "");
-    setRenamingRel(null);
-    if (!cleanStem) {
-      return;
-    }
-    const parent = fromRel.includes("/")
-      ? fromRel.slice(0, fromRel.lastIndexOf("/"))
-      : "";
-    const toRel = parent ? `${parent}/${cleanStem}.md` : `${cleanStem}.md`;
-    if (toRel === fromRel) {
+  const handleRenameSubmit = async (node: PageTreeNode) => {
+    const nextTitle = renameDraft.trim();
+    setRenamingNodeId(null);
+    if (!nextTitle || nextTitle === node.title) {
       return;
     }
     try {
-      const result = await renameOrMoveEntry(fromRel, toRel);
+      const result = await moveOrRenamePageNode(node, { newTitle: nextTitle });
       if (!result.moved && result.error) {
         showToast(result.error, "warning");
       }
@@ -177,364 +260,460 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     }
   };
 
-  const handleDropIntoDir = async (
+  const handleDropIntoPage = async (
     e: React.DragEvent,
-    targetDirRel: string,
+    targetParentDirRel: string,
   ) => {
     e.preventDefault();
     e.stopPropagation();
     setDragOverDir(null);
-    const fromRel = e.dataTransfer.getData("text/mynotion-relpath");
-    if (!fromRel) {
-      return;
-    }
-    const fileName = fromRel.split("/").pop() ?? fromRel;
-    const toRel = targetDirRel ? `${targetDirRel}/${fileName}` : fileName;
-    if (toRel === fromRel) {
+
+    const draggedNode = findDraggedNode(e);
+    draggingDirRef.current = null;
+    if (!draggedNode) {
       return;
     }
 
-    const dirtyAffected = openTabs.some(
-      (t) => t.isDirty && !t.conflict && !t.deletedOnDisk,
-    );
-    if (dirtyAffected) {
-      showToast("Saving unsaved edits before moving note...", "info");
+    const normChild = draggedNode.childDirRel;
+    const lastSlash = normChild.lastIndexOf("/");
+    const currentParent = lastSlash === -1 ? "" : normChild.slice(0, lastSlash);
+    if (currentParent.toLowerCase() === targetParentDirRel.toLowerCase()) {
+      return;
     }
 
     try {
-      const res = await renameOrMoveEntry(fromRel, toRel);
-      if (!res.moved && res.error) {
-        showToast(res.error, "warning");
+      const result = await moveOrRenamePageNode(draggedNode, {
+        targetParentDirRel,
+      });
+      if (result.moved && targetParentDirRel) {
+        setExpandedDirs((prev) => ({ ...prev, [targetParentDirRel]: true }));
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), "error");
     }
   };
 
-  const renderTreeNode = (node: VaultTreeNode, depth: number) => {
-    if (node.is_dir) {
-      const expanded = isDirExpanded(node.rel_path);
-      const currentMode = folderViewModes[node.rel_path] ?? "documents";
-      const isFolderActive =
-        activeFolderView?.folderRel === node.rel_path &&
-        activeFolderView.mode !== "documents";
+  const handleStartAddSubpage = (node: PageTreeNode) => {
+    setMenuNodeId(null);
+    if (isReservedAssetsChildDir(node.childDirRel)) {
+      showToast(
+        "Cannot create sub-pages inside Vault-root assets directory.",
+        "error",
+      );
+      return;
+    }
+    setExpandedDirs((prev) => ({ ...prev, [node.childDirRel]: true }));
+    setCreatingTarget({ dirRel: node.childDirRel });
+    setCreateDraft("");
+  };
 
-      return (
-        <div key={node.rel_path}>
+  const handleOpenPage = (node: PageTreeNode) => {
+    if (node.noteRelPath !== null) {
+      void openNoteTab(node.noteRelPath);
+    } else {
+      void openVirtualParentTab(node.childDirRel, node.title);
+    }
+  };
+
+  const renderPageNode = (node: PageTreeNode, depth: number) => {
+    const hasChildren = node.children.length > 0;
+    const expanded = isNodeExpanded(node, depth);
+    const virtualPath = `${node.childDirRel}.md`;
+    const isNoteActive =
+      !activeFolderView &&
+      ((node.noteRelPath !== null &&
+        (node.noteRelPath === activeNoteRel ||
+          node.noteRelPath === splitNoteRel)) ||
+        (node.noteRelPath === null &&
+          (activeNoteRel?.toLowerCase() === virtualPath.toLowerCase() ||
+            splitNoteRel?.toLowerCase() === virtualPath.toLowerCase())));
+    const isDbActive =
+      activeFolderView?.folderRel === node.childDirRel &&
+      activeFolderView.mode !== "documents";
+    const isActive = isNoteActive || isDbActive;
+
+    const openTab = node.noteRelPath
+      ? openTabs.find((t) => t.relPath === node.noteRelPath)
+      : openTabs.find(
+          (t) => t.relPath.toLowerCase() === virtualPath.toLowerCase(),
+        );
+    const isFav =
+      node.noteRelPath !== null && favorites.includes(node.noteRelPath);
+    const isMenuOpen = menuNodeId === node.id;
+    const isCreatingChild = creatingTarget?.dirRel === node.childDirRel;
+    const descendantCount = countDescendantPages(node);
+
+    return (
+      <div key={node.id} className="relative">
+        {renamingNodeId === node.id ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleRenameSubmit(node);
+            }}
+            style={{ paddingLeft: `${depth * 14 + 24}px` }}
+            className="flex h-[29px] items-center gap-1 pr-1.5"
+          >
+            <input
+              type="text"
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setRenamingNodeId(null);
+                }
+              }}
+              aria-label={`Rename ${node.title}`}
+              className="min-w-0 flex-1 rounded-md border border-[var(--mn-accent)] bg-[var(--mn-bg)] px-1.5 py-0.5 text-[12.5px] text-[var(--mn-text)] focus:outline-none"
+              autoFocus
+            />
+            <button
+              type="submit"
+              aria-label="Confirm rename"
+              className="rounded p-0.5 text-[var(--mn-accent)] hover:bg-[var(--mn-hover)]"
+            >
+              <Check className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Cancel rename"
+              onClick={() => setRenamingNodeId(null)}
+              className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </form>
+        ) : (
           <div
-            data-folder-rel={node.rel_path}
-            data-drag-over={dragOverDir === node.rel_path ? "true" : "false"}
-            onDragOver={(e) => {
-              if (e.dataTransfer.types.includes("text/mynotion-relpath")) {
-                e.preventDefault();
-                e.stopPropagation();
-                setDragOverDir(node.rel_path);
+            data-page-dir={node.childDirRel}
+            data-drag-over={dragOverDir === node.childDirRel ? "true" : "false"}
+            draggable
+            onDragStart={(e) => {
+              draggingDirRef.current = node.childDirRel;
+              e.dataTransfer?.setData("text/mynotion-pagedir", node.childDirRel);
+              e.dataTransfer?.setData(
+                "text/mynotion-relpath",
+                node.noteRelPath ?? node.childDirRel,
+              );
+              if (e.dataTransfer) {
+                e.dataTransfer.effectAllowed = "move";
               }
+            }}
+            onDragEnd={() => {
+              draggingDirRef.current = null;
+              setDragOverDir(null);
+            }}
+            onDragOver={(e) => {
+              if (!hasDragPayload(e)) {
+                return;
+              }
+              const draggingDir = draggingDirRef.current;
+              if (
+                (draggingDir && isDescendantPath(draggingDir, node.childDirRel)) ||
+                isReservedAssetsChildDir(node.childDirRel)
+              ) {
+                e.stopPropagation();
+                setDragOverDir(null);
+                return;
+              }
+              e.preventDefault();
+              e.stopPropagation();
+              setDragOverDir(node.childDirRel);
             }}
             onDragLeave={(e) => {
               if (
-                dragOverDir === node.rel_path &&
+                dragOverDir === node.childDirRel &&
                 !e.currentTarget.contains(e.relatedTarget as Node | null)
               ) {
                 setDragOverDir(null);
               }
             }}
-            onDrop={(e) => void handleDropIntoDir(e, node.rel_path)}
-            style={{ paddingLeft: `${depth * 12 + 6}px` }}
-            className={`group flex items-center gap-1 rounded-md py-1 pr-1 text-xs transition-colors ${
-              dragOverDir === node.rel_path
-                ? "bg-blue-500/15 ring-1 ring-blue-500"
-                : isFolderActive
-                  ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
-                  : "text-[var(--mn-text)] hover:bg-[var(--mn-hover)]"
+            onDrop={(e) => void handleDropIntoPage(e, node.childDirRel)}
+            style={{ paddingLeft: `${depth * 14 + 6}px` }}
+            className={`group flex h-[29px] items-center gap-0.5 rounded-[7px] pr-1 text-[13px] transition-colors ${
+              dragOverDir === node.childDirRel
+                ? "bg-[var(--mn-accent-soft)] ring-1 ring-[var(--mn-accent)]"
+                : isActive
+                  ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                  : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
           >
             <button
               type="button"
-              onClick={() => toggleDir(node.rel_path)}
-              aria-label={`Toggle folder ${node.name}`}
-              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (hasChildren) {
+                  toggleNode(node, depth);
+                }
+              }}
+              aria-label={
+                expanded ? `Collapse ${node.title}` : `Expand ${node.title}`
+              }
+              aria-expanded={hasChildren ? expanded : undefined}
+              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded transition-opacity ${
+                hasChildren
+                  ? "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                  : "text-[var(--mn-muted)] opacity-0 group-hover:opacity-25"
+              }`}
             >
-              {expanded ? (
-                <ChevronDown className="h-3 w-3" />
+              {hasChildren && expanded ? (
+                <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
               ) : (
-                <ChevronRight className="h-3 w-3" />
+                <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
               )}
             </button>
 
             <button
               type="button"
-              onClick={() => toggleDir(node.rel_path)}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+              onClick={() => handleOpenPage(node)}
+              className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left"
             >
-              {expanded ? (
-                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
-              ) : (
-                <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
+              <span className="truncate">{node.title}</span>
+              {openTab?.isDirty && (
+                <span
+                  title="Unsaved changes"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--mn-accent)]"
+                />
               )}
-              <span className="truncate font-medium">{node.name}</span>
             </button>
 
-            {/* Folder View Switcher (Docs / Table / Kanban) */}
             <div
               className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
-                isFolderActive
+                isMenuOpen
                   ? "opacity-100"
                   : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
               }`}
             >
-              {VIEW_MODES.map(({ mode, label, Icon }) => (
-                <button
-                  key={mode}
-                  type="button"
-                  title={`${label} view for ${node.name}`}
-                  aria-label={`${node.name} ${label} view`}
-                  onClick={() => setFolderViewMode(node.rel_path, mode)}
-                  className={`rounded p-0.5 ${
-                    currentMode === mode && isFolderActive
-                      ? "bg-[var(--mn-accent)] text-[var(--mn-accent-fg)]"
-                      : "text-[var(--mn-muted)] hover:bg-[var(--mn-bg)] hover:text-[var(--mn-text)]"
-                  }`}
-                >
-                  <Icon className="h-3 w-3" />
-                </button>
-              ))}
               <button
                 type="button"
-                title={`New note in ${node.name}`}
-                aria-label={`New note in ${node.name}`}
-                onClick={() => {
-                  setExpandedDirs((p) => ({ ...p, [node.rel_path]: true }));
-                  setCreatingKind({ kind: "note", dirRel: node.rel_path });
-                  setCreateDraft("");
+                title={`Add sub-page to ${node.title}`}
+                aria-label={`Add sub-page to ${node.title}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleStartAddSubpage(node);
                 }}
-                className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-bg)] hover:text-[var(--mn-text)]"
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--mn-muted)] hover:bg-[var(--mn-active)] hover:text-[var(--mn-text)]"
               >
-                <FilePlus className="h-3 w-3" />
+                <Plus className="h-3 w-3" strokeWidth={1.75} />
               </button>
               <button
                 type="button"
-                title={`Delete folder ${node.name}`}
-                aria-label={`Delete folder ${node.name}`}
-                onClick={() => setConfirmDeleteRel(node.rel_path)}
-                className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-bg)] hover:text-red-600"
+                title={`Page actions for ${node.title}`}
+                aria-label={`Page actions for ${node.title}`}
+                aria-expanded={isMenuOpen}
+                aria-haspopup="menu"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMenuNodeId((prev) => (prev === node.id ? null : node.id));
+                }}
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--mn-muted)] hover:bg-[var(--mn-active)] hover:text-[var(--mn-text)]"
               >
-                <Trash2 className="h-3 w-3" />
+                <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
               </button>
             </div>
           </div>
+        )}
 
-          {confirmDeleteRel === node.rel_path && (
-            <div className="mx-2 my-1 flex items-center justify-between rounded border border-red-300 bg-red-50 px-2 py-1 text-[11px] text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-100">
-              <span className="truncate">Trash folder?</span>
-              <div className="flex gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmDeleteRel(null);
-                    void deleteEntry(node.rel_path).catch(reportSidebarError);
-                  }}
-                  className="rounded bg-red-600 px-1.5 py-0.5 text-white"
-                >
-                  Trash
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteRel(null)}
-                  className="rounded px-1.5 py-0.5 hover:bg-black/10"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
-          {expanded && (
-            <div>
-              {node.children.map((child) => renderTreeNode(child, depth + 1))}
-            </div>
-          )}
-        </div>
-      );
-    }
-
-    const meta = catalogMap.get(node.rel_path);
-    const displayTitle = meta?.title || noteStemFromPath(node.rel_path);
-    const icon = meta?.icon ?? null;
-    const isActive =
-      !activeFolderView &&
-      (node.rel_path === activeNoteRel || node.rel_path === splitNoteRel);
-    const openTab = openTabs.find((t) => t.relPath === node.rel_path);
-    const isFav = favorites.includes(node.rel_path);
-
-    if (renamingRel === node.rel_path) {
-      return (
-        <form
-          key={node.rel_path}
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleRenameSubmit(node.rel_path);
-          }}
-          style={{ paddingLeft: `${depth * 12 + 22}px` }}
-          className="flex items-center gap-1 py-1 pr-1"
-        >
-          <input
-            type="text"
-            value={renameDraft}
-            onChange={(e) => setRenameDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                setRenamingRel(null);
-              }
-            }}
-            aria-label="New file name"
-            className="min-w-0 flex-1 rounded border border-blue-500 bg-[var(--mn-bg)] px-1.5 py-0.5 text-xs focus:outline-none"
-            autoFocus
-          />
-          <button
-            type="submit"
-            aria-label="Confirm rename"
-            className="rounded p-0.5 text-emerald-600 hover:bg-[var(--mn-hover)]"
+        {isMenuOpen && (
+          <div
+            ref={activeMenuRef}
+            role="menu"
+            aria-label={`Actions for ${node.title}`}
+            className="absolute top-7 right-1.5 z-40 w-44 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 text-[12px] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
           >
-            <Check className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Cancel rename"
-            onClick={() => setRenamingRel(null)}
-            className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </form>
-      );
-    }
-
-    return (
-      <div key={node.rel_path}>
-        <div
-          draggable
-          onDragStart={(e) => {
-            e.dataTransfer.setData("text/mynotion-relpath", node.rel_path);
-            e.dataTransfer.effectAllowed = "move";
-          }}
-          style={{ paddingLeft: `${depth * 12 + 20}px` }}
-          className={`group flex items-center gap-1.5 rounded-md py-1 pr-1 text-xs transition-colors ${
-            isActive
-              ? "bg-[var(--mn-hover)] font-medium text-[var(--mn-text)]"
-              : "text-[var(--mn-text)]/90 hover:bg-[var(--mn-hover)]"
-          }`}
-        >
-          <button
-            type="button"
-            onClick={() => void openNoteTab(node.rel_path)}
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-          >
-            {icon ? (
-              <span className="shrink-0 text-xs">{icon}</span>
-            ) : (
-              <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
-            )}
-            <span className="truncate">{displayTitle}</span>
-            {openTab?.isDirty && (
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500" />
-            )}
-          </button>
-
-          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
             <button
               type="button"
-              title={isFav ? "Remove from Favorites" : "Add to Favorites"}
-              aria-label={isFav ? `Unfavorite ${displayTitle}` : `Favorite ${displayTitle}`}
-              onClick={() => void toggleFavorite(node.rel_path)}
-              className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-bg)] hover:text-amber-500"
-            >
-              <Star
-                className={`h-3 w-3 ${isFav ? "fill-amber-400 text-amber-500" : ""}`}
-              />
-            </button>
-            <button
-              type="button"
-              title="Open in Split Pane"
-              aria-label={`Open ${displayTitle} in split pane`}
-              onClick={() => void openNoteTab(node.rel_path, { pane: "split" })}
-              className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-bg)] hover:text-[var(--mn-text)]"
-            >
-              <Columns2 className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              title="Rename file"
-              aria-label={`Rename ${node.name}`}
+              role="menuitem"
               onClick={() => {
-                setRenamingRel(node.rel_path);
-                setRenameDraft(noteStemFromPath(node.rel_path));
+                setMenuNodeId(null);
+                setFolderViewMode(node.childDirRel, "table");
               }}
-              className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-bg)] hover:text-[var(--mn-text)]"
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
             >
-              <Pencil className="h-3 w-3" />
+              <Table2 className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+              <span>Table view</span>
             </button>
             <button
               type="button"
-              title="Move to Trash"
-              aria-label={`Delete ${node.name}`}
-              onClick={() => setConfirmDeleteRel(node.rel_path)}
-              className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-bg)] hover:text-red-600"
+              role="menuitem"
+              onClick={() => {
+                setMenuNodeId(null);
+                setFolderViewMode(node.childDirRel, "kanban");
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
             >
-              <Trash2 className="h-3 w-3" />
+              <Kanban className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+              <span>Board view</span>
+            </button>
+
+            {node.noteRelPath !== null && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const targetRel = node.noteRelPath!;
+                  setMenuNodeId(null);
+                  void toggleFavorite(targetRel);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
+              >
+                <Star
+                  className={`h-3.5 w-3.5 ${
+                    isFav
+                      ? "fill-amber-400 text-amber-500"
+                      : "text-[var(--mn-muted)]"
+                  }`}
+                />
+                <span>{isFav ? "Remove from Favorites" : "Add to Favorites"}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuNodeId(null);
+                if (node.noteRelPath !== null) {
+                  void openNoteTab(node.noteRelPath, { pane: "split" });
+                } else {
+                  void openVirtualParentTab(node.childDirRel, node.title, {
+                    pane: "split",
+                  });
+                }
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
+            >
+              <Columns2 className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+              <span>Open in Split</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuNodeId(null);
+                setRenamingNodeId(node.id);
+                setRenameDraft(node.title);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
+            >
+              <Pencil className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+              <span>Rename</span>
+            </button>
+
+            <div className="my-1 h-px bg-[var(--mn-border)]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuNodeId(null);
+                setConfirmDeleteNodeId(node.id);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-red-600 hover:bg-red-500/10 dark:text-red-400"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Move to Trash</span>
             </button>
           </div>
-        </div>
+        )}
 
-        {confirmDeleteRel === node.rel_path && (
-          <div className="mx-2 my-1 flex items-center justify-between rounded border border-red-300 bg-red-50 px-2 py-1 text-[11px] text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-100">
-            <span className="truncate">Move to Trash?</span>
-            <div className="flex gap-1">
+        {confirmDeleteNodeId === node.id && (
+          <div className="mx-1.5 my-1 flex items-center justify-between gap-2 rounded-lg border border-red-500/25 bg-red-500/8 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300">
+            <span className="truncate">
+              {descendantCount > 0
+                ? `Move "${node.title}" and ${descendantCount} ${
+                    descendantCount === 1 ? "sub-page" : "sub-pages"
+                  } to Trash?`
+                : `Move "${node.title}" to Trash?`}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 onClick={() => {
-                  setConfirmDeleteRel(null);
-                  void deleteEntry(node.rel_path).catch(reportSidebarError);
+                  setConfirmDeleteNodeId(null);
+                  void deletePageNode(node).catch(reportSidebarError);
                 }}
-                className="rounded bg-red-600 px-1.5 py-0.5 text-white"
+                className="rounded-md bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-700"
               >
                 Trash
               </button>
               <button
                 type="button"
-                onClick={() => setConfirmDeleteRel(null)}
-                className="rounded px-1.5 py-0.5 hover:bg-black/10"
+                onClick={() => setConfirmDeleteNodeId(null)}
+                className="rounded-md px-1.5 py-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
               >
                 Cancel
               </button>
             </div>
           </div>
         )}
+
+        {isCreatingChild && (
+          <form
+            onSubmit={(e) => void handleCreateSubmit(e)}
+            style={{ paddingLeft: `${(depth + 1) * 14 + 22}px` }}
+            className="py-0.5 pr-1.5"
+          >
+            <input
+              type="text"
+              value={createDraft}
+              onChange={(e) => setCreateDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setCreatingTarget(null);
+                  setCreateDraft("");
+                }
+              }}
+              placeholder="Sub-page title..."
+              aria-label={`New sub-page in ${node.title}`}
+              className="h-[27px] w-full rounded-md border border-[var(--mn-accent)] bg-[var(--mn-bg)] px-2 text-[12.5px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/60 focus:outline-none"
+              autoFocus
+            />
+          </form>
+        )}
+
+        {expanded && hasChildren && (
+          <div className="space-y-0.5">
+            {node.children.map((child) => renderPageNode(child, depth + 1))}
+          </div>
+        )}
       </div>
     );
   };
 
-  const rootViewMode = folderViewModes[""] ?? "documents";
-  const isRootViewActive =
-    activeFolderView?.folderRel === "" && activeFolderView.mode !== "documents";
+  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a, input")) {
+      return;
+    }
+    void toggleMaximizeWindow().catch(() => {});
+  };
 
   return (
     <aside
       aria-label="Vault Sidebar"
-      className="flex h-full w-64 shrink-0 flex-col border-r border-[var(--mn-border)] bg-[var(--mn-sidebar)] text-[var(--mn-text)] select-none"
+      className="flex h-full w-[240px] shrink-0 flex-col border-r border-[var(--mn-border)] bg-[var(--mn-sidebar)] text-[var(--mn-text)] select-none"
     >
-      {/* Vault Switcher Header */}
-      <div className="relative flex h-10 items-center justify-between border-b border-[var(--mn-border)] px-2.5">
+      {/* Top Vault Switcher (aligned to unified 38px bar) */}
+      <div
+        ref={switcherRef}
+        data-tauri-drag-region
+        onDoubleClick={handleHeaderDoubleClick}
+        className="group relative flex h-[38px] shrink-0 items-center justify-between px-2.5"
+      >
         <button
           type="button"
           onClick={() => setSwitcherOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs font-semibold hover:bg-[var(--mn-hover)]"
+          className="flex min-w-0 flex-1 items-center gap-1 rounded-[7px] px-1.5 py-1 text-left transition-colors hover:bg-[var(--mn-hover)]"
         >
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-[var(--mn-accent)] text-[10px] font-bold text-[var(--mn-accent-fg)]">
-            {vaultName.slice(0, 1).toUpperCase()}
+          <span className="truncate text-[13px] font-semibold tracking-[-0.015em] text-[var(--mn-text)]">
+            {vaultName}
           </span>
-          <span className="truncate">{vaultName}</span>
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
+          <ChevronDown
+            className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+            strokeWidth={1.6}
+          />
         </button>
 
         <button
@@ -542,14 +721,14 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
           aria-label="Collapse sidebar"
           title="Collapse sidebar"
           onClick={() => setSidebarOpen(false)}
-          className="rounded p-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
-          <PanelLeftClose className="h-4 w-4" />
+          <PanelLeftClose className="h-3.5 w-3.5" strokeWidth={1.6} />
         </button>
 
         {switcherOpen && (
-          <div className="absolute top-10 left-2 right-2 z-40 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] p-2 text-xs shadow-xl">
-            <div className="mb-1.5 truncate px-2 text-[11px] text-[var(--mn-muted)]">
+          <div className="absolute top-10 left-2 right-2 z-40 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+            <div className="mb-1 truncate px-2 py-1 text-[11px] text-[var(--mn-muted)]">
               {vaultPath}
             </div>
             {recentVaults.length > 0 && (
@@ -562,11 +741,11 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                       setSwitcherOpen(false);
                       void openVault(rv.root_path).catch(reportSidebarError);
                     }}
-                    className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
+                    className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
                   >
                     <span className="truncate font-medium">{rv.display_name}</span>
                     {rv.root_path === vaultPath && (
-                      <Check className="h-3 w-3 shrink-0 text-blue-500" />
+                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]" />
                     )}
                   </button>
                 ))}
@@ -587,7 +766,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                   reportSidebarError(err);
                 }
               }}
-              className="flex w-full items-center rounded-md px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
+              className="flex w-full items-center rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
             >
               Open Another Folder...
             </button>
@@ -607,7 +786,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                   reportSidebarError(err);
                 }
               }}
-              className="flex w-full items-center rounded-md px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
+              className="flex w-full items-center rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
             >
               Create New Vault...
             </button>
@@ -617,7 +796,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                 setSwitcherOpen(false);
                 void closeVault();
               }}
-              className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+              className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               Return to Welcome Screen
             </button>
@@ -625,49 +804,35 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
         )}
       </div>
 
-      {/* Quick Actions */}
-      <div className="space-y-1 border-b border-[var(--mn-border)]/70 p-2">
+      {/* Borderless Quick Rows */}
+      <div className="space-y-0.5 px-2 pt-1 pb-2">
         <button
           type="button"
           onClick={() => setCommandPaletteOpen(true)}
-          className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          className="flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
-          <span className="flex items-center gap-1.5">
-            <Search className="h-3.5 w-3.5" />
-            <span>Quick Find</span>
+          <span className="flex items-center gap-2">
+            <Search className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
+            <span>Search</span>
           </span>
-          <kbd className="rounded border border-[var(--mn-border)] px-1 text-[10px]">
-            Ctrl+K
-          </kbd>
+          <span className="font-mono text-[10.5px] text-[var(--mn-muted)]">
+            Ctrl K
+          </span>
         </button>
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => {
-              setCreatingKind({ kind: "note", dirRel: "" });
-              setCreateDraft("");
-            }}
-            className="flex flex-1 items-center justify-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs font-medium hover:bg-[var(--mn-hover)]"
-          >
-            <FilePlus className="h-3.5 w-3.5" />
-            <span>New Note</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setCreatingKind({ kind: "folder", dirRel: "" });
-              setCreateDraft("");
-            }}
-            aria-label="New Folder"
-            title="New Folder"
-            className="inline-flex items-center justify-center rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs hover:bg-[var(--mn-hover)]"
-          >
-            <FolderPlus className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setCreatingTarget({ dirRel: "" });
+            setCreateDraft("");
+          }}
+          className="flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+        >
+          <span>New Page</span>
+          <Plus className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
+        </button>
 
-        {creatingKind && (
+        {creatingTarget?.dirRel === "" && (
           <form onSubmit={(e) => void handleCreateSubmit(e)} className="pt-1">
             <input
               type="text"
@@ -675,31 +840,24 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
               onChange={(e) => setCreateDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Escape") {
-                  setCreatingKind(null);
+                  setCreatingTarget(null);
+                  setCreateDraft("");
                 }
               }}
-              placeholder={
-                creatingKind.kind === "note"
-                  ? "Note title..."
-                  : "Folder name..."
-              }
-              aria-label={
-                creatingKind.kind === "note"
-                  ? "New note title"
-                  : "New folder name"
-              }
-              className="w-full rounded-md border border-blue-500 bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
+              placeholder="Page title..."
+              aria-label="New page title"
+              className="h-[28px] w-full rounded-[7px] border border-[var(--mn-accent)] bg-[var(--mn-bg)] px-2 text-[12.5px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/60 focus:outline-none"
               autoFocus
             />
           </form>
         )}
       </div>
 
-      {/* Tree & Favorites */}
+      {/* Favorites & Nested Page Tree */}
       <div
-        className="flex-1 overflow-y-auto px-1.5 py-2"
+        className="flex-1 overflow-y-auto px-2 pb-3"
         onDragOver={(e) => {
-          if (e.dataTransfer.types.includes("text/mynotion-relpath")) {
+          if (hasDragPayload(e)) {
             e.preventDefault();
             setDragOverDir("");
           }
@@ -712,117 +870,120 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
             setDragOverDir(null);
           }
         }}
-        onDrop={(e) => void handleDropIntoDir(e, "")}
+        onDrop={(e) => void handleDropIntoPage(e, "")}
       >
         {favorites.length > 0 && (
           <div className="mb-3">
-            <div className="mb-1 px-2 text-[10px] font-semibold tracking-wider text-[var(--mn-muted)] uppercase">
+            <div className="mb-1 px-2 text-[10px] font-semibold tracking-[0.06em] text-[var(--mn-muted)] uppercase">
               Favorites
             </div>
-            {favorites.map((favRel) => {
-              const meta = catalogMap.get(favRel);
-              const title = meta?.title || noteStemFromPath(favRel);
-              return (
-                <div
-                  key={favRel}
-                  className="group flex items-center gap-1.5 rounded-md px-2 py-1 text-xs hover:bg-[var(--mn-hover)]"
-                >
-                  <button
-                    type="button"
-                    onClick={() => void openNoteTab(favRel)}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+            <div className="space-y-0.5">
+              {favorites.map((favRel) => {
+                const meta = catalogMap.get(favRel);
+                const title = meta?.title || noteStemFromPath(favRel);
+                const isFavActive =
+                  !activeFolderView &&
+                  (favRel === activeNoteRel || favRel === splitNoteRel);
+                return (
+                  <div
+                    key={favRel}
+                    className={`group flex h-[29px] items-center justify-between rounded-[7px] px-2 text-[13px] transition-colors ${
+                      isFavActive
+                        ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                        : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                    }`}
                   >
-                    {meta?.icon ? (
-                      <span className="shrink-0 text-xs">{meta.icon}</span>
-                    ) : (
-                      <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
-                    )}
-                    <span className="truncate">{title}</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Remove ${title} from favorites`}
-                    onClick={() => void toggleFavorite(favRel)}
-                    className="rounded p-0.5 text-amber-500 opacity-0 group-hover:opacity-100 hover:bg-[var(--mn-bg)]"
-                  >
-                    <Star className="h-3 w-3 fill-amber-400" />
-                  </button>
-                </div>
-              );
-            })}
+                    <button
+                      type="button"
+                      onClick={() => void openNoteTab(favRel)}
+                      className="min-w-0 flex-1 truncate text-left"
+                    >
+                      {title}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${title} from favorites`}
+                      title="Remove from Favorites"
+                      onClick={() => void toggleFavorite(favRel)}
+                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mn-active)] hover:text-[var(--mn-text)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 
-        {/* Vault Root Header with Folder View Mode Switcher */}
+        {/* Pages Section Header (Root Dropzone + Subtle Root Views) */}
         <div
-          className={`mb-1 flex items-center justify-between rounded-md px-2 py-1 ${
+          data-page-root="true"
+          data-drag-over={dragOverDir === "" ? "true" : "false"}
+          className={`group/root mb-1 flex items-center justify-between rounded-[7px] px-2 py-1 transition-colors ${
             dragOverDir === ""
-              ? "bg-blue-500/15 ring-1 ring-blue-500"
+              ? "bg-[var(--mn-accent-soft)] ring-1 ring-[var(--mn-accent)]"
               : ""
           }`}
         >
-          <span className="text-[10px] font-semibold tracking-wider text-[var(--mn-muted)] uppercase">
+          <span className="text-[10px] font-semibold tracking-[0.06em] text-[var(--mn-muted)] uppercase">
             Pages
           </span>
-          <div className="flex items-center gap-0.5">
-            {VIEW_MODES.map(({ mode, label, Icon }) => (
-              <button
-                key={mode}
-                type="button"
-                title={`Vault ${label} view`}
-                aria-label={`Vault ${label} view`}
-                onClick={() => setFolderViewMode("", mode)}
-                className={`rounded p-0.5 ${
-                  rootViewMode === mode && isRootViewActive
-                    ? "bg-[var(--mn-accent)] text-[var(--mn-accent-fg)]"
-                    : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-                }`}
-              >
-                <Icon className="h-3 w-3" />
-              </button>
-            ))}
+          <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--mn-muted)] opacity-0 transition-opacity group-hover/root:opacity-100 focus-within:opacity-100">
+            <button
+              type="button"
+              aria-label="Vault Table view"
+              onClick={() => setFolderViewMode("", "table")}
+              className="rounded px-1 py-0.5 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            >
+              Table
+            </button>
+            <button
+              type="button"
+              aria-label="Vault Board view"
+              onClick={() => setFolderViewMode("", "kanban")}
+              className="rounded px-1 py-0.5 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            >
+              Board
+            </button>
           </div>
         </div>
 
-        {tree.length === 0 ? (
-          <p className="px-2 py-4 text-center text-xs text-[var(--mn-muted)]">
-            No notes yet. Click New Note to begin.
+        {pageTree.length === 0 ? (
+          <p className="px-2 py-4 text-center text-[12px] text-[var(--mn-muted)]">
+            No pages yet. Click New Page to begin.
           </p>
         ) : (
           <div className="space-y-0.5">
-            {tree.map((node) => renderTreeNode(node, 0))}
+            {pageTree.map((node) => renderPageNode(node, 0))}
           </div>
         )}
       </div>
 
-      {/* Footer: Theme & Settings */}
-      <div className="flex items-center justify-between border-t border-[var(--mn-border)] px-2.5 py-2 text-xs">
+      {/* Footer: Appearance & Settings */}
+      <div className="flex items-center justify-between border-t border-[var(--mn-border)] px-2.5 py-2 text-[12px]">
         <button
           type="button"
           onClick={() => void toggleTheme()}
           aria-label="Toggle theme"
-          className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          title={theme === "dark" ? "Switch to Light appearance" : "Switch to Dark appearance"}
+          className="inline-flex items-center gap-1.5 rounded-[7px] px-2 py-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
           {theme === "dark" ? (
-            <>
-              <Sun className="h-3.5 w-3.5" />
-              <span>Light</span>
-            </>
+            <Sun className="h-3.5 w-3.5" strokeWidth={1.6} />
           ) : (
-            <>
-              <Moon className="h-3.5 w-3.5" />
-              <span>Dark</span>
-            </>
+            <Moon className="h-3.5 w-3.5" strokeWidth={1.6} />
           )}
+          <span>Appearance</span>
         </button>
 
         <button
           type="button"
           onClick={() => onOpenSettings?.()}
           aria-label="Open Settings"
-          className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          className="inline-flex items-center gap-1.5 rounded-[7px] px-2 py-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
-          <Settings className="h-3.5 w-3.5" />
+          <Settings className="h-3.5 w-3.5" strokeWidth={1.6} />
           <span>Settings</span>
         </button>
       </div>

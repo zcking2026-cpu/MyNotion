@@ -1,21 +1,92 @@
 import {
   AlertTriangle,
+  ChevronRight,
   Columns2,
-  FileText,
   PanelLeft,
   PanelRight,
-  Search,
   Sparkles,
   X,
 } from "lucide-react";
+import { useMemo } from "react";
+import { buildPageTree, getPageAncestors } from "../../lib/pageTree";
+import { toggleMaximizeWindow } from "../../lib/tauri";
 import { useEditorStore } from "../../stores/editorStore";
-import { useVaultStore } from "../../stores/vaultStore";
+import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
+import { WindowControls } from "./WindowControls";
 
 export interface TabBarProps {
   hasAiPanel?: boolean;
 }
 
+interface BreadcrumbSegment {
+  key: string;
+  title: string;
+  noteRelPath: string | null;
+  childDirRel: string | null;
+}
+
+function renderQuietSaveStatus(tab: OpenNoteTab | null) {
+  if (!tab) {
+    return null;
+  }
+  if (tab.conflict) {
+    return (
+      <span
+        aria-live="polite"
+        className="ml-2 shrink-0 text-[11px] font-medium text-amber-600 dark:text-amber-400"
+      >
+        Conflict
+      </span>
+    );
+  }
+  if (tab.saveError) {
+    return (
+      <span
+        aria-live="polite"
+        title={tab.saveError}
+        className="ml-2 shrink-0 text-[11px] font-medium text-red-600 dark:text-red-400"
+      >
+        Save failed
+      </span>
+    );
+  }
+  if (tab.isSaving) {
+    return (
+      <span
+        aria-live="polite"
+        className="ml-2 shrink-0 text-[11px] text-[var(--mn-muted)]"
+      >
+        Saving...
+      </span>
+    );
+  }
+  if (tab.isDirty) {
+    return (
+      <span
+        aria-live="polite"
+        className="ml-2 inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--mn-accent)]"
+      >
+        <span className="h-1.5 w-1.5 rounded-full bg-[var(--mn-accent)]" />
+        <span>Unsaved</span>
+      </span>
+    );
+  }
+  if (tab.isVirtual && !tab.lastSavedAt) {
+    return null;
+  }
+  return (
+    <span
+      aria-live="polite"
+      className="ml-2 shrink-0 text-[11px] text-[var(--mn-muted)]/75"
+    >
+      Saved
+    </span>
+  );
+}
+
 export function TabBar({ hasAiPanel = false }: TabBarProps) {
+  const tree = useVaultStore((s) => s.tree);
+  const notesCatalog = useVaultStore((s) => s.notesCatalog);
   const openTabs = useVaultStore((s) => s.openTabs);
   const activeTabId = useVaultStore((s) => s.activeTabId);
   const splitTabId = useVaultStore((s) => s.splitTabId);
@@ -23,125 +94,374 @@ export function TabBar({ hasAiPanel = false }: TabBarProps) {
   const activeFolderView = useVaultStore((s) => s.activeFolderView);
   const setActiveTab = useVaultStore((s) => s.setActiveTab);
   const closeTab = useVaultStore((s) => s.closeTab);
+  const openNoteTab = useVaultStore((s) => s.openNoteTab);
+  const openVirtualParentTab = useVaultStore((s) => s.openVirtualParentTab);
+  const closeFolderView = useVaultStore((s) => s.closeFolderView);
   const toggleSplitPane = useVaultStore((s) => s.toggleSplitPane);
 
+  const tabsEnabled = useEditorStore((s) => s.tabsEnabled);
   const sidebarOpen = useEditorStore((s) => s.sidebarOpen);
   const toggleSidebar = useEditorStore((s) => s.toggleSidebar);
   const rightDrawerOpen = useEditorStore((s) => s.rightDrawerOpen);
   const toggleRightDrawer = useEditorStore((s) => s.toggleRightDrawer);
   const rightAiPanelOpen = useEditorStore((s) => s.rightAiPanelOpen);
   const toggleRightAiPanel = useEditorStore((s) => s.toggleRightAiPanel);
-  const setCommandPaletteOpen = useEditorStore((s) => s.setCommandPaletteOpen);
+
+  const pageTree = useMemo(() => {
+    const catalogMap = new Map<string, { title: string }>();
+    for (const item of notesCatalog) {
+      catalogMap.set(item.relPath, { title: item.title });
+    }
+    for (const tab of openTabs) {
+      catalogMap.set(tab.relPath, { title: tab.title });
+    }
+    return buildPageTree(tree, catalogMap);
+  }, [notesCatalog, openTabs, tree]);
+
+  const targetTabId =
+    focusedPane === "split" && splitTabId ? splitTabId : activeTabId;
+  const activeTab =
+    openTabs.find((t) => t.id === targetTabId) ??
+    openTabs.find((t) => t.id === activeTabId) ??
+    null;
+
+  const isDatabaseViewActive =
+    Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
+
+  const breadcrumbSegments = useMemo<BreadcrumbSegment[]>(() => {
+    if (isDatabaseViewActive && activeFolderView) {
+      const modeLabel =
+        activeFolderView.mode === "kanban" ? "Board view" : "Table view";
+      if (!activeFolderView.folderRel) {
+        return [
+          {
+            key: "root-pages",
+            title: "Pages",
+            noteRelPath: null,
+            childDirRel: "",
+          },
+          {
+            key: `root-${activeFolderView.mode}`,
+            title: modeLabel,
+            noteRelPath: null,
+            childDirRel: null,
+          },
+        ];
+      }
+      const folderAncestors = getPageAncestors(
+        activeFolderView.folderRel,
+        pageTree,
+      );
+      const baseSegments: BreadcrumbSegment[] =
+        folderAncestors.length > 0
+          ? folderAncestors.map((node) => ({
+              key: node.id,
+              title: node.title,
+              noteRelPath: node.noteRelPath,
+              childDirRel: node.childDirRel,
+            }))
+          : activeFolderView.folderRel
+              .split("/")
+              .filter(Boolean)
+              .map((seg, idx, arr) => ({
+                key: arr.slice(0, idx + 1).join("/"),
+                title: seg,
+                noteRelPath: null,
+                childDirRel: arr.slice(0, idx + 1).join("/"),
+              }));
+      return [
+        ...baseSegments,
+        {
+          key: `${activeFolderView.folderRel}-${activeFolderView.mode}`,
+          title: modeLabel,
+          noteRelPath: null,
+          childDirRel: null,
+        },
+      ];
+    }
+
+    if (!activeTab) {
+      return [];
+    }
+
+    const ancestors = getPageAncestors(activeTab.relPath, pageTree);
+    if (ancestors.length > 0) {
+      return ancestors.map((node) => ({
+        key: node.id,
+        title: node.title,
+        noteRelPath: node.noteRelPath,
+        childDirRel: node.childDirRel,
+      }));
+    }
+
+    const cleanParts = activeTab.relPath
+      .replace(/\.md$/i, "")
+      .split("/")
+      .filter(Boolean);
+    if (cleanParts.length === 0) {
+      return [
+        {
+          key: activeTab.id,
+          title: activeTab.title || "Untitled",
+          noteRelPath: activeTab.relPath,
+          childDirRel: null,
+        },
+      ];
+    }
+    return cleanParts.map((part, idx) => {
+      const isLast = idx === cleanParts.length - 1;
+      const prefix = cleanParts.slice(0, idx + 1).join("/");
+      return {
+        key: isLast ? activeTab.id : prefix,
+        title: isLast ? activeTab.title || part : part,
+        noteRelPath: isLast ? activeTab.relPath : null,
+        childDirRel: prefix,
+      };
+    });
+  }, [activeFolderView, activeTab, isDatabaseViewActive, pageTree]);
+
+  const handleBreadcrumbClick = (segment: BreadcrumbSegment) => {
+    if (segment.key === "root-pages") {
+      closeFolderView();
+      return;
+    }
+    if (segment.noteRelPath) {
+      void openNoteTab(segment.noteRelPath);
+      return;
+    }
+    if (segment.childDirRel) {
+      void openVirtualParentTab(segment.childDirRel, segment.title);
+    }
+  };
+
+  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest("button, a, input, select, textarea, [role='tab']")
+    ) {
+      return;
+    }
+    void toggleMaximizeWindow().catch(() => {});
+  };
+
+  const showCompactBreadcrumbsInTabMode =
+    tabsEnabled &&
+    (breadcrumbSegments.length > 1 || isDatabaseViewActive);
 
   return (
-    <header className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 text-xs">
-      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+    <header
+      data-tauri-drag-region
+      onDoubleClick={handleHeaderDoubleClick}
+      className="flex h-[38px] shrink-0 items-center justify-between border-b border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 text-xs select-none"
+    >
+      <div
+        data-tauri-drag-region
+        className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
+      >
         {!sidebarOpen && (
           <button
             type="button"
             aria-label="Open sidebar"
             title="Open sidebar"
             onClick={toggleSidebar}
-            className="mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            className="inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[7px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
-            <PanelLeft className="h-4 w-4" />
+            <PanelLeft className="h-4 w-4" strokeWidth={1.6} />
           </button>
         )}
 
-        {openTabs.map((tab) => {
-          const isPrimary = !activeFolderView && tab.id === activeTabId;
-          const isSplit = !activeFolderView && tab.id === splitTabId;
-          const isFocused =
-            (focusedPane === "primary" && isPrimary) ||
-            (focusedPane === "split" && isSplit);
+        {!tabsEnabled ? (
+          <div
+            data-tauri-drag-region
+            className="flex min-w-0 items-center gap-1"
+          >
+            {breadcrumbSegments.length > 0 && (
+              <nav
+                aria-label="Page breadcrumbs"
+                className="flex min-w-0 items-center gap-0.5 text-[12.5px]"
+              >
+                {breadcrumbSegments.map((seg, idx) => {
+                  const isLast = idx === breadcrumbSegments.length - 1;
+                  const interactive = Boolean(
+                    seg.noteRelPath || seg.childDirRel !== null,
+                  );
+                  return (
+                    <span
+                      key={seg.key}
+                      className="flex min-w-0 items-center gap-0.5"
+                    >
+                      {idx > 0 && (
+                        <ChevronRight
+                          className="h-3 w-3 shrink-0 text-[var(--mn-muted)]/65"
+                          aria-hidden="true"
+                        />
+                      )}
+                      {interactive ? (
+                        <button
+                          type="button"
+                          aria-label={`Open page ${seg.title}`}
+                          title={seg.title}
+                          onClick={() => handleBreadcrumbClick(seg)}
+                          className={`max-w-[200px] truncate rounded-md px-1.5 py-0.5 transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] ${
+                            isLast
+                              ? "font-medium text-[var(--mn-text)]"
+                              : "text-[var(--mn-muted)]"
+                          }`}
+                        >
+                          {seg.title}
+                        </button>
+                      ) : (
+                        <span className="max-w-[200px] truncate px-1.5 py-0.5 font-medium text-[var(--mn-text)]">
+                          {seg.title}
+                        </span>
+                      )}
+                    </span>
+                  );
+                })}
+              </nav>
+            )}
 
-          return (
+            {!isDatabaseViewActive && renderQuietSaveStatus(activeTab)}
+          </div>
+        ) : (
+          <div
+            data-tauri-drag-region
+            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
+          >
             <div
-              key={tab.id}
-              role="tab"
-              aria-selected={isPrimary || isSplit}
-              onMouseDown={(e) => {
-                if (e.button === 1) {
-                  e.preventDefault();
-                  void closeTab(tab.id);
-                }
-              }}
-              className={`group flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-md border px-2 transition-colors ${
-                isFocused
-                  ? "border-[var(--mn-border)] bg-[var(--mn-bg)] text-[var(--mn-text)] shadow-2xs"
-                  : isPrimary || isSplit
-                    ? "border-[var(--mn-border)] bg-[var(--mn-bg)]/70 text-[var(--mn-text)]"
-                    : "border-transparent text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-              }`}
+              role="tablist"
+              aria-label="Open pages"
+              className="flex min-w-0 items-center gap-1"
             >
-              <button
-                type="button"
-                onClick={() => void setActiveTab(tab.id, focusedPane)}
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-              >
-                {tab.icon ? (
-                  <span className="shrink-0 text-xs">{tab.icon}</span>
-                ) : (
-                  <FileText className="h-3.5 w-3.5 shrink-0 opacity-65" />
-                )}
-                <span className="truncate font-medium">{tab.title}</span>
-              </button>
+              {openTabs.map((tab) => {
+                const isPrimary = !activeFolderView && tab.id === activeTabId;
+                const isSplit = !activeFolderView && tab.id === splitTabId;
+                const isFocused =
+                  (focusedPane === "primary" && isPrimary) ||
+                  (focusedPane === "split" && isSplit);
 
-              {tab.conflict ? (
-                <span title="Conflict with disk changes">
-                  <AlertTriangle className="h-3 w-3 shrink-0 text-amber-500" />
-                </span>
-              ) : tab.isDirty ? (
-                <span
-                  title="Unsaved changes"
-                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500"
-                />
-              ) : null}
+                return (
+                  <div
+                    key={tab.id}
+                    role="tab"
+                    aria-selected={isPrimary || isSplit}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        void closeTab(tab.id);
+                      }
+                    }}
+                    className={`group flex h-[26px] max-w-[176px] shrink-0 items-center gap-1.5 rounded-[7px] px-2 transition-colors ${
+                      isFocused
+                        ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                        : isPrimary || isSplit
+                          ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
+                          : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void setActiveTab(tab.id, focusedPane)}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                    >
+                      <span className="truncate text-[12px]">{tab.title}</span>
+                    </button>
 
-              <button
-                type="button"
-                aria-label={`Close ${tab.title}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void closeTab(tab.id);
-                }}
-                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--mn-hover)]"
-              >
-                <X className="h-3 w-3" />
-              </button>
+                    {tab.conflict ? (
+                      <span title="Conflict with disk changes">
+                        <AlertTriangle className="h-3 w-3 shrink-0 text-amber-500" />
+                      </span>
+                    ) : tab.isDirty ? (
+                      <span
+                        title="Unsaved changes"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--mn-accent)]"
+                      />
+                    ) : null}
+
+                    <button
+                      type="button"
+                      aria-label={`Close ${tab.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void closeTab(tab.id);
+                      }}
+                      className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mn-hover)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
-          );
-        })}
+
+            {showCompactBreadcrumbsInTabMode && (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="h-3.5 w-px shrink-0 bg-[var(--mn-border)]"
+                />
+                <nav
+                  aria-label="Page breadcrumbs"
+                  className="flex shrink-0 items-center gap-0.5 text-[11.5px] text-[var(--mn-muted)]"
+                >
+                  {breadcrumbSegments.map((seg, idx) => {
+                    const isLast = idx === breadcrumbSegments.length - 1;
+                    const interactive = Boolean(
+                      seg.noteRelPath || seg.childDirRel !== null,
+                    );
+                    return (
+                      <span
+                        key={seg.key}
+                        className="flex items-center gap-0.5"
+                      >
+                        {idx > 0 && (
+                          <ChevronRight
+                            className="h-2.5 w-2.5 shrink-0 opacity-60"
+                            aria-hidden="true"
+                          />
+                        )}
+                        {interactive ? (
+                          <button
+                            type="button"
+                            aria-label={`Open page ${seg.title}`}
+                            title={seg.title}
+                            onClick={() => handleBreadcrumbClick(seg)}
+                            className={`max-w-[130px] truncate rounded px-1 py-0.5 transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] ${
+                              isLast ? "text-[var(--mn-text-secondary)]" : ""
+                            }`}
+                          >
+                            {seg.title}
+                          </button>
+                        ) : (
+                          <span className="max-w-[130px] truncate px-1 py-0.5 text-[var(--mn-text-secondary)]">
+                            {seg.title}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })}
+                </nav>
+              </>
+            )}
+          </div>
+        )}
       </div>
 
-      <div className="ml-2 flex shrink-0 items-center gap-1">
-        <button
-          type="button"
-          onClick={() => setCommandPaletteOpen(true)}
-          title="Command Palette (Ctrl+K)"
-          aria-label="Open Command Palette"
-          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 text-[11px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-        >
-          <Search className="h-3 w-3" />
-          <span className="hidden sm:inline">Search</span>
-          <kbd className="rounded border border-[var(--mn-border)] px-1 text-[10px]">
-            Ctrl+K
-          </kbd>
-        </button>
-
+      <div className="ml-2 flex shrink-0 items-center gap-0.5">
         <button
           type="button"
           onClick={() => toggleSplitPane()}
           disabled={openTabs.length === 0}
           aria-label="Toggle Split View"
           title="Toggle Split View (Ctrl+\)"
-          className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:opacity-40 ${
+          className={`inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors disabled:opacity-40 ${
             splitTabId
-              ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
+              ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
               : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           }`}
         >
-          <Columns2 className="h-4 w-4" />
+          <Columns2 className="h-3.5 w-3.5" strokeWidth={1.6} />
+          <span className="hidden lg:inline">Split</span>
         </button>
 
         <button
@@ -149,13 +469,14 @@ export function TabBar({ hasAiPanel = false }: TabBarProps) {
           onClick={() => toggleRightDrawer()}
           aria-label="Toggle Outline and Backlinks"
           title="Outline & Backlinks"
-          className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+          className={`inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors ${
             rightDrawerOpen
-              ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
+              ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
               : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           }`}
         >
-          <PanelRight className="h-4 w-4" />
+          <PanelRight className="h-3.5 w-3.5" strokeWidth={1.6} />
+          <span className="hidden lg:inline">Outline</span>
         </button>
 
         {hasAiPanel && (
@@ -164,16 +485,18 @@ export function TabBar({ hasAiPanel = false }: TabBarProps) {
             onClick={toggleRightAiPanel}
             aria-label="Toggle AI Assistant Panel"
             title="Toggle AI Assistant"
-            className={`inline-flex h-7 items-center gap-1 rounded-md px-2 transition-colors ${
+            className={`inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors ${
               rightAiPanelOpen
-                ? "bg-[var(--mn-accent)] text-[var(--mn-accent-fg)]"
+                ? "bg-[var(--mn-accent-soft)] font-medium text-[var(--mn-accent)]"
                 : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
           >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span className="hidden md:inline font-medium">AI</span>
+            <Sparkles className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <span className="hidden md:inline">Assistant</span>
           </button>
         )}
+
+        <WindowControls showDivider />
       </div>
     </header>
   );

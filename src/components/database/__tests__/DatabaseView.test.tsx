@@ -513,8 +513,11 @@ describe("DatabaseView Table and Kanban views", () => {
 
     // Switch folder "work" to Kanban in Sidebar via WorkspaceLayout
     render(<WorkspaceLayout />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Page actions for work" }),
+    );
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "work Kanban view" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Board view" }));
     });
 
     await waitFor(() => {

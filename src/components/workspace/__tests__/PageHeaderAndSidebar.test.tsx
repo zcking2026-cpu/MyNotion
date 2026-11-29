@@ -1,21 +1,32 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
 import { useEditorStore } from "../../../stores/editorStore";
-import { useVaultStore } from "../../../stores/vaultStore";
+import { type OpenNoteTab, useVaultStore } from "../../../stores/vaultStore";
 import {
   PageHeader,
   resolveCoverStyle,
   sanitizeCoverGradient,
   validateCoverInput,
 } from "../PageHeader";
+import { PropertiesBar } from "../PropertiesBar";
 import { Sidebar } from "../Sidebar";
+import { TabBar } from "../TabBar";
+import { WindowControls } from "../WindowControls";
 
-describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
+describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
     useVaultStore.getState().resetStore?.();
+    useEditorStore.setState({
+      tabsEnabled: false,
+      sidebarOpen: true,
+      rightDrawerOpen: false,
+      rightAiPanelOpen: false,
+      commandPaletteOpen: false,
+    });
     useEditorStore.getState().clearToast();
   });
 
@@ -31,6 +42,9 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
     expect(
       sanitizeCoverGradient("linear-gradient(135deg, #2563eb 0%, #06b6d4 100%)"),
     ).toBe("linear-gradient(135deg, #2563eb 0%, #06b6d4 100%)");
+    // Legacy and Apple Editorial presets both resolve cleanly
+    expect(sanitizeCoverGradient("gradient:sunset")).toContain("linear-gradient(");
+    expect(sanitizeCoverGradient("gradient:mist")).toContain("linear-gradient(");
 
     expect(
       resolveCoverStyle(
@@ -75,7 +89,7 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
     ).toBe("https://example.com/banner.png");
 
     // PageHeader blocks injected gradient cover in Frontmatter & invalid URL input
-    const injectedTab = {
+    const injectedTab: OpenNoteTab = {
       id: "tab-sec",
       relPath: "notes/sec.md",
       title: "Security",
@@ -109,6 +123,258 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
     expect(screen.getByRole("alert").textContent).toContain("Only https://");
   });
 
+  it("test_page_header_has_no_emoji_icon_picker_and_hides_empty_properties", () => {
+    const initialTab: OpenNoteTab = {
+      id: "tab-clean",
+      relPath: "Architecture.md",
+      title: "Architecture",
+      icon: "🧱",
+      cover: null,
+      fullWidth: false,
+      content: "---\ntitle: Architecture\nicon: 🧱\n---\n\nBody text\n",
+      savedContent: "---\ntitle: Architecture\nicon: 🧱\n---\n\nBody text\n",
+      diskHash: "h-clean",
+      diskMtimeMs: 1000,
+      isDirty: false,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+    };
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      openTabs: [initialTab],
+      activeTabId: initialTab.id,
+    });
+
+    function Harness() {
+      const tab = useVaultStore(
+        (s) => s.openTabs.find((t) => t.id === initialTab.id)!,
+      );
+      const [addSignal, setAddSignal] = useState(0);
+      return (
+        <div>
+          <PageHeader
+            tab={tab}
+            onRequestAddProperty={() => setAddSignal((n) => n + 1)}
+          />
+          <PropertiesBar tab={tab} openAddSignal={addSignal} />
+        </div>
+      );
+    }
+
+    const { container } = render(<Harness />);
+
+    // Zero emoji picker / zero emoji rendering / zero Properties (0) clutter
+    expect(screen.queryByText(/Add icon/i)).toBeNull();
+    expect(screen.queryByText(/Change icon/i)).toBeNull();
+    expect(screen.queryByText("🧱")).toBeNull();
+    expect(screen.queryByText(/Properties \(0\)/i)).toBeNull();
+    expect(container.querySelector('[data-testid="properties-bar"]')).toBeNull();
+
+    // Hover-reveal Add property button opens inline add-property form
+    fireEvent.click(screen.getByRole("button", { name: "Add property" }));
+    const keyInput = screen.getByPlaceholderText("Property key (e.g. status)");
+    expect(keyInput).toBeTruthy();
+
+    fireEvent.change(keyInput, { target: { value: "status" } });
+    fireEvent.change(screen.getByPlaceholderText("Value..."), {
+      target: { value: "Active" },
+    });
+    fireEvent.submit(keyInput.closest("form")!);
+
+    expect(screen.getByText("status")).toBeTruthy();
+    expect((screen.getByLabelText("Property status") as HTMLInputElement).value).toBe(
+      "Active",
+    );
+
+    // Editing page title preserves pre-existing YAML icon: non-destructively
+    const titleInput = screen.getByLabelText("Page title");
+    fireEvent.change(titleInput, { target: { value: "System Architecture" } });
+    const updatedContent = useVaultStore.getState().openTabs[0].content;
+    expect(updatedContent).toContain("title: System Architecture");
+    expect(updatedContent).toContain("icon: 🧱");
+  });
+
+  it("test_sidebar_renders_unified_notion_nested_pages_without_new_folder_button", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-notion",
+      app_data_dir: "D:/appdata/vh-notion",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      {
+        rel_path: "Architecture",
+        name: "Architecture",
+        is_dir: true,
+        mtime_ms: 1000,
+        children: [
+          {
+            rel_path: "Architecture/Storage & Sync.md",
+            name: "Storage & Sync.md",
+            is_dir: false,
+            mtime_ms: 1000,
+            children: [],
+          },
+        ],
+      },
+      {
+        rel_path: "Architecture.md",
+        name: "Architecture.md",
+        is_dir: false,
+        mtime_ms: 1000,
+        children: [],
+      },
+      {
+        rel_path: "Alpha.md",
+        name: "Alpha.md",
+        is_dir: false,
+        mtime_ms: 1000,
+        children: [],
+      },
+      {
+        rel_path: "assets",
+        name: "assets",
+        is_dir: true,
+        mtime_ms: 1000,
+        children: [],
+      },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([
+      {
+        rel_path: "Architecture.md",
+        title: "Architecture",
+        icon: "🧱",
+        snippet: "",
+        score: 1,
+        tags: [],
+        frontmatter: {},
+      },
+      {
+        rel_path: "Architecture/Storage & Sync.md",
+        title: "Storage & Sync",
+        icon: null,
+        snippet: "",
+        score: 1,
+        tags: [],
+        frontmatter: {},
+      },
+      {
+        rel_path: "Alpha.md",
+        title: "Alpha",
+        icon: null,
+        snippet: "",
+        score: 1,
+        tags: [],
+        frontmatter: {},
+      },
+    ]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: `---\ntitle: ${relPath.replace(/\.md$/, "").split("/").pop()}\n---\n\nBody\n`,
+      hash: "h-1",
+      mtime_ms: 1000,
+    }));
+    const createSpy = vi
+      .spyOn(tauriApi, "createNoteFile")
+      .mockResolvedValue({
+        rel_path: "Architecture/Data Flow.md",
+        content: "---\ntitle: Data Flow\n---\n\n",
+        hash: "h-df",
+        mtime_ms: 2000,
+      });
+    const moveSubtreeSpy = vi
+      .spyOn(tauriApi, "movePageSubtree")
+      .mockResolvedValue({
+        moved_notes: [
+          {
+            from_rel: "Alpha.md",
+            to_rel: "Architecture/Alpha.md",
+            receipt: { rel_path: "Architecture/Alpha.md", hash: "h-a2", mtime_ms: 3000 },
+          },
+        ],
+        updated_link_files: [],
+        from_dir_rel: null,
+        to_dir_rel: null,
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+
+    const { container } = render(<Sidebar />);
+
+    // No "New Folder" button, no duplicate folder + file rows for Architecture, zero emojis
+    expect(screen.queryByRole("button", { name: /New Folder/i })).toBeNull();
+    expect(screen.getAllByText("Architecture")).toHaveLength(1);
+    expect(screen.queryByText("🧱")).toBeNull();
+
+    // Child page is visible (root with children defaults expanded) and toggles via disclosure
+    expect(screen.getByText("Storage & Sync")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Collapse Architecture" }),
+    );
+    expect(screen.queryByText("Storage & Sync")).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand Architecture" }),
+    );
+    expect(screen.getByText("Storage & Sync")).toBeTruthy();
+
+    // Hover + creates a sub-page directly inside Architecture
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add sub-page to Architecture" }),
+    );
+    const subInput = screen.getByLabelText("New sub-page in Architecture");
+    fireEvent.change(subInput, { target: { value: "Data Flow" } });
+    await act(async () => {
+      fireEvent.submit(subInput.closest("form")!);
+    });
+    expect(createSpy).toHaveBeenCalledWith("Architecture", "Data Flow", null);
+
+    // Clicking + on root assets directory blocks creation with toast
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add sub-page to assets" }),
+    );
+    expect(useEditorStore.getState().statusToast?.kind).toBe("error");
+
+    // Drag-and-drop Alpha onto Architecture calls movePageSubtree into Architecture
+    const alphaRow = container.querySelector('[data-page-dir="Alpha"]') as HTMLElement;
+    const archRow = container.querySelector(
+      '[data-page-dir="Architecture"]',
+    ) as HTMLElement;
+    expect(alphaRow).toBeTruthy();
+    expect(archRow).toBeTruthy();
+
+    const transferData: Record<string, string> = {};
+    const mockDt = {
+      types: ["text/mynotion-pagedir", "text/mynotion-relpath"],
+      effectAllowed: "move",
+      setData(k: string, v: string) {
+        transferData[k] = v;
+      },
+      getData(k: string) {
+        return transferData[k] ?? "";
+      },
+    };
+
+    fireEvent.dragStart(alphaRow, { dataTransfer: mockDt });
+    fireEvent.dragOver(archRow, { dataTransfer: mockDt });
+    expect(archRow.getAttribute("data-drag-over")).toBe("true");
+    await act(async () => {
+      fireEvent.drop(archRow, { dataTransfer: mockDt });
+    });
+
+    expect(moveSubtreeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        from_note_rel: "Alpha.md",
+        to_note_rel: "Architecture/Alpha.md",
+      }),
+    );
+  });
+
   it("test_sidebar_folder_dragover_preserves_highlight_and_rename_error_shows_toast", async () => {
     vi.spyOn(tauriApi, "openVault").mockResolvedValue({
       root_path: "D:/vault",
@@ -139,7 +405,7 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
       hash: "h-1",
       mtime_ms: 1000,
     });
-    vi.spyOn(tauriApi, "planMoveNote").mockRejectedValue(
+    vi.spyOn(tauriApi, "movePageSubtree").mockRejectedValue(
       new Error("AlreadyExists: beta.md"),
     );
 
@@ -148,17 +414,18 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
     });
 
     const { container } = render(<Sidebar />);
-    const folderRow = container.querySelector('[data-folder-rel="docs"]') as HTMLElement;
-    expect(folderRow).toBeTruthy();
+    const docsRow = container.querySelector('[data-page-dir="docs"]') as HTMLElement;
+    expect(docsRow).toBeTruthy();
 
-    fireEvent.dragOver(folderRow, {
+    fireEvent.dragOver(docsRow, {
       dataTransfer: { types: ["text/mynotion-relpath"] },
     });
-    expect(folderRow.getAttribute("data-drag-over")).toBe("true");
+    expect(docsRow.getAttribute("data-drag-over")).toBe("true");
 
-    // Rename alpha.md -> beta, causing planMoveNote to fail cleanly with toast
-    fireEvent.click(screen.getByRole("button", { name: "Rename alpha.md" }));
-    const renameInput = screen.getByLabelText("New file name");
+    // Rename Alpha -> beta via ··· menu, causing movePageSubtree to fail cleanly with toast
+    fireEvent.click(screen.getByRole("button", { name: "Page actions for Alpha" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const renameInput = screen.getByLabelText("Rename Alpha");
     fireEvent.change(renameInput, { target: { value: "beta" } });
     await act(async () => {
       fireEvent.submit(renameInput.closest("form")!);
@@ -183,7 +450,15 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
         name: "docs",
         is_dir: true,
         mtime_ms: 1000,
-        children: [],
+        children: [
+          {
+            rel_path: "docs/guide.md",
+            name: "guide.md",
+            is_dir: false,
+            mtime_ms: 1000,
+            children: [],
+          },
+        ],
       },
       {
         rel_path: "alpha.md",
@@ -226,7 +501,8 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
     render(<Sidebar />);
 
     // 1. Delete note failure surfaces error toast
-    fireEvent.click(screen.getByRole("button", { name: "Delete alpha.md" }));
+    fireEvent.click(screen.getByRole("button", { name: "Page actions for alpha" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Move to Trash" }));
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Trash" }));
     });
@@ -237,9 +513,11 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
       });
     });
 
-    // 2. Delete folder failure surfaces error toast
+    // 2. Delete parent page with sub-pages shows sub-page count & surfaces error toast
     useEditorStore.getState().clearToast();
-    fireEvent.click(screen.getByRole("button", { name: "Delete folder docs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Page actions for docs" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Move to Trash" }));
+    expect(screen.getByText(/1 sub-page/i)).toBeTruthy();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Trash" }));
     });
@@ -297,5 +575,143 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
         kind: "error",
       });
     });
+  });
+
+  it("test_tabbar_switches_between_pure_breadcrumbs_and_multitab_mode", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-tb",
+      app_data_dir: "D:/appdata/vh-tb",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      {
+        rel_path: "Architecture.md",
+        name: "Architecture.md",
+        is_dir: false,
+        mtime_ms: 1000,
+        children: [],
+      },
+      {
+        rel_path: "Architecture",
+        name: "Architecture",
+        is_dir: true,
+        mtime_ms: 1000,
+        children: [
+          {
+            rel_path: "Architecture/Storage & Sync.md",
+            name: "Storage & Sync.md",
+            is_dir: false,
+            mtime_ms: 1000,
+            children: [],
+          },
+        ],
+      },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([
+      {
+        rel_path: "Architecture.md",
+        title: "Architecture",
+        icon: null,
+        snippet: "",
+        score: 1,
+        tags: [],
+        frontmatter: {},
+      },
+      {
+        rel_path: "Architecture/Storage & Sync.md",
+        title: "Storage & Sync",
+        icon: null,
+        snippet: "",
+        score: 1,
+        tags: [],
+        frontmatter: {},
+      },
+    ]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const readSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockImplementation(async (relPath) => ({
+        rel_path: relPath,
+        content: `---\ntitle: ${relPath.replace(/\.md$/, "").split("/").pop()}\n---\n\nBody\n`,
+        hash: "h-1",
+        mtime_ms: 1000,
+      }));
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Architecture/Storage & Sync.md");
+    });
+
+    // 1. Default tabsEnabled: false -> pure clickable breadcrumbs, no role="tab", no Search button
+    useEditorStore.setState({ tabsEnabled: false });
+    const { rerender } = render(<TabBar hasAiPanel />);
+
+    expect(screen.queryAllByRole("tab")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: /Open Command Palette/i })).toBeNull();
+    const breadcrumbsNav = screen.getByRole("navigation", {
+      name: "Page breadcrumbs",
+    });
+    expect(breadcrumbsNav.textContent).toContain("Architecture");
+    expect(breadcrumbsNav.textContent).toContain("Storage & Sync");
+    expect(breadcrumbsNav.textContent).not.toContain(".md");
+
+    // 2. Enable tabsEnabled: true -> pill tabs + compact breadcrumbs
+    act(() => {
+      useEditorStore.setState({ tabsEnabled: true });
+    });
+    rerender(<TabBar hasAiPanel />);
+
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs.length).toBeGreaterThanOrEqual(1);
+    const compactNav = screen.getByRole("navigation", {
+      name: "Page breadcrumbs",
+    });
+    expect(compactNav.textContent).toContain("Architecture");
+    expect(compactNav.textContent).toContain("Storage & Sync");
+
+    // Clicking parent ancestor breadcrumb opens Architecture.md
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Open page Architecture" }),
+      );
+    });
+    expect(readSpy).toHaveBeenCalledWith("Architecture.md");
+  });
+
+  it("test_window_controls_hidden_outside_tauri_and_invokes_window_actions_in_tauri", async () => {
+    const { container, rerender } = render(<WindowControls />);
+    expect(container.firstChild).toBeNull();
+
+    vi.spyOn(tauriApi, "isTauriRuntime").mockReturnValue(true);
+    const minSpy = vi.spyOn(tauriApi, "minimizeWindow").mockResolvedValue();
+    const maxSpy = vi
+      .spyOn(tauriApi, "toggleMaximizeWindow")
+      .mockResolvedValue();
+    const closeSpy = vi.spyOn(tauriApi, "closeWindow").mockResolvedValue();
+    vi.spyOn(tauriApi, "isWindowMaximized")
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+
+    rerender(<WindowControls />);
+
+    const minBtn = await screen.findByRole("button", { name: "Minimize window" });
+    const maxBtn = screen.getByRole("button", { name: "Maximize window" });
+    const closeBtn = screen.getByRole("button", { name: "Close window" });
+
+    fireEvent.click(minBtn);
+    expect(minSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      fireEvent.click(maxBtn);
+    });
+    expect(maxSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Restore window" }),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(closeBtn);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });

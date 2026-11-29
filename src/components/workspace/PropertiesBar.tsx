@@ -1,5 +1,5 @@
-import { ChevronDown, ChevronRight, Plus, Tag, Trash2, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, Plus, Trash2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { parseFrontmatter, patchFrontmatter } from "../../lib/markdown";
 import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
 
@@ -9,9 +9,10 @@ type NewPropType = "text" | "number" | "checkbox" | "tags";
 
 export interface PropertiesBarProps {
   tab: OpenNoteTab;
+  openAddSignal?: number;
 }
 
-export function PropertiesBar({ tab }: PropertiesBarProps) {
+export function PropertiesBar({ tab, openAddSignal = 0 }: PropertiesBarProps) {
   const markTabDirty = useVaultStore((s) => s.markTabDirty);
 
   const parsed = useMemo(() => parseFrontmatter(tab.content), [tab.content]);
@@ -29,6 +30,20 @@ export function PropertiesBar({ tab }: PropertiesBarProps) {
   const [newType, setNewType] = useState<NewPropType>("text");
   const [newValue, setNewValue] = useState("");
   const [tagDrafts, setTagDrafts] = useState<Record<string, string>>({});
+
+  const lastSignalRef = useRef(0);
+
+  useEffect(() => {
+    if (openAddSignal > lastSignalRef.current) {
+      lastSignalRef.current = openAddSignal;
+      setExpanded(true);
+      setAdding(true);
+    }
+  }, [openAddSignal]);
+
+  if (propertyEntries.length === 0 && !adding) {
+    return null;
+  }
 
   const applyPatch = (updates: Record<string, unknown | undefined>) => {
     const nextRaw = patchFrontmatter(tab.content, updates);
@@ -65,174 +80,183 @@ export function PropertiesBar({ tab }: PropertiesBarProps) {
   };
 
   const containerWidthClass = tab.fullWidth
-    ? "w-full px-8 sm:px-12"
-    : "mx-auto w-full max-w-3xl px-6 sm:px-10";
+    ? "w-full px-8 sm:px-14"
+    : "mx-auto w-full max-w-[680px] px-8 sm:px-14";
 
   return (
-    <div className={`${containerWidthClass} pb-2 text-xs`}>
-      <div className="rounded-lg border border-transparent hover:border-[var(--mn-border)]/70">
-        <div className="flex items-center justify-between py-1">
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-          >
-            {expanded ? (
-              <ChevronDown className="h-3.5 w-3.5" />
-            ) : (
-              <ChevronRight className="h-3.5 w-3.5" />
-            )}
-            <span>Properties ({propertyEntries.length})</span>
-          </button>
+    <div
+      data-testid="properties-bar"
+      className={`${containerWidthClass} group/props pb-4 text-xs`}
+    >
+      <div className="border-b border-[var(--mn-border)] pb-3">
+        {propertyEntries.length > 0 && (
+          <div className="mb-1.5 flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            >
+              {expanded ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronRight className="h-3 w-3" />
+              )}
+              <span>Properties</span>
+            </button>
+          </div>
+        )}
 
-          <button
-            type="button"
-            onClick={() => {
-              setExpanded(true);
-              setAdding((v) => !v);
-            }}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-          >
-            <Plus className="h-3 w-3" />
-            <span>Add property</span>
-          </button>
-        </div>
-
-        {expanded && (
-          <div className="space-y-1.5 border-t border-[var(--mn-border)]/60 pt-2 pb-2">
-            {propertyEntries.length === 0 && !adding && (
-              <p className="px-2 py-1 text-[11px] text-[var(--mn-muted)]">
-                No YAML Frontmatter properties yet. Add tags, status, priority, or custom fields.
-              </p>
-            )}
-
+        {(expanded || adding) && (
+          <div className="space-y-1">
             {propertyEntries.map(([key, value]) => (
               <div
                 key={key}
-                className="group flex items-center gap-2 rounded-md px-2 py-1 hover:bg-[var(--mn-hover)]/50"
+                className="group grid grid-cols-[100px_1fr] items-center gap-2 rounded-[7px] px-1 py-1 hover:bg-[var(--mn-hover)]/60"
               >
-                <span className="w-28 shrink-0 truncate font-medium text-[var(--mn-muted)]">
+                <span className="truncate text-[12px] text-[var(--mn-muted)]">
                   {key}
                 </span>
 
-                <div className="min-w-0 flex-1">
-                  {typeof value === "boolean" ? (
-                    <label className="inline-flex cursor-pointer items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={value}
-                        onChange={(e) =>
-                          applyPatch({ [key]: e.target.checked })
-                        }
-                        className="h-3.5 w-3.5 rounded border-[var(--mn-border)]"
-                      />
-                      <span className="text-[11px] text-[var(--mn-muted)]">
-                        {value ? "True" : "False"}
-                      </span>
-                    </label>
-                  ) : typeof value === "number" ? (
-                    <input
-                      type="number"
-                      aria-label={`Property ${key}`}
-                      value={Number.isFinite(value) ? value : 0}
-                      onChange={(e) => {
-                        const n = Number(e.target.value);
-                        if (Number.isFinite(n)) {
-                          applyPatch({ [key]: n });
-                        }
-                      }}
-                      className="w-full rounded border border-transparent bg-transparent px-1.5 py-0.5 text-[var(--mn-text)] focus:border-[var(--mn-border)] focus:bg-[var(--mn-bg)] focus:outline-none"
-                    />
-                  ) : Array.isArray(value) ? (
-                    <div className="flex flex-wrap items-center gap-1">
-                      {value.map((item, idx) => (
-                        <span
-                          key={`${String(item)}-${idx}`}
-                          className="inline-flex items-center gap-1 rounded-full bg-[var(--mn-hover)] px-2 py-0.5 text-[11px] text-[var(--mn-text)]"
-                        >
-                          <Tag className="h-2.5 w-2.5 opacity-60" />
-                          <span>{String(item)}</span>
-                          <button
-                            type="button"
-                            aria-label={`Remove ${String(item)}`}
-                            onClick={() => {
-                              const nextArr = value.filter((_, i) => i !== idx);
-                              applyPatch({ [key]: nextArr });
-                            }}
-                            className="rounded-full hover:text-red-500"
-                          >
-                            <X className="h-2.5 w-2.5" />
-                          </button>
+                <div className="flex min-w-0 items-center gap-1">
+                  <div className="min-w-0 flex-1">
+                    {typeof value === "boolean" ? (
+                      <label className="inline-flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={value}
+                          onChange={(e) =>
+                            applyPatch({ [key]: e.target.checked })
+                          }
+                          className="h-3.5 w-3.5 rounded accent-[var(--mn-accent)]"
+                        />
+                        <span className="text-[12px] text-[var(--mn-text-secondary)]">
+                          {value ? "True" : "False"}
                         </span>
-                      ))}
+                      </label>
+                    ) : typeof value === "number" ? (
                       <input
-                        type="text"
-                        placeholder="+ item"
-                        value={tagDrafts[key] ?? ""}
-                        onChange={(e) =>
-                          setTagDrafts((prev) => ({
-                            ...prev,
-                            [key]: e.target.value,
-                          }))
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            const nextTag = (tagDrafts[key] ?? "").trim();
-                            if (nextTag) {
-                              applyPatch({ [key]: [...value, nextTag] });
-                              setTagDrafts((prev) => ({ ...prev, [key]: "" }));
-                            }
+                        type="number"
+                        aria-label={`Property ${key}`}
+                        value={Number.isFinite(value) ? value : 0}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          if (Number.isFinite(n)) {
+                            applyPatch({ [key]: n });
                           }
                         }}
-                        className="w-20 bg-transparent px-1 py-0.5 text-[11px] placeholder:text-[var(--mn-muted)] focus:outline-none"
+                        className="w-full rounded bg-transparent px-1 py-0.5 text-[12px] text-[var(--mn-text)] focus:bg-[var(--mn-bg)] focus:outline-none"
                       />
-                    </div>
-                  ) : (
-                    <input
-                      type="text"
-                      aria-label={`Property ${key}`}
-                      value={
-                        value === null || value === undefined
-                          ? ""
-                          : typeof value === "object"
-                            ? JSON.stringify(value)
-                            : String(value)
-                      }
-                      onChange={(e) => applyPatch({ [key]: e.target.value })}
-                      className="w-full rounded border border-transparent bg-transparent px-1.5 py-0.5 text-[var(--mn-text)] focus:border-[var(--mn-border)] focus:bg-[var(--mn-bg)] focus:outline-none"
-                    />
-                  )}
-                </div>
+                    ) : Array.isArray(value) ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {value.map((item, idx) => (
+                          <span
+                            key={`${String(item)}-${idx}`}
+                            className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-elevated)] px-2 py-0.5 text-[11px] text-[var(--mn-text-secondary)]"
+                          >
+                            <span>{String(item)}</span>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${String(item)}`}
+                              onClick={() => {
+                                const nextArr = value.filter((_, i) => i !== idx);
+                                applyPatch({ [key]: nextArr });
+                              }}
+                              className="rounded-full text-[var(--mn-muted)] hover:text-red-500"
+                            >
+                              <X className="h-2.5 w-2.5" />
+                            </button>
+                          </span>
+                        ))}
+                        <input
+                          type="text"
+                          placeholder="+ item"
+                          value={tagDrafts[key] ?? ""}
+                          onChange={(e) =>
+                            setTagDrafts((prev) => ({
+                              ...prev,
+                              [key]: e.target.value,
+                            }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              const nextTag = (tagDrafts[key] ?? "").trim();
+                              if (nextTag) {
+                                applyPatch({ [key]: [...value, nextTag] });
+                                setTagDrafts((prev) => ({ ...prev, [key]: "" }));
+                              }
+                            }
+                          }}
+                          className="w-20 bg-transparent px-1 py-0.5 text-[11px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:outline-none"
+                        />
+                      </div>
+                    ) : (
+                      <input
+                        type="text"
+                        aria-label={`Property ${key}`}
+                        value={
+                          value === null || value === undefined
+                            ? ""
+                            : typeof value === "object"
+                              ? JSON.stringify(value)
+                              : String(value)
+                        }
+                        onChange={(e) => applyPatch({ [key]: e.target.value })}
+                        className="w-full rounded bg-transparent px-1 py-0.5 text-[12px] text-[var(--mn-text)] focus:bg-[var(--mn-bg)] focus:outline-none"
+                      />
+                    )}
+                  </div>
 
-                <button
-                  type="button"
-                  aria-label={`Delete property ${key}`}
-                  onClick={() => applyPatch({ [key]: undefined })}
-                  className="rounded p-1 text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--mn-hover)] hover:text-red-600"
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete property ${key}`}
+                    onClick={() => applyPatch({ [key]: undefined })}
+                    className="rounded p-1 text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mn-hover)] hover:text-red-600"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
             ))}
+
+            {!adding && (
+              <button
+                type="button"
+                onClick={() => {
+                  setExpanded(true);
+                  setAdding(true);
+                }}
+                className="mt-1 inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] text-[var(--mn-muted)] opacity-0 transition-opacity group-hover/props:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              >
+                <Plus className="h-3 w-3" />
+                <span>Add property</span>
+              </button>
+            )}
 
             {adding && (
               <form
                 onSubmit={handleAddProperty}
-                className="flex flex-wrap items-center gap-1.5 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] p-2"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setAdding(false);
+                  }
+                }}
+                className="mt-1.5 flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-elevated)]/65 p-2"
               >
                 <input
                   type="text"
                   placeholder="Property key (e.g. status)"
+                  aria-label="Property key"
                   value={newKey}
                   onChange={(e) => setNewKey(e.target.value)}
-                  className="w-36 rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
+                  className="w-36 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
                   autoFocus
                 />
                 <select
+                  aria-label="Property type"
                   value={newType}
                   onChange={(e) => setNewType(e.target.value as NewPropType)}
-                  className="rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
+                  className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
                 >
                   <option value="text">Text</option>
                   <option value="number">Number</option>
@@ -241,6 +265,7 @@ export function PropertiesBar({ tab }: PropertiesBarProps) {
                 </select>
                 <input
                   type="text"
+                  aria-label="Property value"
                   placeholder={
                     newType === "tags"
                       ? "tag1, tag2"
@@ -250,18 +275,18 @@ export function PropertiesBar({ tab }: PropertiesBarProps) {
                   }
                   value={newValue}
                   onChange={(e) => setNewValue(e.target.value)}
-                  className="min-w-[120px] flex-1 rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
+                  className="min-w-[120px] flex-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
                 />
                 <button
                   type="submit"
-                  className="rounded bg-[var(--mn-accent)] px-2.5 py-1 font-medium text-[var(--mn-accent-fg)]"
+                  className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 font-medium text-[var(--mn-accent-fg)]"
                 >
                   Add
                 </button>
                 <button
                   type="button"
                   onClick={() => setAdding(false)}
-                  className="rounded px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+                  className="rounded-lg px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                 >
                   Cancel
                 </button>

@@ -641,8 +641,11 @@ describe("InlineAiPopover & diff utils", () => {
       await screen.findByRole("dialog", { name: "Inline AI assistant" }),
     ).toBeTruthy();
 
+    fireEvent.click(
+      screen.getByRole("button", { name: "Page actions for work" }),
+    );
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "work Table view" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Table view" }));
     });
     await waitFor(() => {
       expect(

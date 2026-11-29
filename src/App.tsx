@@ -8,11 +8,11 @@ import { useVaultStore } from "./stores/vaultStore";
 
 export default function App() {
   const vaultPath = useVaultStore((s) => s.vaultPath);
-  const hydrateTheme = useEditorStore((s) => s.hydrateTheme);
+  const hydrateUiSettings = useEditorStore((s) => s.hydrateUiSettings);
 
   useEffect(() => {
-    void hydrateTheme();
-  }, [hydrateTheme]);
+    void hydrateUiSettings();
+  }, [hydrateUiSettings]);
 
   useEffect(() => {
     if (!vaultPath) {
