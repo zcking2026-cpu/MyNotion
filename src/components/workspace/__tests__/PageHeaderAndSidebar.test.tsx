@@ -196,6 +196,31 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     const updatedContent = useVaultStore.getState().openTabs[0].content;
     expect(updatedContent).toContain("title: System Architecture");
     expect(updatedContent).toContain("icon: 🧱");
+
+    // Clicking Add cover with mouseDown + click opens, and second mouseDown + click toggles closed
+    const addCoverBtn = screen.getByRole("button", { name: "Add cover" });
+    fireEvent.mouseDown(addCoverBtn);
+    fireEvent.click(addCoverBtn);
+    expect(screen.getByText("Page Cover")).toBeTruthy();
+
+    fireEvent.mouseDown(addCoverBtn);
+    fireEvent.click(addCoverBtn);
+    expect(screen.queryByText("Page Cover")).toBeNull();
+
+    // Reopen, pick a cover gradient, then verify Change cover trigger also toggles closed cleanly
+    fireEvent.mouseDown(addCoverBtn);
+    fireEvent.click(addCoverBtn);
+    fireEvent.click(screen.getByRole("button", { name: "Mist cover" }));
+    expect(screen.queryByText("Page Cover")).toBeNull();
+
+    const changeCoverBtns = screen.getAllByRole("button", { name: "Change cover" });
+    fireEvent.mouseDown(changeCoverBtns[0]);
+    fireEvent.click(changeCoverBtns[0]);
+    expect(screen.getByText("Page Cover")).toBeTruthy();
+
+    fireEvent.mouseDown(changeCoverBtns[0]);
+    fireEvent.click(changeCoverBtns[0]);
+    expect(screen.queryByText("Page Cover")).toBeNull();
   });
 
   it("test_sidebar_renders_unified_notion_nested_pages_without_new_folder_button", async () => {
@@ -322,6 +347,22 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       screen.getByRole("button", { name: "Expand Architecture" }),
     );
     expect(screen.getByText("Storage & Sync")).toBeTruthy();
+
+    // Hover ··· menu toggles open AND closes on second click (mouseDown + click)
+    const archActionsBtn = screen.getByRole("button", {
+      name: "Page actions for Architecture",
+    });
+    fireEvent.mouseDown(archActionsBtn);
+    fireEvent.click(archActionsBtn);
+    expect(
+      screen.getByRole("menu", { name: "Actions for Architecture" }),
+    ).toBeTruthy();
+
+    fireEvent.mouseDown(archActionsBtn);
+    fireEvent.click(archActionsBtn);
+    expect(
+      screen.queryByRole("menu", { name: "Actions for Architecture" }),
+    ).toBeNull();
 
     // Hover + creates a sub-page directly inside Architecture
     fireEvent.click(
@@ -655,17 +696,24 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     expect(breadcrumbsNav.textContent).toContain("Storage & Sync");
     expect(breadcrumbsNav.textContent).not.toContain(".md");
 
-    // 2. Enable tabsEnabled: true -> pill tabs + compact breadcrumbs
-    act(() => {
+    // 2. Enable tabsEnabled: true -> scrollable tablist + non-overlapping compact breadcrumbs
+    await act(async () => {
       useEditorStore.setState({ tabsEnabled: true });
+      await useVaultStore.getState().openNoteTab("Architecture.md");
+      await useVaultStore.getState().openNoteTab("Architecture/Storage & Sync.md");
     });
     rerender(<TabBar hasAiPanel />);
 
+    const tablist = screen.getByRole("tablist", { name: "Open pages" });
+    expect(tablist.className).toContain("overflow-x-auto");
+    expect(tablist.className).toContain("min-w-0");
     const tabs = screen.getAllByRole("tab");
-    expect(tabs.length).toBeGreaterThanOrEqual(1);
+    expect(tabs.length).toBeGreaterThanOrEqual(2);
     const compactNav = screen.getByRole("navigation", {
       name: "Page breadcrumbs",
     });
+    expect(compactNav.className).toContain("shrink-0");
+    expect(tablist.contains(compactNav)).toBe(false);
     expect(compactNav.textContent).toContain("Architecture");
     expect(compactNav.textContent).toContain("Storage & Sync");
 

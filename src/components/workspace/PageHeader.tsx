@@ -204,6 +204,8 @@ export function PageHeader({ tab, onRequestAddProperty }: PageHeaderProps) {
 
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const coverPopoverRef = useRef<HTMLDivElement | null>(null);
+  const coverBannerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const coverActionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const lastTabIdRef = useRef(tab.id);
 
   useEffect(() => {
@@ -223,9 +225,12 @@ export function PageHeader({ tab, onRequestAddProperty }: PageHeaderProps) {
       return;
     }
     const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
       if (
         coverPopoverRef.current &&
-        !coverPopoverRef.current.contains(e.target as Node | null)
+        !coverPopoverRef.current.contains(target) &&
+        !coverBannerTriggerRef.current?.contains(target) &&
+        !coverActionTriggerRef.current?.contains(target)
       ) {
         setCoverMenuOpen(false);
       }
@@ -321,6 +326,7 @@ export function PageHeader({ tab, onRequestAddProperty }: PageHeaderProps) {
 
           <div className="absolute right-4 bottom-3 flex items-center gap-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100">
             <button
+              ref={coverBannerTriggerRef}
               type="button"
               onClick={() => setCoverMenuOpen((v) => !v)}
               className="rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] px-2.5 py-1 text-xs font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] backdrop-blur-md hover:bg-[var(--mn-surface)]"
@@ -349,6 +355,7 @@ export function PageHeader({ tab, onRequestAddProperty }: PageHeaderProps) {
             }`}
           >
             <button
+              ref={coverActionTriggerRef}
               type="button"
               onClick={() => setCoverMenuOpen((v) => !v)}
               className="rounded-md px-2 py-0.5 transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"

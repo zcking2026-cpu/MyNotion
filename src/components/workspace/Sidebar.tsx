@@ -94,6 +94,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
   const draggingDirRef = useRef<string | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const activeMenuRef = useRef<HTMLDivElement | null>(null);
+  const activeMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!switcherOpen && !menuNodeId) {
@@ -104,7 +105,12 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
       if (switcherOpen && switcherRef.current && !switcherRef.current.contains(target)) {
         setSwitcherOpen(false);
       }
-      if (menuNodeId && activeMenuRef.current && !activeMenuRef.current.contains(target)) {
+      if (
+        menuNodeId &&
+        activeMenuRef.current &&
+        !activeMenuRef.current.contains(target) &&
+        !activeMenuTriggerRef.current?.contains(target)
+      ) {
         setMenuNodeId(null);
       }
     };
@@ -497,6 +503,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                 <Plus className="h-3 w-3" strokeWidth={1.75} />
               </button>
               <button
+                ref={isMenuOpen ? activeMenuTriggerRef : undefined}
                 type="button"
                 title={`Page actions for ${node.title}`}
                 aria-label={`Page actions for ${node.title}`}

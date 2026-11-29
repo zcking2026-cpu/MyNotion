@@ -256,7 +256,7 @@ export function TabBar({ hasAiPanel = false }: TabBarProps) {
     >
       <div
         data-tauri-drag-region
-        className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
+        className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
       >
         {!sidebarOpen && (
           <button
@@ -326,12 +326,12 @@ export function TabBar({ hasAiPanel = false }: TabBarProps) {
         ) : (
           <div
             data-tauri-drag-region
-            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
+            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
           >
             <div
               role="tablist"
               aria-label="Open pages"
-              className="flex min-w-0 items-center gap-1"
+              className="flex min-w-0 items-center gap-1 overflow-x-auto"
             >
               {openTabs.map((tab) => {
                 const isPrimary = !activeFolderView && tab.id === activeTabId;
