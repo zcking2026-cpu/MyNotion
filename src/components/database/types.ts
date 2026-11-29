@@ -71,51 +71,51 @@ export const OPTION_COLOR_CLASSES: Record<
 > = {
   gray: {
     badge:
-      "bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-200",
-    dot: "bg-stone-400",
-    border: "border-stone-200 dark:border-stone-700",
+      "bg-[var(--mn-elevated)] text-[var(--mn-text-secondary)] ring-1 ring-inset ring-[var(--mn-border)]",
+    dot: "bg-[#86868b] dark:bg-[#98989d]",
+    border: "border-[var(--mn-border)]",
     label: "Gray",
   },
   blue: {
     badge:
-      "bg-blue-100 text-blue-800 dark:bg-blue-950/70 dark:text-blue-200",
-    dot: "bg-blue-500",
-    border: "border-blue-200 dark:border-blue-800",
+      "bg-[#0071e3]/10 text-[#0071e3] dark:bg-[#0a84ff]/16 dark:text-[#64b5ff]",
+    dot: "bg-[#0071e3] dark:bg-[#0a84ff]",
+    border: "border-[#0071e3]/20 dark:border-[#0a84ff]/25",
     label: "Blue",
   },
   green: {
     badge:
-      "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200",
-    dot: "bg-emerald-500",
-    border: "border-emerald-200 dark:border-emerald-800",
+      "bg-[#248a3d]/10 text-[#248a3d] dark:bg-[#30d158]/15 dark:text-[#63e685]",
+    dot: "bg-[#248a3d] dark:bg-[#30d158]",
+    border: "border-[#248a3d]/20 dark:border-[#30d158]/25",
     label: "Green",
   },
   amber: {
     badge:
-      "bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-200",
-    dot: "bg-amber-500",
-    border: "border-amber-200 dark:border-amber-800",
+      "bg-[#b25000]/10 text-[#b25000] dark:bg-[#ff9f0a]/15 dark:text-[#ffb340]",
+    dot: "bg-[#b25000] dark:bg-[#ff9f0a]",
+    border: "border-[#b25000]/20 dark:border-[#ff9f0a]/25",
     label: "Amber",
   },
   red: {
     badge:
-      "bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-200",
-    dot: "bg-red-500",
-    border: "border-red-200 dark:border-red-800",
+      "bg-[#d70015]/10 text-[#d70015] dark:bg-[#ff453a]/15 dark:text-[#ff6961]",
+    dot: "bg-[#d70015] dark:bg-[#ff453a]",
+    border: "border-[#d70015]/20 dark:border-[#ff453a]/25",
     label: "Red",
   },
   purple: {
     badge:
-      "bg-purple-100 text-purple-800 dark:bg-purple-950/70 dark:text-purple-200",
-    dot: "bg-purple-500",
-    border: "border-purple-200 dark:border-purple-800",
+      "bg-[#8944ab]/10 text-[#8944ab] dark:bg-[#bf5af2]/15 dark:text-[#da8fff]",
+    dot: "bg-[#8944ab] dark:bg-[#bf5af2]",
+    border: "border-[#8944ab]/20 dark:border-[#bf5af2]/25",
     label: "Purple",
   },
   pink: {
     badge:
-      "bg-pink-100 text-pink-800 dark:bg-pink-950/70 dark:text-pink-200",
-    dot: "bg-pink-500",
-    border: "border-pink-200 dark:border-pink-800",
+      "bg-[#d30f45]/10 text-[#c2185b] dark:bg-[#ff375f]/15 dark:text-[#ff6482]",
+    dot: "bg-[#d30f45] dark:bg-[#ff375f]",
+    border: "border-[#d30f45]/20 dark:border-[#ff375f]/25",
     label: "Pink",
   },
 };

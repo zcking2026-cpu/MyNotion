@@ -982,4 +982,69 @@ describe("DatabaseView Table and Kanban views", () => {
       expect(querySpy).toHaveBeenCalledTimes(2);
     });
   });
+
+  it("test_table_and_kanban_render_zero_emoji_even_when_row_has_icon", async () => {
+    const iconRow = {
+      rel_path: "work/rocket.md",
+      title: "Rocket Launch",
+      icon: "🚀",
+      folder_rel: "work",
+      tags: ["release"],
+      frontmatter: {
+        title: "Rocket Launch",
+        icon: "🚀",
+        status: "Todo",
+        tags: ["release"],
+      },
+      mtime_ms: 1000,
+    };
+
+    const schema: DatabaseViewSchema = {
+      view: "table",
+      groupBy: "status",
+      columns: [
+        { key: "title", label: "Title", type: "title" },
+        { key: "status", label: "Status", type: "select" },
+        { key: "tags", label: "Tags", type: "multi_select" },
+      ],
+      filters: [],
+      sort: null,
+    };
+
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockResolvedValue([iconRow]);
+
+    const { rerender } = render(
+      <DatabaseView
+        source={{ folderRel: "work", includeSubfolders: true }}
+        mode="folder"
+        schema={schema}
+        onSchemaChange={vi.fn()}
+        onOpenNote={vi.fn()}
+        onPatchNote={vi.fn(async () => {})}
+        onCreateNote={vi.fn(async () => {})}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Rocket Launch")).toBeTruthy();
+    });
+    expect(screen.queryByText("🚀")).toBeNull();
+
+    rerender(
+      <DatabaseView
+        source={{ folderRel: "work", includeSubfolders: true }}
+        mode="folder"
+        schema={{ ...schema, view: "kanban" }}
+        onSchemaChange={vi.fn()}
+        onOpenNote={vi.fn()}
+        onPatchNote={vi.fn(async () => {})}
+        onCreateNote={vi.fn(async () => {})}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Rocket Launch")).toBeTruthy();
+    });
+    expect(screen.queryByText("🚀")).toBeNull();
+  });
 });

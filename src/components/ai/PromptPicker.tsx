@@ -56,9 +56,9 @@ export function PromptPicker({
     <div
       role="listbox"
       aria-label="MCP prompt picker"
-      className="absolute bottom-full left-0 right-0 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-xs shadow-xl"
+      className="absolute bottom-full left-0 right-0 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
     >
-      <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-[var(--mn-muted)]">
+      <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--mn-muted)]">
         <span>MCP Prompts (/)</span>
         {query && <span className="truncate font-normal">/{query}</span>}
       </div>
@@ -84,11 +84,14 @@ export function PromptPicker({
                 onClick={() => onSelect(item)}
                 className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
                   selected
-                    ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
-                    : "text-[var(--mn-text)] hover:bg-[var(--mn-hover)]/60"
+                    ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+                    : "text-[var(--mn-text)] hover:bg-[var(--mn-hover)]"
                 }`}
               >
-                <Plug className="h-3.5 w-3.5 shrink-0 text-purple-600 dark:text-purple-400" />
+                <Plug
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
+                  strokeWidth={1.6}
+                />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium">
                     /{item.name}
@@ -99,7 +102,7 @@ export function PromptPicker({
                   </span>
                 </span>
                 {argCount > 0 && (
-                  <span className="shrink-0 rounded bg-[var(--mn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)]">
+                  <span className="shrink-0 rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
                     {argCount} {argCount === 1 ? "arg" : "args"}
                   </span>
                 )}
@@ -193,14 +196,17 @@ export function PromptArgumentModal({
           onCancel();
         }
       }}
-      className="absolute bottom-full left-0 right-0 z-40 mb-1.5 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] p-3 text-xs shadow-2xl"
+      className="absolute bottom-full left-0 right-0 z-40 mb-1.5 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-3 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
     >
       <div className="mb-2 flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 font-semibold text-[var(--mn-text)]">
-            <Sparkles className="h-3.5 w-3.5 shrink-0 text-purple-600 dark:text-purple-400" />
+            <Sparkles
+              className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
+              strokeWidth={1.6}
+            />
             <span className="truncate font-mono">/{prompt.name}</span>
-            <span className="rounded bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--mn-muted)]">
+            <span className="rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--mn-muted)]">
               {prompt.serverName}
             </span>
           </div>
@@ -214,18 +220,18 @@ export function PromptArgumentModal({
           type="button"
           onClick={onCancel}
           aria-label="Cancel prompt arguments"
-          className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          className="rounded-md p-0.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="h-3.5 w-3.5" strokeWidth={1.6} />
         </button>
       </div>
 
       {displayError && (
         <div
           role="alert"
-          className="mb-2 flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] text-red-900 dark:border-red-800 dark:bg-red-950/50 dark:text-red-200"
+          className="mb-2 flex items-center gap-1.5 rounded-lg border border-red-500/20 bg-red-500/8 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300"
         >
-          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" strokeWidth={1.6} />
           <span>{displayError}</span>
         </div>
       )}
@@ -247,7 +253,9 @@ export function PromptArgumentModal({
                   className="flex items-center gap-1 text-[11px] font-medium text-[var(--mn-text)]"
                 >
                   <span>{arg.name}</span>
-                  {arg.required && <span className="text-red-500">*</span>}
+                  {arg.required && (
+                    <span className="text-[#d70015] dark:text-[#ff453a]">*</span>
+                  )}
                 </label>
                 {arg.description && (
                   <p className="text-[10px] text-[var(--mn-muted)]">
@@ -267,7 +275,7 @@ export function PromptArgumentModal({
                     setValidationError(null);
                   }}
                   placeholder={arg.description ?? `Enter ${arg.name}`}
-                  className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1 text-xs text-[var(--mn-text)] focus:border-purple-500 focus:outline-none"
+                  className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
                 />
               </div>
             );
@@ -278,14 +286,14 @@ export function PromptArgumentModal({
           <button
             type="button"
             onClick={onCancel}
-            className="rounded-lg border border-[var(--mn-border)] px-2.5 py-1 text-[11px] hover:bg-[var(--mn-hover)]"
+            className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={isSubmitting}
-            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--mn-hover)] disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
           >
             {isSubmitting && <Loader2 className="h-3 w-3 animate-spin" />}
             <span>Insert Prompt</span>
@@ -294,9 +302,9 @@ export function PromptArgumentModal({
             type="button"
             disabled={isSubmitting}
             onClick={() => void submitValues(true)}
-            className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] hover:opacity-90 disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
           >
-            <Send className="h-3 w-3" />
+            <Send className="h-3 w-3" strokeWidth={1.6} />
             <span>Insert &amp; Send</span>
           </button>
         </div>

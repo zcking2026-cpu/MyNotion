@@ -18,7 +18,7 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { FileText, GripVertical, Palette, Plus, Trash2 } from "lucide-react";
+import { GripVertical, Palette, Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
   coerceLaneValueForColumn,
@@ -85,19 +85,14 @@ function CardContent({
   onOpenNote: (relPath: string) => void;
 }) {
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-2">
       <div className="flex items-start gap-1.5">
-        <GripVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]/60" />
+        <GripVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]/45 transition-colors group-hover:text-[var(--mn-muted)]" />
         <button
           type="button"
           onClick={() => onOpenNote(row.rel_path)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs font-medium text-[var(--mn-text)] hover:underline"
+          className="flex min-w-0 flex-1 text-left text-[12.5px] font-medium leading-snug text-[var(--mn-text)] transition-colors hover:text-[var(--mn-accent)]"
         >
-          {row.icon ? (
-            <span className="shrink-0">{row.icon}</span>
-          ) : (
-            <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
-          )}
           <span className="line-clamp-2">{row.title}</span>
         </button>
       </div>
@@ -113,7 +108,7 @@ function CardContent({
               return (
                 <span
                   key={col.key}
-                  className="rounded bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)]"
+                  className="rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)]"
                 >
                   {col.label}: {raw ? "Yes" : "No"}
                 </span>
@@ -133,7 +128,7 @@ function CardContent({
                 return (
                   <span
                     key={`${col.key}-${v}`}
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${cls.badge}`}
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${cls.badge}`}
                   >
                     {v}
                   </span>
@@ -153,7 +148,7 @@ function CardContent({
               return (
                 <span
                   key={col.key}
-                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${cls.badge}`}
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${cls.badge}`}
                 >
                   {valStr}
                 </span>
@@ -162,7 +157,7 @@ function CardContent({
             return (
               <span
                 key={col.key}
-                className="rounded bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)]"
+                className="rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)]"
               >
                 {col.label}: {String(raw)}
               </span>
@@ -218,7 +213,7 @@ function SortableKanbanCard({
       data-card-rel={row.rel_path}
       {...attributes}
       {...listeners}
-      className="group cursor-grab rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] p-2.5 shadow-2xs transition-colors hover:border-[var(--mn-muted)]/60 active:cursor-grabbing"
+      className="group cursor-grab rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-surface)] p-2.5 shadow-[var(--mn-shadow-sm)] transition-colors hover:border-[var(--mn-border-strong)] active:cursor-grabbing"
     >
       <CardContent
         row={row}
@@ -236,7 +231,7 @@ function SortableKanbanCard({
               onMoveToLane(row.rel_path, e.target.value);
             }
           }}
-          className="rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)] focus:outline-none"
+          className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
         >
           {lanes.map((lane) => (
             <option key={lane.key} value={lane.key}>
@@ -295,22 +290,20 @@ function KanbanLaneColumn({
     <div
       ref={setNodeRef}
       data-lane-key={lane.key}
-      className={`flex max-h-full w-72 shrink-0 flex-col rounded-xl border bg-[var(--mn-sidebar)] p-2.5 transition-colors ${
-        isOver
-          ? "border-blue-500 ring-1 ring-blue-500/40"
-          : "border-[var(--mn-border)]"
+      className={`flex max-h-full w-72 shrink-0 flex-col rounded-xl bg-[var(--mn-sidebar)] p-2.5 transition-colors ${
+        isOver ? "ring-1 ring-[var(--mn-accent)]" : ""
       }`}
     >
       {/* Lane Header */}
       <div className="relative mb-2 flex items-center justify-between gap-2 px-0.5">
         <div className="flex min-w-0 items-center gap-1.5">
           <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-semibold ${colorClasses.badge}`}
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold ${colorClasses.badge}`}
           >
-            <span className={`h-2 w-2 rounded-full ${colorClasses.dot}`} />
+            <span className={`h-1.5 w-1.5 rounded-full ${colorClasses.dot}`} />
             <span className="truncate">{lane.label}</span>
           </span>
-          <span className="text-[11px] font-medium text-[var(--mn-muted)]">
+          <span className="text-[11px] font-medium tabular-nums text-[var(--mn-muted)]">
             {laneRows.length}
           </span>
         </div>
@@ -322,9 +315,9 @@ function KanbanLaneColumn({
               aria-label={`Lane color for ${lane.label}`}
               title="Change lane color"
               onClick={() => setColorMenuOpen((v) => !v)}
-              className="rounded p-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              className="rounded-md p-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
-              <Palette className="h-3.5 w-3.5" />
+              <Palette className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
             {laneRows.length === 0 && (
               <button
@@ -332,16 +325,16 @@ function KanbanLaneColumn({
                 aria-label={`Remove lane ${lane.label}`}
                 title="Remove empty lane"
                 onClick={() => onDeleteEmptyLane(lane.key)}
-                className="rounded p-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-red-600"
+                className="rounded-md p-1 text-[var(--mn-muted)] transition-colors hover:bg-[#d70015]/10 hover:text-[#d70015] dark:hover:bg-[#ff453a]/15 dark:hover:text-[#ff453a]"
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
               </button>
             )}
           </div>
         )}
 
         {colorMenuOpen && (
-          <div className="absolute top-full right-0 z-20 mt-1 flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 shadow-xl">
+          <div className="absolute top-full right-0 z-20 mt-1 flex items-center gap-1.5 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-2 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
             {OPTION_COLORS.map((cName) => (
               <button
                 key={cName}
@@ -352,7 +345,9 @@ function KanbanLaneColumn({
                   setColorMenuOpen(false);
                 }}
                 className={`h-4 w-4 rounded-full ${OPTION_COLOR_CLASSES[cName].dot} ${
-                  lane.color === cName ? "ring-2 ring-blue-500 ring-offset-1" : ""
+                  lane.color === cName
+                    ? "ring-2 ring-[var(--mn-accent)] ring-offset-1 ring-offset-[var(--mn-surface)]"
+                    : ""
                 }`}
               />
             ))}
@@ -381,7 +376,7 @@ function KanbanLaneColumn({
         </SortableContext>
 
         {laneRows.length === 0 && (
-          <div className="rounded-lg border border-dashed border-[var(--mn-border)] px-3 py-5 text-center text-[11px] text-[var(--mn-muted)]">
+          <div className="rounded-[10px] border border-dashed border-[var(--mn-border-strong)] px-3 py-5 text-center text-[11px] text-[var(--mn-muted)]">
             Drop card here
           </div>
         )}
@@ -392,7 +387,7 @@ function KanbanLaneColumn({
         {creatingCard ? (
           <form
             onSubmit={(e) => void handleSubmitNewCard(e)}
-            className="space-y-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] p-2"
+            className="space-y-2 rounded-[10px] border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] p-2.5 shadow-[var(--mn-shadow-sm)]"
           >
             <input
               type="text"
@@ -405,20 +400,20 @@ function KanbanLaneColumn({
                   setCreatingCard(false);
                 }
               }}
-              className="w-full rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs focus:border-blue-500 focus:outline-none"
+              className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
               autoFocus
             />
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5">
               <button
                 type="submit"
-                className="rounded bg-[var(--mn-accent)] px-2 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)]"
+                className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
               >
                 Create
               </button>
               <button
                 type="button"
                 onClick={() => setCreatingCard(false)}
-                className="rounded px-2 py-1 text-[11px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+                className="rounded-lg px-2 py-1 text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
               >
                 Cancel
               </button>
@@ -429,9 +424,9 @@ function KanbanLaneColumn({
             type="button"
             aria-label={`New card in ${lane.label}`}
             onClick={() => setCreatingCard(true)}
-            className="flex w-full items-center gap-1 rounded-md px-2 py-1.5 text-xs text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            className="flex w-full items-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
             <span>New Card</span>
           </button>
         )}
@@ -678,7 +673,7 @@ export function KanbanView({
             {addingLane ? (
               <form
                 onSubmit={handleAddLaneSubmit}
-                className="space-y-2 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-sidebar)] p-2.5 text-xs"
+                className="space-y-2 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-sidebar)] p-2.5 text-xs shadow-[var(--mn-shadow-sm)]"
               >
                 <input
                   type="text"
@@ -691,7 +686,7 @@ export function KanbanView({
                       setAddingLane(false);
                     }
                   }}
-                  className="w-full rounded border border-blue-500 bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
+                  className="w-full rounded-lg border border-[var(--mn-accent)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] focus:outline-none"
                   autoFocus
                 />
                 <div className="flex items-center justify-between gap-2">
@@ -701,7 +696,7 @@ export function KanbanView({
                     onChange={(e) =>
                       setNewLaneColor(e.target.value as OptionColor)
                     }
-                    className="rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
+                    className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
                   >
                     {OPTION_COLORS.map((cName) => (
                       <option key={cName} value={cName}>
@@ -712,14 +707,14 @@ export function KanbanView({
                   <div className="flex items-center gap-1">
                     <button
                       type="submit"
-                      className="rounded bg-[var(--mn-accent)] px-2.5 py-1 font-medium text-[var(--mn-accent-fg)]"
+                      className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
                     >
                       Create
                     </button>
                     <button
                       type="button"
                       onClick={() => setAddingLane(false)}
-                      className="rounded px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+                      className="rounded-lg px-2 py-1 text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                     >
                       Cancel
                     </button>
@@ -731,9 +726,9 @@ export function KanbanView({
                 type="button"
                 aria-label="Add lane"
                 onClick={() => setAddingLane(true)}
-                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--mn-border)] px-3 py-2.5 text-xs font-medium text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--mn-border-strong)] px-3 py-2.5 text-xs font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
               >
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
                 <span>Add Lane</span>
               </button>
             )}
@@ -742,7 +737,7 @@ export function KanbanView({
 
         <DragOverlay>
           {activeCardRow ? (
-            <div className="w-64 rounded-lg border border-blue-500 bg-[var(--mn-bg)] p-2.5 shadow-xl">
+            <div className="w-64 rounded-[10px] border border-[var(--mn-accent)] bg-[var(--mn-surface)] p-2.5 shadow-[var(--mn-shadow-lg)]">
               <CardContent
                 row={activeCardRow}
                 visibleMetaCols={visibleMetaCols}

@@ -76,20 +76,21 @@ export const INLINE_AI_PRESETS: InlineAiPreset[] = [
 let inlineStreamSequence = 0;
 
 function renderPresetIcon(id: InlineAiPresetId) {
-  const cls = "h-3.5 w-3.5 text-purple-600 dark:text-purple-400";
+  const cls = "h-3.5 w-3.5 text-[var(--mn-accent)]";
+  const sw = 1.6;
   switch (id) {
     case "write_draft":
-      return <PenLine className={cls} />;
+      return <PenLine className={cls} strokeWidth={sw} />;
     case "continue":
-      return <Wand2 className={cls} />;
+      return <Wand2 className={cls} strokeWidth={sw} />;
     case "rewrite":
-      return <RefreshCw className={cls} />;
+      return <RefreshCw className={cls} strokeWidth={sw} />;
     case "summarize":
-      return <FileText className={cls} />;
+      return <FileText className={cls} strokeWidth={sw} />;
     case "translate":
-      return <Languages className={cls} />;
+      return <Languages className={cls} strokeWidth={sw} />;
     case "explain_or_code":
-      return <Code2 className={cls} />;
+      return <Code2 className={cls} strokeWidth={sw} />;
   }
 }
 
@@ -414,14 +415,14 @@ export function InlineAiPopover({
           handleDiscard();
         }
       }}
-      className="mynotion-inline-ai-popover z-50 rounded-xl border border-stone-200 bg-white shadow-2xl dark:border-stone-700 dark:bg-stone-900"
+      className="mynotion-inline-ai-popover z-50 overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
     >
-      <div className="flex items-center justify-between border-b border-stone-100 px-3 py-2 dark:border-stone-800">
-        <div className="flex items-center gap-1.5 text-xs font-medium text-purple-700 dark:text-purple-300">
-          <Sparkles className="h-3.5 w-3.5" />
+      <div className="flex items-center justify-between border-b border-[var(--mn-border)] px-3.5 py-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--mn-accent)]">
+          <Sparkles className="h-3.5 w-3.5" strokeWidth={1.6} />
           <span>Ask AI</span>
           {activeProvider && (
-            <span className="ml-1 rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-normal text-stone-600 dark:bg-stone-800 dark:text-stone-300">
+            <span className="ml-1 rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
               {activeProvider.model_id}
             </span>
           )}
@@ -430,15 +431,15 @@ export function InlineAiPopover({
           type="button"
           aria-label="Close Inline AI"
           onClick={handleDiscard}
-          className="rounded p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700 dark:hover:bg-stone-800 dark:hover:text-stone-200"
+          className="rounded-lg p-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="h-3.5 w-3.5" strokeWidth={1.6} />
         </button>
       </div>
 
       {trigger.selectionText.trim() && (
-        <div className="border-b border-stone-100 bg-stone-50/70 px-3 py-1.5 text-[11px] text-stone-500 dark:border-stone-800 dark:bg-stone-950/40 dark:text-stone-400">
-          <span className="font-medium text-stone-600 dark:text-stone-300">
+        <div className="border-b border-[var(--mn-border)] bg-[var(--mn-elevated)]/65 px-3.5 py-1.5 text-[11px] text-[var(--mn-muted)]">
+          <span className="font-medium text-[var(--mn-text-secondary)]">
             Selection:
           </span>{" "}
           <span className="line-clamp-1">
@@ -450,16 +451,16 @@ export function InlineAiPopover({
       {(isStreaming || hasPreview || reasoningText) && (
         <div
           aria-label="AI preview"
-          className="max-h-56 overflow-y-auto border-b border-stone-100 bg-purple-50/30 px-3 py-2.5 text-xs leading-relaxed text-stone-800 dark:border-stone-800 dark:bg-purple-950/20 dark:text-stone-100"
+          className="max-h-56 overflow-y-auto border-b border-[var(--mn-border)] bg-[var(--mn-accent-soft)]/55 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--mn-text)]"
         >
           {isStreaming && (
-            <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-purple-700 dark:text-purple-300">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--mn-accent)]">
               <Loader2 className="h-3 w-3 animate-spin" />
               <span>Generating...</span>
             </div>
           )}
           {reasoningText && !hasPreview && (
-            <div className="mb-1 text-[11px] italic text-stone-400">
+            <div className="mb-1 text-[11px] italic text-[var(--mn-muted)]">
               Thinking...
             </div>
           )}
@@ -472,17 +473,17 @@ export function InlineAiPopover({
       {errorMsg && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-200"
+          className="flex items-center justify-between gap-2 border-b border-red-500/20 bg-red-500/8 px-3.5 py-2 text-xs text-red-700 dark:text-red-300"
         >
           <div className="flex items-center gap-1.5">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" strokeWidth={1.6} />
             <span>{errorMsg}</span>
           </div>
           {onOpenSettings && !effectiveProviderId && (
             <button
               type="button"
               onClick={onOpenSettings}
-              className="shrink-0 rounded bg-red-700 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-red-800"
+              className="shrink-0 rounded-lg bg-[#d70015] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 dark:bg-[#ff453a]"
             >
               AI Settings
             </button>
@@ -492,7 +493,7 @@ export function InlineAiPopover({
 
       <form
         onSubmit={handleSubmit}
-        className="flex items-center gap-1.5 border-b border-stone-100 px-2.5 py-2 dark:border-stone-800"
+        className="flex items-center gap-1.5 border-b border-[var(--mn-border)] px-3 py-2"
       >
         <input
           ref={inputRef}
@@ -506,14 +507,14 @@ export function InlineAiPopover({
           value={promptInput}
           onChange={(e) => setPromptInput(e.target.value)}
           disabled={isStreaming}
-          className="min-w-0 flex-1 bg-transparent px-1 py-1 text-xs text-stone-900 placeholder:text-stone-400 focus:outline-none disabled:opacity-60 dark:text-stone-100"
+          className="min-w-0 flex-1 bg-transparent px-1 py-1 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:outline-none disabled:opacity-60"
         />
         {isStreaming ? (
           <button
             type="button"
             aria-label="Stop generating"
             onClick={handleStop}
-            className="inline-flex items-center gap-1 rounded-md bg-stone-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-stone-800 dark:bg-stone-100 dark:text-stone-900"
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-text)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-bg)] transition-opacity hover:opacity-85"
           >
             <Square className="h-3 w-3 fill-current" />
             <span>Stop</span>
@@ -523,45 +524,45 @@ export function InlineAiPopover({
             type="submit"
             disabled={!promptInput.trim()}
             aria-label="Send instruction"
-            className="inline-flex items-center gap-1 rounded-md bg-purple-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-purple-700 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            <CornerDownLeft className="h-3 w-3" />
+            <CornerDownLeft className="h-3 w-3" strokeWidth={1.6} />
             <span>Run</span>
           </button>
         )}
       </form>
 
       {!isStreaming && hasPreview ? (
-        <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => onAccept(previewText, "replace")}
-              className="inline-flex items-center gap-1 rounded-md bg-purple-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-purple-700"
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
             >
-              <Check className="h-3.5 w-3.5" />
+              <Check className="h-3.5 w-3.5" strokeWidth={1.8} />
               <span>{primaryAcceptLabel}</span>
             </button>
             <button
               type="button"
               onClick={() => onAccept(previewText, "insert_below")}
-              className="inline-flex items-center gap-1 rounded-md border border-stone-200 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               <span>Insert Below</span>
             </button>
             <button
               type="button"
               onClick={handleStartFollowUp}
-              className="inline-flex items-center gap-1 rounded-md border border-stone-200 px-2.5 py-1 text-xs text-stone-700 hover:bg-stone-50 dark:border-stone-700 dark:text-stone-200 dark:hover:bg-stone-800"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
-              <MessageSquarePlus className="h-3.5 w-3.5" />
+              <MessageSquarePlus className="h-3.5 w-3.5" strokeWidth={1.6} />
               <span>Follow Up</span>
             </button>
           </div>
           <button
             type="button"
             onClick={handleDiscard}
-            className="rounded-md px-2 py-1 text-xs text-stone-500 hover:bg-stone-100 hover:text-stone-800 dark:text-stone-400 dark:hover:bg-stone-800"
+            className="rounded-lg px-2 py-1 text-xs text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
             Discard
           </button>
@@ -575,7 +576,7 @@ export function InlineAiPopover({
               disabled={isStreaming}
               title={preset.description}
               onClick={() => handlePresetClick(preset)}
-              className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-stone-700 transition-colors hover:bg-stone-100 disabled:opacity-50 dark:text-stone-200 dark:hover:bg-stone-800"
+              className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:opacity-50"
             >
               {renderPresetIcon(preset.id)}
               <span className="truncate font-medium">{preset.label}</span>

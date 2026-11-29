@@ -31,19 +31,19 @@ function renderUnifiedDiffPreview(diff: FileDiffPreview, idx: number) {
   return (
     <div
       key={`${diff.rel_path}-${idx}`}
-      className="overflow-hidden rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)]"
+      className="overflow-hidden rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-bg)]"
     >
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--mn-border)] bg-[var(--mn-sidebar)] px-2.5 py-1 text-[11px]">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--mn-border)] bg-[var(--mn-elevated)]/75 px-3 py-1.5 text-[11px]">
         <span className="min-w-0 truncate font-mono font-medium text-[var(--mn-text)]">
           {diff.previous_rel_path
             ? `${diff.previous_rel_path} -> ${diff.rel_path}`
             : diff.rel_path}
         </span>
-        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px]">
-          <span className="text-emerald-700 dark:text-emerald-400">
+        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums">
+          <span className="text-[#248a3d] dark:text-[#30d158]">
             +{diff.additions}
           </span>
-          <span className="text-red-700 dark:text-red-400">
+          <span className="text-[#d70015] dark:text-[#ff453a]">
             -{diff.deletions}
           </span>
         </span>
@@ -54,16 +54,16 @@ function renderUnifiedDiffPreview(diff: FileDiffPreview, idx: number) {
           parsedFiles.map((file, fileIdx) =>
             file.hunks.map((hunk, hunkIdx) => (
               <div key={`${fileIdx}-${hunkIdx}`}>
-                <div className="bg-[var(--mn-hover)]/70 px-2.5 py-0.5 text-[10px] text-[var(--mn-muted)]">
+                <div className="border-b border-[var(--mn-border)]/50 bg-[var(--mn-elevated)]/45 px-2.5 py-0.5 text-[10px] text-[var(--mn-muted)]">
                   {hunk.header}
                 </div>
                 {hunk.lines.map((line, lineIdx) => {
                   const rowCls =
                     line.type === "add"
-                      ? "bg-emerald-500/15 text-emerald-900 dark:bg-emerald-500/20 dark:text-emerald-200"
+                      ? "bg-[#248a3d]/10 text-[#1b692e] dark:bg-[#30d158]/14 dark:text-[#8ce99a]"
                       : line.type === "del"
-                        ? "bg-red-500/15 text-red-900 dark:bg-red-500/20 dark:text-red-200"
-                        : "text-[var(--mn-text)]/80";
+                        ? "bg-[#d70015]/10 text-[#a50010] dark:bg-[#ff453a]/14 dark:text-[#ffa8a8]"
+                        : "text-[var(--mn-text-secondary)]";
                   const marker =
                     line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
                   return (
@@ -72,7 +72,7 @@ function renderUnifiedDiffPreview(diff: FileDiffPreview, idx: number) {
                       data-diff-line={line.type}
                       className={`whitespace-pre-wrap break-all px-2.5 py-0.5 ${rowCls}`}
                     >
-                      <span className="mr-1.5 inline-block select-none opacity-70">
+                      <span className="mr-1.5 inline-block select-none opacity-65">
                         {marker}
                       </span>
                       <span>{line.text}</span>
@@ -87,9 +87,9 @@ function renderUnifiedDiffPreview(diff: FileDiffPreview, idx: number) {
             const isAdd = line.startsWith("+") && !line.startsWith("+++");
             const isDel = line.startsWith("-") && !line.startsWith("---");
             const rowCls = isAdd
-              ? "bg-emerald-500/15 text-emerald-900 dark:bg-emerald-500/20 dark:text-emerald-200"
+              ? "bg-[#248a3d]/10 text-[#1b692e] dark:bg-[#30d158]/14 dark:text-[#8ce99a]"
               : isDel
-                ? "bg-red-500/15 text-red-900 dark:bg-red-500/20 dark:text-red-200"
+                ? "bg-[#d70015]/10 text-[#a50010] dark:bg-[#ff453a]/14 dark:text-[#ffa8a8]"
                 : "text-[var(--mn-muted)]";
             return (
               <div
@@ -115,58 +115,58 @@ function statusBadge(toolCall: ToolInvocationRecord) {
   switch (toolCall.status) {
     case "running":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-accent)]">
           <Loader2 className="h-2.5 w-2.5 animate-spin" />
           Running
         </span>
       );
     case "awaiting_approval":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[#b25000]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#b25000] dark:bg-[#ff9f0a]/15 dark:text-[#ffb340]">
           Awaiting Approval
         </span>
       );
     case "applying":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-accent)]">
           <Loader2 className="h-2.5 w-2.5 animate-spin" />
           Applying
         </span>
       );
     case "applied":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[#248a3d]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#248a3d] dark:bg-[#30d158]/15 dark:text-[#63e685]">
           <Check className="h-2.5 w-2.5" />
           {toolCall.alwaysAllowed ? "Applied (Always Allow)" : "Applied"}
         </span>
       );
     case "rejected":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-stone-500/15 px-1.5 py-0.5 text-[10px] font-medium text-stone-700 dark:text-stone-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
           Rejected
         </span>
       );
     case "reverted":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-medium text-purple-700 dark:text-purple-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-text-secondary)] ring-1 ring-inset ring-[var(--mn-border)]">
           Reverted
         </span>
       );
     case "disabled":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:text-red-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[#d70015]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#d70015] dark:bg-[#ff453a]/15 dark:text-[#ff6961]">
           Disabled
         </span>
       );
     case "aborted":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-stone-500/15 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:text-stone-400">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
           Stopped
         </span>
       );
     case "error":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:text-red-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[#d70015]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#d70015] dark:bg-[#ff453a]/15 dark:text-[#ff6961]">
           Error
         </span>
       );
@@ -256,33 +256,33 @@ export function ToolApprovalCard({
   return (
     <div
       data-testid={`tool-card-${toolCall.id}`}
-      className={`my-1.5 rounded-xl border text-xs ${
+      className={`my-1.5 rounded-xl border text-xs transition-colors ${
         toolCall.status === "awaiting_approval"
-          ? "border-amber-400/70 bg-amber-50/40 dark:border-amber-500/40 dark:bg-amber-950/20"
-          : "border-[var(--mn-border)] bg-[var(--mn-bg)]"
+          ? "border-[#b25000]/30 bg-[#b25000]/[0.04] dark:border-[#ff9f0a]/35 dark:bg-[#ff9f0a]/[0.07]"
+          : "border-[var(--mn-border)] bg-[var(--mn-surface)]"
       }`}
     >
-      <div className="flex items-center justify-between gap-2 px-2.5 py-2">
+      <div className="flex items-center justify-between gap-2 px-3 py-2">
         <button
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
         >
           {showBody ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" strokeWidth={1.6} />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" strokeWidth={1.6} />
           )}
           {hasDiffs ? (
-            <FileDiff className="h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+            <FileDiff className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]" strokeWidth={1.6} />
           ) : (
-            <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
+            <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" strokeWidth={1.6} />
           )}
           <span className="truncate font-mono text-[11px] font-semibold text-[var(--mn-text)]">
             {toolCall.name}
           </span>
           {toolCall.source === "mcp" && (
-            <span className="shrink-0 rounded bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-medium text-purple-700 dark:text-purple-300">
+            <span className="shrink-0 rounded-md bg-[var(--mn-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-accent)]">
               MCP
             </span>
           )}
@@ -299,12 +299,12 @@ export function ToolApprovalCard({
               type="button"
               disabled={undoing}
               onClick={() => void handleUndoClick()}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--mn-text)] hover:bg-[var(--mn-hover)] disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
             >
               {undoing ? (
                 <Loader2 className="h-2.5 w-2.5 animate-spin" />
               ) : (
-                <RotateCcw className="h-2.5 w-2.5" />
+                <RotateCcw className="h-2.5 w-2.5" strokeWidth={1.6} />
               )}
               <span>Undo Change</span>
             </button>
@@ -314,7 +314,7 @@ export function ToolApprovalCard({
       </div>
 
       {showBody && (
-        <div className="space-y-2 border-t border-[var(--mn-border)]/70 px-2.5 py-2">
+        <div className="space-y-2 border-t border-[var(--mn-border)] px-3 py-2.5">
           {hasDiffs ? (
             <div className="space-y-2">
               {toolCall.diffs!.map((diff, idx) =>
@@ -322,8 +322,8 @@ export function ToolApprovalCard({
               )}
             </div>
           ) : (
-            <div className="overflow-hidden rounded-lg border border-[var(--mn-border)] bg-[var(--mn-sidebar)]">
-              <div className="border-b border-[var(--mn-border)] px-2.5 py-1 text-[10px] font-medium uppercase tracking-wide text-[var(--mn-muted)]">
+            <div className="overflow-hidden rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-bg)]">
+              <div className="border-b border-[var(--mn-border)] bg-[var(--mn-elevated)]/65 px-2.5 py-1 text-[10px] font-medium uppercase tracking-wide text-[var(--mn-muted)]">
                 Arguments
               </div>
               <pre className="max-h-40 overflow-auto p-2.5 font-mono text-[11px] text-[var(--mn-text)]">
@@ -335,9 +335,9 @@ export function ToolApprovalCard({
           {toolCall.status === "awaiting_approval" && blockedTabs.length > 0 && (
             <div
               role="alert"
-              className="flex items-start gap-1.5 rounded-lg border border-red-300 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-900 dark:border-red-800 dark:bg-red-950/50 dark:text-red-200"
+              className="flex items-start gap-1.5 rounded-lg border border-red-500/20 bg-red-500/8 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300"
             >
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" />
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" strokeWidth={1.6} />
               <span>
                 Open tab{" "}
                 <strong>{blockedTabs.map((t) => t.relPath).join(", ")}</strong>{" "}
@@ -350,8 +350,8 @@ export function ToolApprovalCard({
           {toolCall.status === "awaiting_approval" &&
             blockedTabs.length === 0 &&
             dirtyTabs.length > 0 && (
-              <div className="flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="flex items-start gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.6} />
                 <span>
                   Open tab{" "}
                   <strong>{dirtyTabs.map((t) => t.relPath).join(", ")}</strong>{" "}
@@ -362,13 +362,13 @@ export function ToolApprovalCard({
             )}
 
           {toolCall.errorMessage && (
-            <div className="rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-[11px] text-red-800 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-200">
+            <div className="rounded-lg border border-red-500/20 bg-red-500/8 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300">
               {toolCall.errorMessage}
             </div>
           )}
 
           {undoError && (
-            <div className="rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-[11px] text-red-800 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-200">
+            <div className="rounded-lg border border-red-500/20 bg-red-500/8 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300">
               Undo failed: {undoError}
             </div>
           )}
@@ -379,26 +379,26 @@ export function ToolApprovalCard({
                 type="button"
                 disabled={blockedTabs.length > 0}
                 onClick={() => onApprove?.()}
-                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-1 rounded-lg bg-[#248a3d] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#30d158] dark:text-[#161618]"
               >
-                <Check className="h-3 w-3" />
+                <Check className="h-3 w-3" strokeWidth={1.8} />
                 <span>Approve</span>
               </button>
               <button
                 type="button"
                 onClick={() => onReject?.()}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-text)] hover:bg-[var(--mn-hover)]"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]"
               >
-                <X className="h-3 w-3" />
+                <X className="h-3 w-3" strokeWidth={1.6} />
                 <span>Reject</span>
               </button>
               <button
                 type="button"
                 disabled={blockedTabs.length > 0}
                 onClick={() => onAlwaysAllow?.()}
-                className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-emerald-300"
+                className="inline-flex items-center gap-1 rounded-lg border border-[#248a3d]/30 bg-[#248a3d]/10 px-2.5 py-1 text-[11px] font-medium text-[#248a3d] transition-colors hover:bg-[#248a3d]/15 disabled:cursor-not-allowed disabled:opacity-45 dark:border-[#30d158]/35 dark:bg-[#30d158]/15 dark:text-[#63e685]"
               >
-                <ShieldCheck className="h-3 w-3" />
+                <ShieldCheck className="h-3 w-3" strokeWidth={1.6} />
                 <span>Always Allow in This Vault</span>
               </button>
             </div>

@@ -2,6 +2,7 @@ import {
   ArrowDown,
   ArrowUp,
   Calendar,
+  Check,
   CheckSquare,
   ChevronDown,
   EyeOff,
@@ -131,7 +132,7 @@ function ColumnLabelInput({
           e.currentTarget.blur();
         }
       }}
-      className="w-full rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:border-blue-500 focus:outline-none"
+      className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
     />
   );
 }
@@ -209,7 +210,7 @@ function TextOrNumberCell({
           e.currentTarget.blur();
         }
       }}
-      className="w-full rounded border border-transparent bg-transparent px-1.5 py-0.5 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/50 focus:border-blue-500 focus:bg-[var(--mn-bg)] focus:outline-none"
+      className="w-full rounded-md border border-transparent bg-transparent px-1.5 py-0.5 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/55 focus:border-[var(--mn-accent)] focus:bg-[var(--mn-surface)] focus:outline-none"
     />
   );
 }
@@ -248,11 +249,11 @@ function SelectCell({
         type="button"
         aria-label={`${col.label} for ${row.title}`}
         onClick={onToggleOpen}
-        className="flex w-full items-center gap-1 rounded px-1 py-0.5 text-left hover:bg-[var(--mn-hover)]"
+        className="flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-[var(--mn-hover)]"
       >
         {current ? (
           <span
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${classes.badge}`}
+            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${classes.badge}`}
           >
             <span className={`h-1.5 w-1.5 rounded-full ${classes.dot}`} />
             <span className="truncate">{current}</span>
@@ -266,7 +267,7 @@ function SelectCell({
         <div
           role="listbox"
           aria-label={`${col.label} options for ${row.title}`}
-          className="absolute top-full left-0 z-30 mt-1 w-48 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 shadow-xl"
+          className="absolute top-full left-0 z-30 mt-1 w-52 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
         >
           <div className="max-h-44 space-y-0.5 overflow-y-auto">
             {options.map((opt) => {
@@ -283,12 +284,12 @@ function SelectCell({
                     onSelectValue(opt.value);
                     onClose();
                   }}
-                  className={`flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs hover:bg-[var(--mn-hover)] ${
-                    isSelected ? "bg-[var(--mn-hover)] font-semibold" : ""
+                  className={`flex w-full items-center justify-between rounded-lg px-2 py-1 text-left text-xs transition-colors hover:bg-[var(--mn-hover)] ${
+                    isSelected ? "bg-[var(--mn-active)] font-semibold" : ""
                   }`}
                 >
                   <span
-                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] ${optCls.badge}`}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${optCls.badge}`}
                   >
                     <span className={`h-1.5 w-1.5 rounded-full ${optCls.dot}`} />
                     <span>{opt.value}</span>
@@ -316,7 +317,7 @@ function SelectCell({
               placeholder="New option..."
               value={newOptionDraft}
               onChange={(e) => setNewOptionDraft(e.target.value)}
-              className="w-full rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-[11px] focus:border-blue-500 focus:outline-none"
+              className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
               autoFocus
             />
           </form>
@@ -328,7 +329,7 @@ function SelectCell({
                 onSelectValue(null);
                 onClose();
               }}
-              className="mt-1 w-full rounded px-2 py-1 text-left text-[11px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+              className="mt-1 w-full rounded-lg px-2 py-1 text-left text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               Clear
             </button>
@@ -390,7 +391,7 @@ function MultiSelectCell({
                 type="button"
                 aria-label={`Remove ${val} from ${row.title}`}
                 onClick={() => toggleVal(val)}
-                className="rounded-full hover:text-red-500"
+                className="rounded-full opacity-70 transition-opacity hover:text-[#d70015] hover:opacity-100 dark:hover:text-[#ff453a]"
               >
                 <X className="h-2.5 w-2.5" />
               </button>
@@ -401,14 +402,14 @@ function MultiSelectCell({
           type="button"
           aria-label={`${col.label} for ${row.title}`}
           onClick={onToggleOpen}
-          className="inline-flex h-5 items-center rounded px-1 text-[11px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          className="inline-flex h-5 items-center rounded-md px-1 text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
           <Plus className="h-3 w-3" />
         </button>
       </div>
 
       {isOpen && (
-        <div className="absolute top-full left-0 z-30 mt-1 w-48 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 shadow-xl">
+        <div className="absolute top-full left-0 z-30 mt-1 w-52 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
           <div className="max-h-40 space-y-0.5 overflow-y-auto">
             {options.map((opt) => {
               const selected = currentValues.some(
@@ -420,16 +421,18 @@ function MultiSelectCell({
                   key={opt.value}
                   type="button"
                   onClick={() => toggleVal(opt.value)}
-                  className={`flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs hover:bg-[var(--mn-hover)] ${
-                    selected ? "bg-[var(--mn-hover)] font-semibold" : ""
+                  className={`flex w-full items-center justify-between rounded-lg px-2 py-1 text-left text-xs transition-colors hover:bg-[var(--mn-hover)] ${
+                    selected ? "bg-[var(--mn-active)] font-semibold" : ""
                   }`}
                 >
                   <span
-                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] ${cls.badge}`}
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${cls.badge}`}
                   >
                     {opt.value}
                   </span>
-                  {selected && <span className="text-[10px]">✓</span>}
+                  {selected && (
+                    <Check className="h-3 w-3 text-[var(--mn-accent)]" />
+                  )}
                 </button>
               );
             })}
@@ -457,13 +460,13 @@ function MultiSelectCell({
               placeholder="Add tag..."
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              className="min-w-0 flex-1 rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-1.5 py-0.5 text-[11px] focus:outline-none"
+              className="min-w-0 flex-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 text-[11px] text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
               autoFocus
             />
             <button
               type="button"
               onClick={onClose}
-              className="rounded px-1.5 py-0.5 text-[11px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+              className="rounded-lg px-2 py-0.5 text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               Done
             </button>
@@ -553,7 +556,7 @@ export function TableView({
   return (
     <div className="flex flex-1 flex-col overflow-hidden bg-[var(--mn-bg)]">
       {hiddenColumns.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--mn-border)] bg-[var(--mn-surface)]/50 px-3 py-1 text-[11px] text-[var(--mn-muted)]">
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--mn-border)] bg-[var(--mn-sidebar)]/50 px-3.5 py-1.5 text-[11px] text-[var(--mn-muted)]">
           <span>Hidden columns:</span>
           {hiddenColumns.map((col) => (
             <button
@@ -562,7 +565,7 @@ export function TableView({
               onClick={() =>
                 updateColumn(col.key, (c) => ({ ...c, visible: true }))
               }
-              className="rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-1.5 py-0.5 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               + {col.label}
             </button>
@@ -572,8 +575,8 @@ export function TableView({
 
       <div className="flex-1 overflow-auto">
         <table className="w-full border-collapse text-left text-xs">
-          <thead className="sticky top-0 z-10 bg-[var(--mn-sidebar)]">
-            <tr className="border-b border-[var(--mn-border)]">
+          <thead className="sticky top-0 z-10 bg-[var(--mn-bg)]">
+            <tr className="border-b border-[var(--mn-border-strong)]">
               {visibleColumns.map((col) => {
                 const isSorted = schema.sort?.field === col.key;
                 const menuOpen = openColMenuKey === col.key;
@@ -586,14 +589,14 @@ export function TableView({
                   <th
                     key={col.key}
                     style={col.width ? { width: `${col.width}px` } : undefined}
-                    className="relative border-r border-[var(--mn-border)] px-2.5 py-2 font-medium text-[var(--mn-muted)] last:border-r-0"
+                    className="relative px-3 py-2 text-[11px] font-semibold text-[var(--mn-muted)]"
                   >
                     <button
                       type="button"
                       onClick={() =>
                         setOpenColMenuKey(menuOpen ? null : col.key)
                       }
-                      className="flex w-full items-center justify-between gap-1.5 rounded px-1 py-0.5 text-left hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                      className="flex w-full items-center justify-between gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                     >
                       <span className="flex min-w-0 items-center gap-1.5">
                         <ColumnTypeIcon type={col.type} />
@@ -608,7 +611,7 @@ export function TableView({
                     </button>
 
                     {menuOpen && (
-                      <div className="absolute top-full left-1 z-30 mt-1 w-60 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-2 text-xs font-normal text-[var(--mn-text)] shadow-xl">
+                      <div className="absolute top-full left-1 z-30 mt-1 w-64 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-2.5 text-xs font-normal text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
                         <div className="space-y-2">
                           <div>
                             <label className="mb-1 block text-[10px] font-semibold text-[var(--mn-muted)] uppercase">
@@ -639,7 +642,7 @@ export function TableView({
                                     type: e.target.value as ColumnType,
                                   }))
                                 }
-                                className="w-full rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
+                                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
                               >
                                 {COLUMN_TYPE_OPTIONS.map((opt) => (
                                   <option key={opt.type} value={opt.type}>
@@ -660,7 +663,7 @@ export function TableView({
                                 });
                                 setOpenColMenuKey(null);
                               }}
-                              className="flex-1 rounded border border-[var(--mn-border)] px-2 py-1 text-[11px] hover:bg-[var(--mn-hover)]"
+                              className="flex-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] transition-colors hover:bg-[var(--mn-hover)]"
                             >
                               Sort Asc
                             </button>
@@ -673,7 +676,7 @@ export function TableView({
                                 });
                                 setOpenColMenuKey(null);
                               }}
-                              className="flex-1 rounded border border-[var(--mn-border)] px-2 py-1 text-[11px] hover:bg-[var(--mn-hover)]"
+                              className="flex-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] transition-colors hover:bg-[var(--mn-hover)]"
                             >
                               Sort Desc
                             </button>
@@ -693,7 +696,7 @@ export function TableView({
                                     className="flex items-center justify-between gap-1"
                                   >
                                     <span
-                                      className={`truncate rounded-full px-2 py-0.5 text-[11px] ${
+                                      className={`truncate rounded-full px-2 py-0.5 text-[11px] font-medium ${
                                         OPTION_COLOR_CLASSES[opt.color].badge
                                       }`}
                                     >
@@ -719,7 +722,7 @@ export function TableView({
                                             ),
                                           }));
                                         }}
-                                        className="rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-1 py-0.5 text-[10px]"
+                                        className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-1 py-0.5 text-[10px] text-[var(--mn-text)]"
                                       >
                                         {OPTION_COLORS.map((cName) => (
                                           <option key={cName} value={cName}>
@@ -738,7 +741,7 @@ export function TableView({
                                             ),
                                           }));
                                         }}
-                                        className="rounded p-0.5 text-[var(--mn-muted)] hover:text-red-500"
+                                        className="rounded p-0.5 text-[var(--mn-muted)] transition-colors hover:text-[#d70015] dark:hover:text-[#ff453a]"
                                       >
                                         <X className="h-3 w-3" />
                                       </button>
@@ -784,7 +787,7 @@ export function TableView({
                                   onChange={(e) =>
                                     setNewOptionName(e.target.value)
                                   }
-                                  className="min-w-0 flex-1 rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-1.5 py-0.5 text-[11px]"
+                                  className="min-w-0 flex-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 text-[11px] text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
                                 />
                                 <select
                                   value={newOptionColor}
@@ -793,7 +796,7 @@ export function TableView({
                                       e.target.value as OptionColor,
                                     )
                                   }
-                                  className="rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-1 py-0.5 text-[10px]"
+                                  className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-1 py-0.5 text-[10px] text-[var(--mn-text)]"
                                 >
                                   {OPTION_COLORS.map((cName) => (
                                     <option key={cName} value={cName}>
@@ -803,7 +806,7 @@ export function TableView({
                                 </select>
                                 <button
                                   type="submit"
-                                  className="rounded bg-[var(--mn-accent)] px-1.5 py-0.5 text-[10px] text-[var(--mn-accent-fg)]"
+                                  className="rounded-md bg-[var(--mn-accent)] px-2 py-0.5 text-[10px] font-medium text-[var(--mn-accent-fg)]"
                                 >
                                   Add
                                 </button>
@@ -822,7 +825,7 @@ export function TableView({
                                   }));
                                   setOpenColMenuKey(null);
                                 }}
-                                className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                               >
                                 <EyeOff className="h-3 w-3" />
                                 <span>Hide</span>
@@ -830,7 +833,7 @@ export function TableView({
                               <button
                                 type="button"
                                 onClick={() => deleteColumn(col.key)}
-                                className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[#d70015] transition-colors hover:bg-[#d70015]/10 dark:text-[#ff453a] dark:hover:bg-[#ff453a]/15"
                               >
                                 <Trash2 className="h-3 w-3" />
                                 <span>Delete</span>
@@ -851,7 +854,7 @@ export function TableView({
               <tr
                 key={row.rel_path}
                 data-row-rel={row.rel_path}
-                className="group border-b border-[var(--mn-border)] hover:bg-[var(--mn-hover)]/40"
+                className="group border-b border-[var(--mn-border)] transition-colors hover:bg-[var(--mn-hover)]/50"
               >
                 {visibleColumns.map((col) => {
                   const cellId = `${row.rel_path}::${col.key}`;
@@ -862,7 +865,7 @@ export function TableView({
                     return (
                       <td
                         key={col.key}
-                        className="border-r border-[var(--mn-border)] px-2.5 py-1.5 last:border-r-0"
+                        className="px-3 py-2"
                       >
                         {isEditingTitle ? (
                           <input
@@ -884,7 +887,7 @@ export function TableView({
                                 setEditingTitleRel(null);
                               }
                             }}
-                            className="w-full rounded border border-blue-500 bg-[var(--mn-bg)] px-1.5 py-0.5 text-xs font-medium focus:outline-none"
+                            className="w-full rounded-lg border border-[var(--mn-accent)] bg-[var(--mn-surface)] px-2 py-0.5 text-xs font-medium text-[var(--mn-text)] focus:outline-none"
                             autoFocus
                           />
                         ) : (
@@ -892,13 +895,8 @@ export function TableView({
                             <button
                               type="button"
                               onClick={() => onOpenNote(row.rel_path)}
-                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium text-[var(--mn-text)] hover:underline"
+                              className="flex min-w-0 flex-1 items-center text-left text-[12.5px] font-medium text-[var(--mn-text)] transition-colors hover:text-[var(--mn-accent)]"
                             >
-                              {row.icon ? (
-                                <span className="shrink-0">{row.icon}</span>
-                              ) : (
-                                <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
-                              )}
                               <span className="truncate">{row.title}</span>
                             </button>
                             <button
@@ -908,7 +906,7 @@ export function TableView({
                                 setEditingTitleRel(row.rel_path);
                                 setTitleDraft(row.title);
                               }}
-                              className="rounded p-0.5 text-[var(--mn-muted)] opacity-0 group-hover:opacity-100 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                              className="rounded-md p-0.5 text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                             >
                               <Pencil className="h-3 w-3" />
                             </button>
@@ -923,7 +921,7 @@ export function TableView({
                     return (
                       <td
                         key={col.key}
-                        className="border-r border-[var(--mn-border)] px-2.5 py-1.5 last:border-r-0"
+                        className="px-3 py-2"
                       >
                         <input
                           type="checkbox"
@@ -934,7 +932,7 @@ export function TableView({
                               [col.key]: e.target.checked,
                             })
                           }
-                          className="h-3.5 w-3.5 rounded border-[var(--mn-border)]"
+                          className="h-3.5 w-3.5 rounded accent-[var(--mn-accent)]"
                         />
                       </td>
                     );
@@ -948,7 +946,7 @@ export function TableView({
                     return (
                       <td
                         key={col.key}
-                        className="border-r border-[var(--mn-border)] px-2 py-1 last:border-r-0"
+                        className="px-2.5 py-1.5"
                       >
                         <input
                           type="date"
@@ -959,7 +957,7 @@ export function TableView({
                               [col.key]: e.target.value || null,
                             })
                           }
-                          className="rounded border border-transparent bg-transparent px-1 py-0.5 text-xs text-[var(--mn-text)] focus:border-blue-500 focus:bg-[var(--mn-bg)] focus:outline-none"
+                          className="rounded-md border border-transparent bg-transparent px-1 py-0.5 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:bg-[var(--mn-surface)] focus:outline-none"
                         />
                       </td>
                     );
@@ -969,7 +967,7 @@ export function TableView({
                     return (
                       <td
                         key={col.key}
-                        className="border-r border-[var(--mn-border)] px-2 py-1 last:border-r-0"
+                        className="px-2.5 py-1.5"
                       >
                         <SelectCell
                           row={row}
@@ -992,7 +990,7 @@ export function TableView({
                     return (
                       <td
                         key={col.key}
-                        className="border-r border-[var(--mn-border)] px-2 py-1 last:border-r-0"
+                        className="px-2.5 py-1.5"
                       >
                         <MultiSelectCell
                           row={row}
@@ -1016,7 +1014,7 @@ export function TableView({
                   return (
                     <td
                       key={col.key}
-                      className="border-r border-[var(--mn-border)] px-2 py-1 last:border-r-0"
+                      className="px-2.5 py-1.5"
                     >
                       <TextOrNumberCell
                         value={cellVal}
@@ -1049,7 +1047,7 @@ export function TableView({
       </div>
 
       {/* Footer: + New Row & Count */}
-      <div className="flex items-center justify-between border-t border-[var(--mn-border)] bg-[var(--mn-surface)] px-3 py-1.5 text-xs">
+      <div className="flex items-center justify-between border-t border-[var(--mn-border)] bg-[var(--mn-bg)] px-3.5 py-2 text-xs">
         {creatingRow ? (
           <form
             onSubmit={(e) => void handleCreateRowSubmit(e)}
@@ -1066,19 +1064,19 @@ export function TableView({
                   setCreatingRow(false);
                 }
               }}
-              className="w-52 rounded border border-blue-500 bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
+              className="w-52 rounded-lg border border-[var(--mn-accent)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] focus:outline-none"
               autoFocus
             />
             <button
               type="submit"
-              className="rounded bg-[var(--mn-accent)] px-2.5 py-1 font-medium text-[var(--mn-accent-fg)]"
+              className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
             >
               Create
             </button>
             <button
               type="button"
               onClick={() => setCreatingRow(false)}
-              className="rounded px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+              className="rounded-lg px-2 py-1 text-[11.5px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               Cancel
             </button>
@@ -1088,14 +1086,14 @@ export function TableView({
             type="button"
             aria-label="New row"
             onClick={() => setCreatingRow(true)}
-            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
             <span>New Row</span>
           </button>
         )}
 
-        <span className="text-[11px] text-[var(--mn-muted)]">
+        <span className="text-[11px] tabular-nums text-[var(--mn-muted)]">
           {rows.length} {rows.length === 1 ? "note" : "notes"}
         </span>
       </div>

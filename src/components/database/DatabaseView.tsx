@@ -229,9 +229,9 @@ export function DatabaseView({
       {errorMsg && (
         <div
           role="alert"
-          className="flex items-center gap-2 border-b border-red-300 bg-red-50 px-3 py-1.5 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/50 dark:text-red-100"
+          className="flex items-center gap-2 border-b border-red-500/20 bg-red-500/8 px-3.5 py-1.5 text-xs text-red-700 dark:text-red-300"
         >
-          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-600" />
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" strokeWidth={1.6} />
           <span>{errorMsg}</span>
         </div>
       )}
@@ -390,16 +390,16 @@ export function EmbeddedDatabaseView({
 
   if (parsed.parseError) {
     return (
-      <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+      <div className="space-y-2 rounded-[10px] border border-amber-500/25 bg-amber-500/8 p-3 text-xs text-amber-800 dark:text-amber-300">
         <div className="flex items-center gap-2 font-medium">
-          <Database className="h-3.5 w-3.5" />
+          <Database className="h-3.5 w-3.5" strokeWidth={1.6} />
           <span>Invalid database YAML block: {parsed.parseError}</span>
         </div>
         <textarea
           aria-label="Database config YAML"
           value={configYaml}
           onChange={(e) => onChangeYaml(e.target.value)}
-          className="min-h-[88px] w-full rounded border border-amber-300 bg-[var(--mn-bg)] p-2 font-mono text-xs text-[var(--mn-text)] focus:outline-none"
+          className="min-h-[88px] w-full rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] p-2.5 font-mono text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
         />
       </div>
     );
@@ -427,7 +427,7 @@ export function EmbeddedDatabaseView({
   };
 
   return (
-    <div className="max-h-[540px] overflow-hidden rounded-lg border border-[var(--mn-border)]">
+    <div className="max-h-[540px] overflow-hidden rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-bg)]">
       <DatabaseView
         source={parsed.source}
         mode="embed"

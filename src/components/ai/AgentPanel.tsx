@@ -118,7 +118,7 @@ function renderInlineWithCitations(
           type="button"
           onClick={() => resolvedPath && onOpenCitation(resolvedPath)}
           title={`Open note: ${resolvedPath || rawTarget}`}
-          className="mynotion-wikilink mx-0.5 inline-flex items-center rounded px-1 py-0 text-[11px] font-medium underline"
+          className="mynotion-wikilink mx-0.5 inline-flex items-center px-0.5 py-0 text-[12px] font-medium"
         >
           {label}
         </button>,
@@ -134,7 +134,7 @@ function renderInlineWithCitations(
             type="button"
             onClick={() => resolvedPath && onOpenCitation(resolvedPath)}
             title={`Open note: ${resolvedPath}`}
-            className="mynotion-wikilink mx-0.5 inline-flex items-center rounded px-1 py-0 text-[11px] font-medium underline"
+            className="mynotion-wikilink mx-0.5 inline-flex items-center px-0.5 py-0 text-[12px] font-medium"
           >
             {label}
           </button>,
@@ -155,7 +155,7 @@ function renderInlineWithCitations(
             type="button"
             onClick={() => resolvedPath && onOpenCitation(resolvedPath)}
             title={`Open note: ${resolvedPath}`}
-            className="mynotion-wikilink mx-0.5 inline-flex items-center rounded px-1 py-0 font-mono text-[11px] font-medium underline"
+            className="mynotion-wikilink mx-0.5 inline-flex items-center px-0.5 py-0 font-mono text-[11.5px] font-medium"
           >
             {inner.trim()}
           </button>,
@@ -164,7 +164,7 @@ function renderInlineWithCitations(
         nodes.push(
           <code
             key={key}
-            className="rounded bg-[var(--mn-hover)] px-1 py-0.5 font-mono text-[11px]"
+            className="rounded-[5px] bg-[var(--mn-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--mn-text)]"
           >
             {inner}
           </code>,
@@ -184,7 +184,7 @@ function renderInlineWithCitations(
           type="button"
           onClick={() => resolvedPath && onOpenCitation(resolvedPath)}
           title={`Open note: ${resolvedPath}`}
-          className="mynotion-wikilink mx-0.5 inline-flex items-center rounded px-1 py-0 font-mono text-[11px] font-medium underline"
+          className="mynotion-wikilink mx-0.5 inline-flex items-center px-0.5 py-0 font-mono text-[11.5px] font-medium"
         >
           {token}
         </button>,
@@ -219,7 +219,7 @@ function renderSafeAssistantContent(
       return (
         <pre
           key={`code-${segIdx}`}
-          className="my-1.5 overflow-x-auto rounded-lg border border-[var(--mn-border)] bg-[var(--mn-sidebar)] p-2 font-mono text-[11px] leading-relaxed"
+          className="my-1.5 overflow-x-auto rounded-lg border border-[var(--mn-border)] bg-[var(--mn-elevated)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--mn-text)]"
         >
           <code>{codeBody}</code>
         </pre>
@@ -228,13 +228,13 @@ function renderSafeAssistantContent(
 
     const lines = seg.split(/\r?\n/);
     return (
-      <div key={`prose-${segIdx}`} className="space-y-1">
+      <div key={`prose-${segIdx}`} className="space-y-1.5">
         {lines.map((line, lineIdx) => {
           if (!line.trim()) {
             return <div key={lineIdx} className="h-1" />;
           }
           return (
-            <p key={lineIdx} className="break-words leading-relaxed">
+            <p key={lineIdx} className="break-words leading-[1.65]">
               {renderInlineWithCitations(
                 line,
                 notesCatalog,
@@ -635,13 +635,18 @@ export function AgentPanel({
   return (
     <div
       data-testid="agent-panel"
-      className="flex h-full min-h-0 w-full flex-col bg-[var(--mn-surface)] text-xs text-[var(--mn-text)]"
+      className="flex h-full min-h-0 w-full flex-col bg-[var(--mn-sidebar)] text-xs text-[var(--mn-text)]"
     >
-      {/* Panel Header */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--mn-border)] px-3">
+      {/* Panel Header (clean borderless h-[38px] aligned with top bar) */}
+      <div className="flex h-[38px] shrink-0 items-center justify-between gap-2 px-3">
         <div className="flex min-w-0 items-center gap-1.5">
-          <Sparkles className="h-3.5 w-3.5 shrink-0 text-purple-600 dark:text-purple-400" />
-          <span className="truncate font-semibold">AI Agent</span>
+          <Sparkles
+            className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
+            strokeWidth={1.6}
+          />
+          <span className="truncate text-[13px] font-semibold tracking-[-0.015em]">
+            AI Agent
+          </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -651,9 +656,9 @@ export function AgentPanel({
             disabled={!vaultKey || isBusy}
             title="New Chat"
             aria-label="New Chat"
-            className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 text-[11px] font-medium hover:bg-[var(--mn-hover)] disabled:opacity-45"
+            className="inline-flex h-[26px] items-center gap-1 rounded-[7px] border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 text-[11px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-45"
           >
-            <Plus className="h-3 w-3" />
+            <Plus className="h-3 w-3" strokeWidth={1.6} />
             <span>New</span>
           </button>
           <button
@@ -661,28 +666,28 @@ export function AgentPanel({
             onClick={() => setHistoryOpen((prev) => !prev)}
             aria-label="Toggle chat history"
             title="Chat History"
-            className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+            className={`inline-flex h-[26px] w-[26px] items-center justify-center rounded-[7px] transition-colors ${
               historyOpen
-                ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
+                ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
                 : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
           >
-            <History className="h-3.5 w-3.5" />
+            <History className="h-3.5 w-3.5" strokeWidth={1.6} />
           </button>
           <button
             type="button"
             onClick={() => setRightAiPanelOpen(false)}
             aria-label="Close AI panel"
             title="Close AI panel"
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-[7px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3.5 w-3.5" strokeWidth={1.6} />
           </button>
         </div>
       </div>
 
       {/* Session & Model Switcher Bar */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--mn-border)] bg-[var(--mn-sidebar)] px-3 py-1.5">
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--mn-border)] px-3 pb-2 pt-0.5">
         <div className="flex min-w-0 flex-1 items-center gap-1">
           <select
             aria-label="Chat session"
@@ -693,7 +698,7 @@ export function AgentPanel({
                 void selectSession(e.target.value);
               }
             }}
-            className="min-w-0 flex-1 truncate rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-[11px] text-[var(--mn-text)] focus:outline-none disabled:opacity-60"
+            className="min-w-0 flex-1 truncate rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] text-[var(--mn-text)] transition-colors focus:border-[var(--mn-accent)] focus:outline-none disabled:opacity-60"
           >
             {sessions.length === 0 ? (
               <option value="">New Chat</option>
@@ -712,9 +717,9 @@ export function AgentPanel({
               onClick={() => void deleteSession(activeSessionId)}
               aria-label="Delete current chat session"
               title="Delete current chat"
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--mn-muted)] hover:bg-red-500/10 hover:text-red-600 disabled:opacity-40"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-[var(--mn-muted)] transition-colors hover:bg-[#d70015]/10 hover:text-[#d70015] disabled:opacity-40 dark:hover:bg-[#ff453a]/15 dark:hover:text-[#ff453a]"
             >
-              <Trash2 className="h-3 w-3" />
+              <Trash2 className="h-3 w-3" strokeWidth={1.6} />
             </button>
           )}
         </div>
@@ -725,7 +730,7 @@ export function AgentPanel({
             value={effectiveProviderId}
             disabled={isBusy}
             onChange={(e) => void setActiveProviderId(e.target.value)}
-            className="max-w-[155px] truncate rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-[11px] text-[var(--mn-text)] focus:outline-none disabled:opacity-60"
+            className="max-w-[155px] truncate rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] text-[var(--mn-text)] transition-colors focus:border-[var(--mn-accent)] focus:outline-none disabled:opacity-60"
           >
             {providers.map((p) => (
               <option key={p.id} value={p.id}>
@@ -737,9 +742,9 @@ export function AgentPanel({
           <button
             type="button"
             onClick={() => onOpenSettings?.()}
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-[11px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
-            <Settings className="h-3 w-3" />
+            <Settings className="h-3 w-3" strokeWidth={1.6} />
             <span>Add Model</span>
           </button>
         )}
@@ -749,24 +754,24 @@ export function AgentPanel({
       {historyOpen && (
         <div
           aria-label="Session history"
-          className="max-h-48 shrink-0 overflow-y-auto border-b border-[var(--mn-border)] bg-[var(--mn-bg)] p-2"
+          className="max-h-48 shrink-0 overflow-y-auto border-b border-[var(--mn-border)] bg-[var(--mn-elevated)]/65 p-2"
         >
           {sessions.length === 0 ? (
             <p className="py-2 text-center text-[11px] text-[var(--mn-muted)]">
               No saved chats in this Vault yet.
             </p>
           ) : (
-            <ul className="space-y-1">
+            <ul className="space-y-0.5">
               {sessions.map((sess) => {
                 const isActive = sess.id === activeSessionId;
                 const isRenaming = renamingSessionId === sess.id;
                 return (
                   <li
                     key={sess.id}
-                    className={`flex items-center gap-1 rounded-lg px-2 py-1 ${
+                    className={`flex items-center gap-1 rounded-lg px-2 py-1 transition-colors ${
                       isActive
-                        ? "bg-[var(--mn-hover)] font-medium"
-                        : "hover:bg-[var(--mn-hover)]/60"
+                        ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                        : "hover:bg-[var(--mn-hover)]"
                     }`}
                   >
                     {isRenaming ? (
@@ -785,16 +790,16 @@ export function AgentPanel({
                           value={renameDraft}
                           onChange={(e) => setRenameDraft(e.target.value)}
                           aria-label="Rename chat session"
-                          className="min-w-0 flex-1 rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-1.5 py-0.5 text-[11px] focus:outline-none"
+                          className="min-w-0 flex-1 rounded-md border border-[var(--mn-accent)] bg-[var(--mn-surface)] px-2 py-0.5 text-[11px] text-[var(--mn-text)] focus:outline-none"
                           autoFocus
                         />
                         <button
                           type="submit"
                           disabled={isBusy}
                           aria-label="Save session title"
-                          className="rounded p-0.5 text-emerald-600 hover:bg-emerald-500/10 disabled:opacity-45"
+                          className="rounded p-0.5 text-[var(--mn-accent)] hover:bg-[var(--mn-accent-soft)] disabled:opacity-45"
                         >
-                          <Check className="h-3 w-3" />
+                          <Check className="h-3 w-3" strokeWidth={1.8} />
                         </button>
                       </form>
                     ) : (
@@ -820,16 +825,16 @@ export function AgentPanel({
                           aria-label={`Rename ${sess.title}`}
                           className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-surface)] hover:text-[var(--mn-text)] disabled:cursor-not-allowed disabled:opacity-45"
                         >
-                          <Pencil className="h-3 w-3" />
+                          <Pencil className="h-3 w-3" strokeWidth={1.6} />
                         </button>
                         <button
                           type="button"
                           disabled={isBusy}
                           onClick={() => void deleteSession(sess.id)}
                           aria-label={`Delete ${sess.title}`}
-                          className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-red-500/10 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-45"
+                          className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[#d70015]/10 hover:text-[#d70015] disabled:cursor-not-allowed disabled:opacity-45 dark:hover:bg-[#ff453a]/15 dark:hover:text-[#ff453a]"
                         >
-                          <Trash2 className="h-3 w-3" />
+                          <Trash2 className="h-3 w-3" strokeWidth={1.6} />
                         </button>
                       </>
                     )}
@@ -842,16 +847,19 @@ export function AgentPanel({
       )}
 
       {/* Message Feed */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
         {currentMessages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center px-4 text-center">
-            <Sparkles className="mb-2 h-6 w-6 text-purple-500/70" />
-            <p className="font-medium text-[var(--mn-text)]">
+            <Sparkles
+              className="mb-2.5 h-5 w-5 text-[var(--mn-accent)]/75"
+              strokeWidth={1.6}
+            />
+            <p className="text-[13px] font-medium tracking-[-0.01em] text-[var(--mn-text)]">
               Ask about your Vault notes
             </p>
-            <p className="mt-1 text-[11px] text-[var(--mn-muted)]">
+            <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--mn-muted)]">
               Toggle Current Note, type{" "}
-              <kbd className="rounded border border-[var(--mn-border)] px-1">
+              <kbd className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--mn-text-secondary)]">
                 @
               </kbd>{" "}
               to attach notes or folders, and review diffs before any edit is
@@ -863,27 +871,27 @@ export function AgentPanel({
             if (msg.role === "user") {
               return (
                 <div key={msg.id} className="flex justify-end">
-                  <div className="max-w-[90%] rounded-xl bg-[var(--mn-accent)] px-3 py-2 text-[var(--mn-accent-fg)]">
+                  <div className="max-w-[90%] rounded-2xl bg-[var(--mn-accent)] px-3.5 py-2 text-[12.5px] text-[var(--mn-accent-fg)] shadow-[var(--mn-shadow-sm)]">
                     {(msg.currentNotePath ||
                       (msg.attachments && msg.attachments.length > 0)) && (
-                      <div className="mb-1.5 flex flex-wrap gap-1 opacity-85">
+                      <div className="mb-1.5 flex flex-wrap gap-1 opacity-90">
                         {msg.currentNotePath && (
-                          <span className="inline-flex items-center gap-1 rounded bg-black/15 px-1.5 py-0.5 text-[10px]">
-                            <FileText className="h-2.5 w-2.5" />
+                          <span className="inline-flex items-center gap-1 rounded-md bg-white/15 px-1.5 py-0.5 text-[10px]">
+                            <FileText className="h-2.5 w-2.5" strokeWidth={1.6} />
                             <span>{msg.currentNotePath}</span>
                           </span>
                         )}
                         {(msg.attachments ?? []).map((att) => (
                           <span
                             key={att.id}
-                            className="inline-flex items-center gap-1 rounded bg-black/15 px-1.5 py-0.5 text-[10px]"
+                            className="inline-flex items-center gap-1 rounded-md bg-white/15 px-1.5 py-0.5 text-[10px]"
                           >
                             {att.kind === "folder" ? (
-                              <Folder className="h-2.5 w-2.5" />
+                              <Folder className="h-2.5 w-2.5" strokeWidth={1.6} />
                             ) : att.kind === "mcp_resource" ? (
-                              <Plug className="h-2.5 w-2.5" />
+                              <Plug className="h-2.5 w-2.5" strokeWidth={1.6} />
                             ) : (
-                              <FileText className="h-2.5 w-2.5" />
+                              <FileText className="h-2.5 w-2.5" strokeWidth={1.6} />
                             )}
                             <span>
                               @{att.kind === "note" ? att.title : att.name}
@@ -901,20 +909,20 @@ export function AgentPanel({
             }
 
             return (
-              <div key={msg.id} className="space-y-1.5">
+              <div key={msg.id} className="space-y-2">
                 {msg.reasoning && (
-                  <details className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-sidebar)] px-2.5 py-1.5 text-[11px] text-[var(--mn-muted)]">
+                  <details className="rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)]/75 px-3 py-1.5 text-[11px] text-[var(--mn-muted)]">
                     <summary className="cursor-pointer font-medium">
                       Reasoning
                     </summary>
-                    <div className="mt-1 whitespace-pre-wrap break-words">
+                    <div className="mt-1 whitespace-pre-wrap break-words leading-relaxed">
                       {msg.reasoning}
                     </div>
                   </details>
                 )}
 
                 {msg.text && (
-                  <div className="rounded-xl border border-[var(--mn-border)] bg-[var(--mn-bg)] px-3 py-2 text-[var(--mn-text)]">
+                  <div className="rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] px-3.5 py-2.5 text-[12.5px] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)]">
                     {renderSafeAssistantContent(
                       msg.text,
                       notesCatalog,
@@ -954,10 +962,10 @@ export function AgentPanel({
                 {msg.notice && (
                   <div
                     role="status"
-                    className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                    className={`rounded-xl border px-3 py-2 text-[11px] ${
                       msg.isError
-                        ? "border-red-300 bg-red-50 text-red-900 dark:border-red-800 dark:bg-red-950/50 dark:text-red-200"
-                        : "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+                        ? "border-red-500/20 bg-red-500/8 text-red-700 dark:text-red-300"
+                        : "border-amber-500/25 bg-amber-500/8 text-amber-800 dark:text-amber-300"
                     }`}
                   >
                     {msg.notice}
@@ -970,7 +978,7 @@ export function AgentPanel({
 
         {isBusy && (
           <div className="flex items-center gap-1.5 text-[11px] text-[var(--mn-muted)]">
-            <Loader2 className="h-3 w-3 animate-spin" />
+            <Loader2 className="h-3 w-3 animate-spin text-[var(--mn-accent)]" />
             <span>
               {agentStatus === "awaiting_approval"
                 ? "Waiting for your approval..."
@@ -987,16 +995,16 @@ export function AgentPanel({
       {chatError && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 border-t border-red-300 bg-red-50 px-3 py-1.5 text-[11px] text-red-900 dark:border-red-800 dark:bg-red-950/50 dark:text-red-200"
+          className="flex items-center justify-between gap-2 border-t border-red-500/20 bg-red-500/8 px-3.5 py-1.5 text-[11px] text-red-700 dark:text-red-300"
         >
           <div className="flex min-w-0 items-center gap-1.5">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" strokeWidth={1.6} />
             <span className="truncate">{chatError}</span>
           </div>
           <button
             type="button"
             onClick={clearChatError}
-            className="shrink-0 underline"
+            className="shrink-0 font-medium underline"
           >
             Dismiss
           </button>
@@ -1008,14 +1016,14 @@ export function AgentPanel({
         !currentMessages.some((m) => m.notice === activeTurnNotice) && (
           <div
             role="status"
-            className="border-t border-amber-300 bg-amber-50/70 px-3 py-1 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+            className="border-t border-amber-500/25 bg-amber-500/8 px-3.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
           >
             {activeTurnNotice}
           </div>
         )}
 
       {/* Composer */}
-      <div className="relative shrink-0 border-t border-[var(--mn-border)] bg-[var(--mn-surface)] p-2.5">
+      <div className="relative shrink-0 border-t border-[var(--mn-border)] bg-[var(--mn-sidebar)] p-2.5">
         <ContextPicker
           open={contextPickerOpen}
           query={contextQuery}
@@ -1053,13 +1061,13 @@ export function AgentPanel({
             aria-label="Toggle current note context"
             disabled={!activeNoteTab}
             onClick={() => setIncludeCurrentNote((prev) => !prev)}
-            className={`inline-flex max-w-[185px] items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-45 ${
+            className={`inline-flex max-w-[185px] items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-45 ${
               includeCurrentNote && activeNoteTab
-                ? "border-purple-500/50 bg-purple-500/10 text-purple-800 dark:text-purple-200"
-                : "border-[var(--mn-border)] bg-[var(--mn-bg)] text-[var(--mn-muted)]"
+                ? "border-[var(--mn-accent)]/35 bg-[var(--mn-accent-soft)] text-[var(--mn-accent)]"
+                : "border-[var(--mn-border)] bg-[var(--mn-surface)] text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
             }`}
           >
-            <FileText className="h-2.5 w-2.5 shrink-0" />
+            <FileText className="h-2.5 w-2.5 shrink-0" strokeWidth={1.6} />
             <span className="truncate">
               {activeNoteTab
                 ? `Current Note: ${activeNoteTab.title}`
@@ -1070,14 +1078,23 @@ export function AgentPanel({
           {attachments.map((att) => (
             <span
               key={att.id}
-              className="inline-flex max-w-[160px] items-center gap-1 rounded-full border border-[var(--mn-border)] bg-[var(--mn-sidebar)] px-2 py-0.5 text-[10px]"
+              className="inline-flex max-w-[160px] items-center gap-1 rounded-full border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 text-[10.5px] text-[var(--mn-text-secondary)]"
             >
               {att.kind === "folder" ? (
-                <Folder className="h-2.5 w-2.5 shrink-0 text-amber-600" />
+                <Folder
+                  className="h-2.5 w-2.5 shrink-0 text-[var(--mn-muted)]"
+                  strokeWidth={1.6}
+                />
               ) : att.kind === "mcp_resource" ? (
-                <Plug className="h-2.5 w-2.5 shrink-0 text-purple-600" />
+                <Plug
+                  className="h-2.5 w-2.5 shrink-0 text-[var(--mn-accent)]"
+                  strokeWidth={1.6}
+                />
               ) : (
-                <FileText className="h-2.5 w-2.5 shrink-0 text-[var(--mn-muted)]" />
+                <FileText
+                  className="h-2.5 w-2.5 shrink-0 text-[var(--mn-muted)]"
+                  strokeWidth={1.6}
+                />
               )}
               <span className="truncate">
                 @{att.kind === "note" ? att.title : att.name}
@@ -1088,15 +1105,15 @@ export function AgentPanel({
                 onClick={() =>
                   setAttachments((prev) => prev.filter((p) => p.id !== att.id))
                 }
-                className="rounded-full p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                className="rounded-full p-0.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
               >
-                <X className="h-2.5 w-2.5" />
+                <X className="h-2.5 w-2.5" strokeWidth={1.6} />
               </button>
             </span>
           ))}
         </div>
 
-        <div className="rounded-xl border border-[var(--mn-border)] bg-[var(--mn-bg)] p-2 focus-within:ring-1 focus-within:ring-purple-500/50">
+        <div className="rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] p-2.5 shadow-[var(--mn-shadow-sm)] transition-shadow focus-within:border-[var(--mn-accent)] focus-within:ring-2 focus-within:ring-[var(--mn-accent)]/15">
           <textarea
             ref={textareaRef}
             rows={2}
@@ -1195,9 +1212,9 @@ export function AgentPanel({
               }}
               aria-label="Add context with @"
               title="Attach note, folder, or resource (@)"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:opacity-45"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:opacity-45"
             >
-              <AtSign className="h-3.5 w-3.5" />
+              <AtSign className="h-3.5 w-3.5" strokeWidth={1.6} />
               <span>Context</span>
             </button>
 
@@ -1206,7 +1223,7 @@ export function AgentPanel({
                 type="button"
                 onClick={stopAgentTurn}
                 aria-label="Stop AI response"
-                className="inline-flex items-center gap-1 rounded-lg bg-stone-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-stone-800 dark:bg-stone-100 dark:text-stone-900"
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-text)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-bg)] transition-opacity hover:opacity-85"
               >
                 <Square className="h-3 w-3 fill-current" />
                 <span>Stop</span>
@@ -1217,9 +1234,9 @@ export function AgentPanel({
                 disabled={!draft.trim()}
                 onClick={() => void handleSend()}
                 aria-label="Send message"
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                <Send className="h-3 w-3" />
+                <Send className="h-3 w-3" strokeWidth={1.6} />
                 <span>Send</span>
               </button>
             )}

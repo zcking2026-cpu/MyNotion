@@ -202,9 +202,9 @@ export function ContextPicker({
     <div
       role="listbox"
       aria-label="Context picker"
-      className="absolute bottom-full left-0 right-0 z-30 mb-1.5 max-h-60 overflow-y-auto rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-xs shadow-xl"
+      className="absolute bottom-full left-0 right-0 z-30 mb-1.5 max-h-60 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
     >
-      <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-[var(--mn-muted)]">
+      <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--mn-muted)]">
         <span>Attach context (@)</span>
         {query && <span className="truncate font-normal">@{query}</span>}
       </div>
@@ -228,20 +228,25 @@ export function ContextPicker({
                 onClick={() => onSelect(toContextAttachment(item))}
                 className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
                   selected
-                    ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
-                    : "text-[var(--mn-text)] hover:bg-[var(--mn-hover)]/60"
+                    ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+                    : "text-[var(--mn-text)] hover:bg-[var(--mn-hover)]"
                 }`}
               >
                 {item.kind === "note" ? (
-                  item.icon ? (
-                    <span className="shrink-0 text-sm">{item.icon}</span>
-                  ) : (
-                    <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
-                  )
+                  <FileText
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]"
+                    strokeWidth={1.6}
+                  />
                 ) : item.kind === "folder" ? (
-                  <Folder className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <Folder
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]"
+                    strokeWidth={1.6}
+                  />
                 ) : (
-                  <Plug className="h-3.5 w-3.5 shrink-0 text-purple-600 dark:text-purple-400" />
+                  <Plug
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
+                    strokeWidth={1.6}
+                  />
                 )}
 
                 <span className="min-w-0 flex-1">
@@ -255,7 +260,7 @@ export function ContextPicker({
                   </span>
                 </span>
 
-                <span className="shrink-0 rounded bg-[var(--mn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)]">
+                <span className="shrink-0 rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
                   {item.kind === "note"
                     ? "Note"
                     : item.kind === "folder"

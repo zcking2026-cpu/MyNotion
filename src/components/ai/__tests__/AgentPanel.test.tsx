@@ -1253,4 +1253,34 @@ describe("AgentPanel, ContextPicker, ToolApprovalCard & Chat Persistence", () =>
     expect(useAiStore.getState().agentStatus).toBe("idle");
     expect(useAiStore.getState().activeVaultKey).toBeNull();
   });
+
+  it("renders zero decorative emojis in ContextPicker even when notes carry icon metadata", async () => {
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([TEST_PROVIDER]);
+    vi.spyOn(tauriApi, "chatListSessions").mockResolvedValue([]);
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      notesCatalog: [
+        {
+          relPath: "notes/rocket.md",
+          title: "Rocket Plan",
+          icon: "🚀",
+          fileStem: "rocket",
+        },
+      ],
+    });
+
+    render(<AgentPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "Add context with @" }));
+    const noteOption = await screen.findByRole("option", {
+      name: /Rocket Plan/i,
+    });
+    expect(noteOption).toBeTruthy();
+    expect(screen.queryByText("🚀")).toBeNull();
+  });
 });

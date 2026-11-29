@@ -195,27 +195,27 @@ export function FilterSortBar({
   const normSource = normalizeSourceFolder(source.folderRel);
 
   return (
-    <div className="space-y-2 border-b border-[var(--mn-border)] bg-[var(--mn-surface)] px-3 py-2 text-xs">
+    <div className="space-y-2 border-b border-[var(--mn-border)] bg-[var(--mn-bg)] px-3.5 py-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           {/* View Mode Switcher */}
           <div
             role="group"
             aria-label="Database view mode"
-            className="inline-flex rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] p-0.5"
+            className="inline-flex items-center rounded-lg border border-[var(--mn-border)] bg-[var(--mn-elevated)]/80 p-0.5"
           >
             <button
               type="button"
               aria-label="Table"
               aria-pressed={schema.view === "table"}
               onClick={() => handleViewChange("table")}
-              className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition-colors ${
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 ${
                 schema.view === "table"
-                  ? "bg-[var(--mn-accent)] text-[var(--mn-accent-fg)]"
+                  ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)]"
                   : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
               }`}
             >
-              <Table2 className="h-3.5 w-3.5" />
+              <Table2 className="h-3.5 w-3.5" strokeWidth={1.6} />
               <span>Table</span>
             </button>
             <button
@@ -223,21 +223,21 @@ export function FilterSortBar({
               aria-label="Kanban"
               aria-pressed={schema.view === "kanban"}
               onClick={() => handleViewChange("kanban")}
-              className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition-colors ${
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 ${
                 schema.view === "kanban"
-                  ? "bg-[var(--mn-accent)] text-[var(--mn-accent-fg)]"
+                  ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)]"
                   : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
               }`}
             >
-              <Kanban className="h-3.5 w-3.5" />
+              <Kanban className="h-3.5 w-3.5" strokeWidth={1.6} />
               <span>Kanban</span>
             </button>
           </div>
 
           {/* Source Folder display / selector */}
           {mode === "embed" && onSourceChange ? (
-            <div className="flex items-center gap-1.5 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1">
-              <FolderOpen className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+            <div className="flex items-center gap-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-elevated)]/55 px-2.5 py-1">
+              <FolderOpen className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
               <select
                 aria-label="Database source folder"
                 value={normSource}
@@ -269,21 +269,21 @@ export function FilterSortBar({
                       includeSubfolders: e.target.checked,
                     })
                   }
-                  className="h-3 w-3 rounded"
+                  className="h-3 w-3 rounded accent-[var(--mn-accent)]"
                 />
                 <span>Subfolders</span>
               </label>
             </div>
           ) : (
-            <span className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-hover)] px-2 py-1 font-medium text-[var(--mn-text)]">
-              <FolderOpen className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+            <span className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-elevated)]/70 px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-text-secondary)]">
+              <FolderOpen className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
               <span>{normSource || "Vault Root"}</span>
             </span>
           )}
 
           {/* Kanban Group-By Selector */}
           {schema.view === "kanban" && (
-            <label className="inline-flex items-center gap-1 text-[var(--mn-muted)]">
+            <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--mn-muted)]">
               <span>Group by</span>
               <select
                 aria-label="Group by"
@@ -291,7 +291,7 @@ export function FilterSortBar({
                 onChange={(e) =>
                   onSchemaChange({ ...schema, groupBy: e.target.value })
                 }
-                className="rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-1.5 py-1 text-xs text-[var(--mn-text)] focus:outline-none"
+                className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs text-[var(--mn-text)] transition-colors focus:border-[var(--mn-accent)] focus:outline-none"
               >
                 {groupableColumns.map((col) => (
                   <option key={col.key} value={col.key}>
@@ -318,9 +318,9 @@ export function FilterSortBar({
               setAddColOpen((v) => !v);
               setAddFilterOpen(false);
             }}
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 font-medium hover:bg-[var(--mn-hover)]"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
             <span>Add Column</span>
           </button>
 
@@ -331,25 +331,25 @@ export function FilterSortBar({
               setAddFilterOpen((v) => !v);
               setAddColOpen(false);
             }}
-            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium ${
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
               activeFilters.length > 0
-                ? "border-blue-500/50 bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-200"
-                : "border-[var(--mn-border)] bg-[var(--mn-bg)] hover:bg-[var(--mn-hover)]"
+                ? "border-[var(--mn-accent)]/35 bg-[var(--mn-accent-soft)] text-[var(--mn-accent)]"
+                : "border-[var(--mn-border)] bg-[var(--mn-surface)] text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
           >
-            <Filter className="h-3.5 w-3.5" />
+            <Filter className="h-3.5 w-3.5" strokeWidth={1.6} />
             <span>
               Filter{activeFilters.length > 0 ? ` (${activeFilters.length})` : ""}
             </span>
           </button>
 
-          <div className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-1.5 py-0.5">
-            <ArrowUpDown className="h-3 w-3 text-[var(--mn-muted)]" />
+          <div className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5">
+            <ArrowUpDown className="h-3 w-3 text-[var(--mn-muted)]" strokeWidth={1.6} />
             <select
               aria-label="Sort field"
               value={schema.sort?.field ?? ""}
               onChange={(e) => handleSortFieldChange(e.target.value)}
-              className="bg-transparent py-0.5 text-xs text-[var(--mn-text)] focus:outline-none"
+              className="bg-transparent py-0.5 text-[11.5px] text-[var(--mn-text)] focus:outline-none"
             >
               <option value="">No sort</option>
               {schema.columns.map((col) => (
@@ -363,12 +363,12 @@ export function FilterSortBar({
               aria-label="Sort direction"
               title={`Sort ${schema.sort?.direction === "desc" ? "descending" : "ascending"}`}
               onClick={handleToggleSortDirection}
-              className="inline-flex items-center rounded px-1 py-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              className="inline-flex items-center rounded-md px-1 py-0.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               {schema.sort?.direction === "desc" ? (
-                <ArrowDown className="h-3 w-3" />
+                <ArrowDown className="h-3 w-3" strokeWidth={1.6} />
               ) : (
-                <ArrowUp className="h-3 w-3" />
+                <ArrowUp className="h-3 w-3" strokeWidth={1.6} />
               )}
             </button>
           </div>
@@ -377,7 +377,7 @@ export function FilterSortBar({
             <button
               type="button"
               onClick={onBackToDocuments}
-              className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               Documents
             </button>
@@ -389,7 +389,7 @@ export function FilterSortBar({
       {addColOpen && (
         <form
           onSubmit={handleAddColumnSubmit}
-          className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] p-2"
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-2.5 shadow-[var(--mn-shadow-sm)] backdrop-blur-md"
         >
           <input
             type="text"
@@ -397,14 +397,14 @@ export function FilterSortBar({
             placeholder="Column name (e.g. priority)"
             value={newColName}
             onChange={(e) => setNewColName(e.target.value)}
-            className="w-44 rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs focus:border-blue-500 focus:outline-none"
+            className="w-44 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
             autoFocus
           />
           <select
             aria-label="Column type"
             value={newColType}
             onChange={(e) => setNewColType(e.target.value as ColumnType)}
-            className="rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs focus:outline-none"
+            className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
           >
             {ADDABLE_COLUMN_TYPES.map((item) => (
               <option key={item.type} value={item.type}>
@@ -414,14 +414,14 @@ export function FilterSortBar({
           </select>
           <button
             type="submit"
-            className="rounded bg-[var(--mn-accent)] px-2.5 py-1 font-medium text-[var(--mn-accent-fg)]"
+            className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
           >
             Create
           </button>
           <button
             type="button"
             onClick={() => setAddColOpen(false)}
-            className="rounded px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+            className="rounded-lg px-2 py-1 text-[11.5px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
             Cancel
           </button>
@@ -432,13 +432,13 @@ export function FilterSortBar({
       {addFilterOpen && (
         <form
           onSubmit={handleApplyFilter}
-          className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] p-2"
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-2.5 shadow-[var(--mn-shadow-sm)] backdrop-blur-md"
         >
           <select
             aria-label="Filter field"
             value={filterField}
             onChange={(e) => setFilterField(e.target.value)}
-            className="rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs focus:outline-none"
+            className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
           >
             {schema.columns.map((col) => (
               <option key={col.key} value={col.key}>
@@ -453,7 +453,7 @@ export function FilterSortBar({
             aria-label="Filter operator"
             value={filterOp}
             onChange={(e) => setFilterOp(e.target.value as DatabaseFilterOp)}
-            className="rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs focus:outline-none"
+            className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
           >
             {FILTER_OPERATORS.map((item) => (
               <option key={item.op} value={item.op}>
@@ -468,20 +468,20 @@ export function FilterSortBar({
               placeholder="Value..."
               value={filterValue}
               onChange={(e) => setFilterValue(e.target.value)}
-              className="w-40 rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs focus:border-blue-500 focus:outline-none"
+              className="w-40 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
             />
           )}
           <button
             type="submit"
             aria-label="Apply filter"
-            className="rounded bg-[var(--mn-accent)] px-2.5 py-1 font-medium text-[var(--mn-accent-fg)]"
+            className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
           >
             Apply filter
           </button>
           <button
             type="button"
             onClick={() => setAddFilterOpen(false)}
-            className="rounded px-2 py-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+            className="rounded-lg px-2 py-1 text-[11.5px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
             Cancel
           </button>
@@ -504,7 +504,7 @@ export function FilterSortBar({
             return (
               <span
                 key={`${f.field}-${f.op}-${idx}`}
-                className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] text-blue-800 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-200"
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--mn-accent)]/25 bg-[var(--mn-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--mn-accent)]"
               >
                 <span>
                   {colLabel} {opLabel}
@@ -514,7 +514,7 @@ export function FilterSortBar({
                   type="button"
                   aria-label={`Remove filter ${idx}`}
                   onClick={() => handleRemoveFilter(idx)}
-                  className="rounded-full hover:text-red-500"
+                  className="rounded-full p-0.5 transition-colors hover:bg-[var(--mn-accent)]/15"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -524,7 +524,7 @@ export function FilterSortBar({
           <button
             type="button"
             onClick={() => onSchemaChange({ ...schema, filters: [] })}
-            className="text-[11px] text-[var(--mn-muted)] underline hover:text-[var(--mn-text)]"
+            className="text-[11px] text-[var(--mn-muted)] transition-colors hover:text-[var(--mn-text)] hover:underline"
           >
             Clear filters
           </button>
