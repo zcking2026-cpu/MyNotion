@@ -87,10 +87,10 @@ function WikilinkSuggestPopover({
       role="listbox"
       aria-label="Wikilink suggestions"
       style={{ position: "fixed", left: coords.left, top: coords.top }}
-      className="z-50 max-h-64 w-72 overflow-y-auto rounded-lg border border-stone-200 bg-white p-1.5 shadow-xl"
+      className="z-50 max-h-64 w-72 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
     >
       {state.items.length === 0 ? (
-        <div className="px-3 py-2 text-xs text-stone-400">
+        <div className="px-3 py-2 text-xs text-[var(--mn-muted)]">
           No matching notes for &ldquo;[[{state.query}&rdquo;
         </div>
       ) : (
@@ -101,22 +101,18 @@ function WikilinkSuggestPopover({
             onMouseEnter={() => onSelectIndex(idx)}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => state.selectItem(item)}
-            className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left ${
+            className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
               idx === selectedIndex
-                ? "bg-stone-100 text-stone-900"
-                : "text-stone-700 hover:bg-stone-50"
+                ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
+                : "text-[var(--mn-text)] hover:bg-[var(--mn-hover)]"
             }`}
           >
-            {item.note.icon ? (
-              <span className="text-sm">{item.note.icon}</span>
-            ) : (
-              <FileText className="h-3.5 w-3.5 shrink-0 text-stone-400" />
-            )}
+            <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-xs font-medium">
+              <span className="block truncate text-xs font-medium text-[var(--mn-text)]">
                 {item.displayLabel}
               </span>
-              <span className="block truncate text-[11px] text-stone-400">
+              <span className="block truncate text-[11px] text-[var(--mn-muted)]">
                 {item.subtitle}
               </span>
             </span>
@@ -558,12 +554,12 @@ export function NotionEditor({
       )}
 
       {imageModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20">
-          <div className="w-80 rounded-xl border border-stone-200 bg-white p-4 shadow-2xl">
-            <h3 className="mb-2 text-sm font-semibold text-stone-900">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-xs">
+          <div className="w-80 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-4 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+            <h3 className="mb-2.5 text-sm font-semibold text-[var(--mn-text)]">
               Insert Image
             </h3>
-            <form onSubmit={handleInsertImageUrl} className="space-y-2">
+            <form onSubmit={handleInsertImageUrl} className="space-y-2.5">
               <input
                 type="text"
                 aria-label="Image URL or relative path"
@@ -575,16 +571,16 @@ export function NotionEditor({
                     setImageUrlError(null);
                   }
                 }}
-                className="w-full rounded border border-stone-200 px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
               />
               {imageUrlError && (
-                <p role="alert" className="text-[11px] text-red-600">
+                <p role="alert" className="text-[11px] text-[#d70015] dark:text-[#ff453a]">
                   {imageUrlError}
                 </p>
               )}
               <div className="flex items-center justify-between gap-2">
-                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-stone-200 px-2.5 py-1 text-xs text-stone-700 hover:bg-stone-50">
-                  <Upload className="h-3.5 w-3.5" />
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]">
+                  <Upload className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
                   <span>Upload File</span>
                   <input
                     type="file"
@@ -600,13 +596,13 @@ export function NotionEditor({
                       setImageUrlError(null);
                       setImageModalOpen(false);
                     }}
-                    className="rounded px-2.5 py-1 text-xs text-stone-500 hover:bg-stone-100"
+                    className="rounded-lg px-2.5 py-1 text-xs text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="rounded bg-stone-900 px-3 py-1 text-xs font-medium text-white hover:bg-stone-800"
+                    className="rounded-lg bg-[var(--mn-accent)] px-3 py-1 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
                   >
                     Embed
                   </button>

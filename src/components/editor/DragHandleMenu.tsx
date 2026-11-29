@@ -519,7 +519,7 @@ export function DragHandleMenu({
         title="Add block below"
         onMouseDown={(e) => e.preventDefault()}
         onClick={handleAddBlock}
-        className="flex h-6 w-5 items-center justify-center rounded text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+        className="flex h-6 w-5 items-center justify-center rounded-md text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
       >
         <Plus className="h-3.5 w-3.5" />
       </button>
@@ -553,7 +553,7 @@ export function DragHandleMenu({
           setMenuOpen((prev) => !prev);
           setShowTurnInto(false);
         }}
-        className="flex h-6 w-5 cursor-grab items-center justify-center rounded text-stone-400 hover:bg-stone-100 hover:text-stone-700 active:cursor-grabbing"
+        className="flex h-6 w-5 cursor-grab items-center justify-center rounded-md text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] active:cursor-grabbing"
       >
         <GripVertical className="h-3.5 w-3.5" />
       </button>
@@ -562,7 +562,7 @@ export function DragHandleMenu({
         <div
           role="menu"
           aria-label="Block actions menu"
-          className="absolute top-7 left-0 z-40 w-48 rounded-lg border border-stone-200 bg-white p-1 text-xs shadow-xl"
+          className="absolute top-7 left-0 z-40 w-48 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
         >
           {allowTurnInto && (
             <div className="relative">
@@ -570,23 +570,23 @@ export function DragHandleMenu({
                 type="button"
                 role="menuitem"
                 onClick={() => setShowTurnInto((prev) => !prev)}
-                className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-stone-700 hover:bg-stone-100"
+                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]"
               >
                 <span className="inline-flex items-center gap-2">
-                  <RefreshCw className="h-3.5 w-3.5 text-stone-400" />
+                  <RefreshCw className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
                   Turn into
                 </span>
-                <span className="text-[10px] text-stone-400">▸</span>
+                <span className="text-[10px] text-[var(--mn-muted)]">▸</span>
               </button>
               {showTurnInto && (
-                <div className="absolute top-0 left-full ml-1 w-40 rounded-lg border border-stone-200 bg-white p-1 shadow-xl">
+                <div className="absolute top-0 left-full ml-1.5 w-40 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
                   {TURN_INTO_OPTIONS.map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
                       role="menuitem"
                       onClick={() => handleTurnInto(opt.id)}
-                      className="flex w-full items-center rounded px-2 py-1 text-left text-stone-700 hover:bg-stone-100"
+                      className="flex w-full items-center rounded-lg px-2 py-1 text-left text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]"
                     >
                       {opt.label}
                     </button>
@@ -600,9 +600,9 @@ export function DragHandleMenu({
             type="button"
             role="menuitem"
             onClick={handleDuplicate}
-            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-stone-700 hover:bg-stone-100"
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]"
           >
-            <Copy className="h-3.5 w-3.5 text-stone-400" />
+            <Copy className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
             Duplicate
           </button>
 
@@ -610,9 +610,9 @@ export function DragHandleMenu({
             type="button"
             role="menuitem"
             onClick={() => void handleCopyBlockLink()}
-            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-stone-700 hover:bg-stone-100"
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]"
           >
-            <Link2 className="h-3.5 w-3.5 text-stone-400" />
+            <Link2 className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
             Copy block link
           </button>
 
@@ -620,19 +620,19 @@ export function DragHandleMenu({
             type="button"
             role="menuitem"
             onClick={handleAskAi}
-            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-purple-700 hover:bg-purple-50"
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-[var(--mn-accent)] transition-colors hover:bg-[var(--mn-accent-soft)]"
           >
-            <Sparkles className="h-3.5 w-3.5 text-purple-600" />
+            <Sparkles className="h-3.5 w-3.5 text-[var(--mn-accent)]" />
             Ask AI
           </button>
 
-          <div className="my-1 border-t border-stone-100" />
+          <div className="my-1 border-t border-[var(--mn-border)]" />
 
           <button
             type="button"
             role="menuitem"
             onClick={handleDelete}
-            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-red-600 hover:bg-red-50"
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[#d70015] transition-colors hover:bg-[#d70015]/10 dark:text-[#ff453a] dark:hover:bg-[#ff453a]/15"
           >
             <Trash2 className="h-3.5 w-3.5" />
             Delete

@@ -87,7 +87,29 @@ export const ToggleNode = Node.create({
       toggleBtn.className = "mynotion-toggle-btn";
       toggleBtn.setAttribute("aria-label", "Toggle details");
       toggleBtn.setAttribute("aria-expanded", "true");
-      toggleBtn.textContent = "▼";
+
+      const chevronSvg = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "svg",
+      );
+      chevronSvg.setAttribute("viewBox", "0 0 16 16");
+      chevronSvg.setAttribute("width", "12");
+      chevronSvg.setAttribute("height", "12");
+      chevronSvg.setAttribute("aria-hidden", "true");
+      chevronSvg.classList.add("mynotion-toggle-chevron");
+
+      const chevronPath = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "path",
+      );
+      chevronPath.setAttribute("d", "M6 4l4 4-4 4");
+      chevronPath.setAttribute("fill", "none");
+      chevronPath.setAttribute("stroke", "currentColor");
+      chevronPath.setAttribute("stroke-width", "1.6");
+      chevronPath.setAttribute("stroke-linecap", "round");
+      chevronPath.setAttribute("stroke-linejoin", "round");
+      chevronSvg.appendChild(chevronPath);
+      toggleBtn.appendChild(chevronSvg);
 
       const summaryInput = document.createElement("input");
       summaryInput.type = "text";
@@ -105,7 +127,6 @@ export const ToggleNode = Node.create({
       const applyOpenState = (): void => {
         dom.setAttribute("data-open", isOpen ? "true" : "false");
         toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-        toggleBtn.textContent = isOpen ? "▼" : "▶";
         contentDOM.classList.toggle("hidden", !isOpen);
       };
 

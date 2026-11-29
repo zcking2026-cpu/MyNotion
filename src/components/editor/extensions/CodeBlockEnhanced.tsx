@@ -57,17 +57,17 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: ReactNodeViewProp
 
   return (
     <NodeViewWrapper
-      className="mynotion-code-block my-2 overflow-hidden rounded-lg border border-stone-200 bg-stone-900 text-stone-100"
+      className="mynotion-code-block group my-3 overflow-hidden rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-elevated)] text-[var(--mn-text)]"
       data-type="code-block"
     >
       <div
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-800 bg-stone-950/70 px-3 py-1.5 text-xs"
+        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
         contentEditable={false}
       >
         <div className="flex items-center gap-2">
           <select
             aria-label="Code language"
-            className="rounded border border-stone-700 bg-stone-900 px-2 py-0.5 text-xs text-stone-200 focus:border-blue-500 focus:outline-none"
+            className="rounded-md border border-transparent bg-transparent px-1.5 py-0.5 text-xs font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] focus:border-[var(--mn-border-strong)] focus:bg-[var(--mn-surface)] focus:text-[var(--mn-text)] focus:outline-none"
             value={language}
             disabled={!editor.isEditable}
             onChange={(e) =>
@@ -87,7 +87,7 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: ReactNodeViewProp
             type="text"
             aria-label="Code filename"
             placeholder="filename (optional)"
-            className="w-40 rounded border border-transparent bg-transparent px-1.5 py-0.5 font-mono text-xs text-stone-300 placeholder:text-stone-500 hover:border-stone-700 focus:border-blue-500 focus:bg-stone-900 focus:outline-none"
+            className="w-40 rounded-md border border-transparent bg-transparent px-1.5 py-0.5 font-mono text-xs text-[var(--mn-text-secondary)] placeholder:text-[var(--mn-muted)] hover:border-[var(--mn-border)] focus:border-[var(--mn-accent)] focus:bg-[var(--mn-surface)] focus:text-[var(--mn-text)] focus:outline-none"
             value={title}
             readOnly={!editor.isEditable}
             onChange={(e) =>
@@ -98,13 +98,15 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: ReactNodeViewProp
           />
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 opacity-60 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
           <button
             type="button"
             aria-label="Toggle line numbers"
             aria-pressed={showLineNumbers}
-            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-stone-300 ${
-              showLineNumbers ? "bg-stone-700 text-white" : "hover:bg-stone-800"
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+              showLineNumbers
+                ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+                : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
             onClick={() => setShowLineNumbers((prev) => !prev)}
           >
@@ -115,12 +117,12 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: ReactNodeViewProp
           <button
             type="button"
             aria-label="Copy code"
-            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-stone-300 hover:bg-stone-800"
+            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             onClick={() => void handleCopy()}
           >
             {copied ? (
               <>
-                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                <Check className="h-3.5 w-3.5 text-[#248a3d] dark:text-[#30d158]" />
                 <span>Copied</span>
               </>
             ) : (
@@ -133,12 +135,12 @@ function CodeBlockNodeView({ node, updateAttributes, editor }: ReactNodeViewProp
         </div>
       </div>
 
-      <div className="flex overflow-x-auto p-3 font-mono text-[13px] leading-relaxed">
+      <div className="flex overflow-x-auto px-3.5 pb-3.5 pt-1 font-mono text-[13px] leading-relaxed">
         {showLineNumbers && (
           <div
             aria-hidden="true"
             contentEditable={false}
-            className="mr-3 select-none border-r border-stone-800 pr-3 text-right text-stone-500"
+            className="mr-3.5 select-none border-r border-[var(--mn-border)] pr-3 text-right text-[var(--mn-muted)] opacity-60"
           >
             {Array.from({ length: lineCount }, (_, idx) => (
               <div key={idx}>{idx + 1}</div>

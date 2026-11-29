@@ -153,7 +153,7 @@ function buildFoldDecorations(
             path.setAttribute("d", "M6 4l4 4-4 4");
             path.setAttribute("fill", "none");
             path.setAttribute("stroke", "currentColor");
-            path.setAttribute("stroke-width", "1.75");
+            path.setAttribute("stroke-width", "1.6");
             path.setAttribute("stroke-linecap", "round");
             path.setAttribute("stroke-linejoin", "round");
             svg.appendChild(path);

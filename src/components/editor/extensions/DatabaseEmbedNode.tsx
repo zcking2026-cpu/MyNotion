@@ -44,7 +44,7 @@ function DatabaseEmbedNodeView({
   if (renderer) {
     return (
       <NodeViewWrapper
-        className="mynotion-database-embed my-3 rounded-lg border border-stone-200 bg-white"
+        className="mynotion-database-embed my-3 overflow-hidden rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-surface)]"
         data-type="database-embed"
       >
         <div contentEditable={false}>{renderer(configYaml, handleChangeYaml)}</div>
@@ -54,17 +54,17 @@ function DatabaseEmbedNodeView({
 
   return (
     <NodeViewWrapper
-      className="mynotion-database-embed my-3 rounded-lg border border-stone-200 bg-stone-50 p-3"
+      className="mynotion-database-embed my-3 rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-elevated)] p-3"
       data-type="database-embed"
     >
       <div contentEditable={false}>
-        <div className="mb-2 flex items-center gap-2 text-xs font-medium text-stone-700">
-          <Database className="h-3.5 w-3.5 text-stone-500" />
+        <div className="mb-2 flex items-center gap-2 text-xs font-medium text-[var(--mn-text)]">
+          <Database className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
           <span>Embedded Database View</span>
         </div>
         <textarea
           aria-label="Database config YAML"
-          className="min-h-[88px] w-full rounded border border-stone-200 bg-white p-2 font-mono text-xs text-stone-700 focus:border-blue-500 focus:outline-none"
+          className="min-h-[88px] w-full rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] p-2.5 font-mono text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
           value={configYaml}
           readOnly={!editor.isEditable}
           onChange={(e) => handleChangeYaml(e.target.value)}

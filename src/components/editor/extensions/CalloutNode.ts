@@ -11,13 +11,13 @@ const CALLOUT_VARIANTS: CalloutVariant[] = [
 
 const VARIANT_META: Record<
   CalloutVariant,
-  { label: string; icon: string }
+  { label: string }
 > = {
-  info: { label: "Info", icon: "ℹ️" },
-  tip: { label: "Tip", icon: "💡" },
-  warning: { label: "Warning", icon: "⚠️" },
-  danger: { label: "Danger", icon: "🚨" },
-  note: { label: "Note", icon: "📝" },
+  info: { label: "Info" },
+  tip: { label: "Tip" },
+  warning: { label: "Warning" },
+  danger: { label: "Danger" },
+  note: { label: "Note" },
 };
 
 function normalizeVariant(val: unknown): CalloutVariant {
@@ -131,17 +131,13 @@ export const CalloutNode = Node.create({
       header.className = "mynotion-callout-header";
       header.contentEditable = "false";
 
-      const iconSpan = document.createElement("span");
-      iconSpan.className = "mynotion-callout-icon";
-      iconSpan.setAttribute("aria-hidden", "true");
-
       const variantSelect = document.createElement("select");
       variantSelect.className = "mynotion-callout-select";
       variantSelect.setAttribute("aria-label", "Callout type");
       for (const v of CALLOUT_VARIANTS) {
         const opt = document.createElement("option");
         opt.value = v;
-        opt.textContent = `${VARIANT_META[v].icon} ${VARIANT_META[v].label}`;
+        opt.textContent = VARIANT_META[v].label;
         variantSelect.appendChild(opt);
       }
 
@@ -149,9 +145,9 @@ export const CalloutNode = Node.create({
       titleInput.type = "text";
       titleInput.className = "mynotion-callout-title";
       titleInput.setAttribute("aria-label", "Callout title");
-      titleInput.placeholder = "Callout title...";
+      titleInput.placeholder = "Optional title...";
 
-      header.append(iconSpan, variantSelect, titleInput);
+      header.append(variantSelect, titleInput);
 
       const contentDOM = document.createElement("div");
       contentDOM.className = "mynotion-callout-content";
@@ -162,7 +158,6 @@ export const CalloutNode = Node.create({
         const variant = normalizeVariant(node.attrs.variant);
         const title = typeof node.attrs.title === "string" ? node.attrs.title : "";
         dom.setAttribute("data-variant", variant);
-        iconSpan.textContent = VARIANT_META[variant].icon;
         if (variantSelect.value !== variant) {
           variantSelect.value = variant;
         }

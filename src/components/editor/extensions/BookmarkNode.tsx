@@ -105,7 +105,7 @@ function BookmarkNodeView({
   if (!url) {
     return (
       <NodeViewWrapper
-        className="mynotion-bookmark-card my-2 rounded-lg border border-stone-200 bg-stone-50 p-3"
+        className="mynotion-bookmark-card my-2.5 rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-elevated)] p-3"
         data-type="bookmark"
       >
         <form
@@ -116,7 +116,7 @@ function BookmarkNodeView({
             void hydrateUrl(draftUrl);
           }}
         >
-          <Globe className="h-4 w-4 shrink-0 text-stone-400" />
+          <Globe className="h-4 w-4 shrink-0 text-[var(--mn-muted)]" />
           <input
             type="url"
             aria-label="Bookmark URL"
@@ -124,12 +124,12 @@ function BookmarkNodeView({
             value={draftUrl}
             readOnly={!editor.isEditable}
             onChange={(e) => setDraftUrl(e.target.value)}
-            className="min-w-0 flex-1 rounded border border-stone-200 bg-white px-2.5 py-1 text-xs text-stone-800 focus:border-blue-500 focus:outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
           />
           <button
             type="submit"
             disabled={loading || !draftUrl.trim()}
-            className="rounded bg-stone-900 px-3 py-1 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+            className="rounded-lg bg-[var(--mn-accent)] px-3 py-1 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
           >
             {loading ? "Fetching..." : "Create Bookmark"}
           </button>
@@ -140,7 +140,7 @@ function BookmarkNodeView({
 
   return (
     <NodeViewWrapper
-      className="mynotion-bookmark-card my-2 rounded-lg border border-stone-200 bg-white transition-colors hover:bg-stone-50/70"
+      className="mynotion-bookmark-card my-2.5 rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-surface)] transition-colors hover:bg-[var(--mn-hover)]"
       data-type="bookmark"
     >
       <div
@@ -157,19 +157,19 @@ function BookmarkNodeView({
                 onError={() => setFaviconBroken(true)}
               />
             ) : (
-              <Globe className="h-4 w-4 shrink-0 text-stone-400" />
+              <Globe className="h-4 w-4 shrink-0 text-[var(--mn-muted)]" />
             )}
-            <span className="truncate text-sm font-medium text-stone-900">
+            <span className="truncate text-[13.5px] font-medium text-[var(--mn-text)]">
               {title || getHostnameLabel(url)}
             </span>
           </div>
           {description && (
-            <p className="mt-1 line-clamp-2 text-xs text-stone-500">{description}</p>
+            <p className="mt-1 line-clamp-2 text-xs text-[var(--mn-text-secondary)]">{description}</p>
           )}
-          <div className="mt-1.5 flex items-center gap-2 text-[11px] text-stone-400">
+          <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[var(--mn-muted)]">
             <span className="truncate">{url}</span>
             {errorMsg && (
-              <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">
+              <span className="rounded-md bg-[#b25000]/10 px-1.5 py-0.5 text-[#b25000] dark:bg-[#ff9f0a]/15 dark:text-[#ff9f0a]">
                 Offline card
               </span>
             )}
@@ -183,7 +183,7 @@ function BookmarkNodeView({
               aria-label="Refresh bookmark metadata"
               disabled={loading}
               onClick={() => void hydrateUrl(url)}
-              className="rounded p-1.5 text-stone-500 hover:bg-stone-200/60 hover:text-stone-800 disabled:opacity-50"
+              className="rounded-md p-1.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             </button>
@@ -194,7 +194,7 @@ function BookmarkNodeView({
               target="_blank"
               rel="noopener noreferrer"
               aria-label="Open bookmark URL"
-              className="rounded p-1.5 text-stone-500 hover:bg-stone-200/60 hover:text-stone-800"
+              className="rounded-md p-1.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               <ExternalLink className="h-3.5 w-3.5" />
             </a>

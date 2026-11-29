@@ -255,31 +255,31 @@ export function BubbleMenuBar({
         return state.doc.textBetween(from, to).trim().length > 0;
       }}
     >
-      <div className="mynotion-bubble-menu relative flex flex-wrap items-center gap-0.5 rounded-lg border border-stone-200 bg-white px-1.5 py-1 text-xs shadow-lg">
+      <div className="mynotion-bubble-menu relative flex flex-wrap items-center gap-0.5 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] px-1.5 py-1 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
         <button
           type="button"
           onMouseDown={(e) => e.preventDefault()}
           onClick={handleAskAi}
-          className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium text-purple-700 hover:bg-purple-50"
+          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium text-[var(--mn-accent)] transition-colors hover:bg-[var(--mn-accent-soft)]"
         >
           <Sparkles className="h-3.5 w-3.5" />
           Ask AI
         </button>
 
-        <div className="mx-0.5 h-4 w-px bg-stone-200" />
+        <div className="mx-0.5 h-4 w-px bg-[var(--mn-border)]" />
 
         <div className="relative">
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => toggleSubmenu("turnInto")}
-            className="inline-flex items-center gap-1 rounded px-2 py-1 text-stone-700 hover:bg-stone-100"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]"
           >
             <span>{activeTurnIntoLabel}</span>
-            <ChevronDown className="h-3 w-3 text-stone-400" />
+            <ChevronDown className="h-3 w-3 text-[var(--mn-muted)]" />
           </button>
           {openMenu === "turnInto" && (
-            <div className="absolute top-full left-0 z-50 mt-1 w-36 rounded-lg border border-stone-200 bg-white p-1 shadow-xl">
+            <div className="absolute top-full left-0 z-50 mt-1.5 w-36 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
               {[
                 { label: "Text", run: () => editor.chain().focus().setParagraph().run() },
                 { label: "Heading 1", run: () => editor.chain().focus().setHeading({ level: 1 }).run() },
@@ -299,7 +299,7 @@ export function BubbleMenuBar({
                     opt.run();
                     setOpenMenu(null);
                   }}
-                  className="flex w-full rounded px-2 py-1 text-left text-stone-700 hover:bg-stone-100"
+                  className="flex w-full rounded-lg px-2 py-1 text-left text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]"
                 >
                   {opt.label}
                 </button>
@@ -308,15 +308,17 @@ export function BubbleMenuBar({
           )}
         </div>
 
-        <div className="mx-0.5 h-4 w-px bg-stone-200" />
+        <div className="mx-0.5 h-4 w-px bg-[var(--mn-border)]" />
 
         <button
           type="button"
           aria-label="Bold"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => editor.chain().focus().toggleBold().run()}
-          className={`rounded p-1.5 ${
-            editor.isActive("bold") ? "bg-stone-200 text-stone-900" : "text-stone-700 hover:bg-stone-100"
+          className={`rounded-lg p-1.5 transition-colors ${
+            editor.isActive("bold")
+              ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+              : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           }`}
         >
           <Bold className="h-3.5 w-3.5" />
@@ -327,8 +329,10 @@ export function BubbleMenuBar({
           aria-label="Italic"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => editor.chain().focus().toggleItalic().run()}
-          className={`rounded p-1.5 ${
-            editor.isActive("italic") ? "bg-stone-200 text-stone-900" : "text-stone-700 hover:bg-stone-100"
+          className={`rounded-lg p-1.5 transition-colors ${
+            editor.isActive("italic")
+              ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+              : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           }`}
         >
           <Italic className="h-3.5 w-3.5" />
@@ -339,8 +343,10 @@ export function BubbleMenuBar({
           aria-label="Underline"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => editor.chain().focus().toggleUnderline().run()}
-          className={`rounded p-1.5 ${
-            editor.isActive("underline") ? "bg-stone-200 text-stone-900" : "text-stone-700 hover:bg-stone-100"
+          className={`rounded-lg p-1.5 transition-colors ${
+            editor.isActive("underline")
+              ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+              : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           }`}
         >
           <Underline className="h-3.5 w-3.5" />
@@ -351,8 +357,10 @@ export function BubbleMenuBar({
           aria-label="Strikethrough"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => editor.chain().focus().toggleStrike().run()}
-          className={`rounded p-1.5 ${
-            editor.isActive("strike") ? "bg-stone-200 text-stone-900" : "text-stone-700 hover:bg-stone-100"
+          className={`rounded-lg p-1.5 transition-colors ${
+            editor.isActive("strike")
+              ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+              : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           }`}
         >
           <Strikethrough className="h-3.5 w-3.5" />
@@ -363,8 +371,10 @@ export function BubbleMenuBar({
           aria-label="Inline code"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => editor.chain().focus().toggleCode().run()}
-          className={`rounded p-1.5 ${
-            editor.isActive("code") ? "bg-stone-200 text-stone-900" : "text-stone-700 hover:bg-stone-100"
+          className={`rounded-lg p-1.5 transition-colors ${
+            editor.isActive("code")
+              ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+              : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           }`}
         >
           <Code className="h-3.5 w-3.5" />
@@ -376,12 +386,12 @@ export function BubbleMenuBar({
             aria-label="Text color"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => toggleSubmenu("color")}
-            className="rounded p-1.5 text-stone-700 hover:bg-stone-100"
+            className="rounded-lg p-1.5 text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
             <Palette className="h-3.5 w-3.5" />
           </button>
           {openMenu === "color" && (
-            <div className="absolute top-full left-0 z-50 mt-1 flex gap-1 rounded-lg border border-stone-200 bg-white p-1.5 shadow-xl">
+            <div className="absolute top-full left-0 z-50 mt-1.5 flex gap-1 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
               {TEXT_COLORS.map((c) => (
                 <button
                   key={c.label}
@@ -396,8 +406,8 @@ export function BubbleMenuBar({
                     }
                     setOpenMenu(null);
                   }}
-                  className="flex h-6 w-6 items-center justify-center rounded border border-stone-200 text-[11px] font-semibold hover:bg-stone-50"
-                  style={{ color: c.value ?? "#1f2328" }}
+                  className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--mn-border)] text-[11px] font-semibold transition-colors hover:bg-[var(--mn-hover)]"
+                  style={{ color: c.value ?? "var(--mn-text)" }}
                 >
                   A
                 </button>
@@ -412,16 +422,16 @@ export function BubbleMenuBar({
             aria-label="Highlight color"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => toggleSubmenu("highlight")}
-            className={`rounded p-1.5 ${
+            className={`rounded-lg p-1.5 transition-colors ${
               editor.isActive("highlight")
-                ? "bg-stone-200 text-stone-900"
-                : "text-stone-700 hover:bg-stone-100"
+                ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+                : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
           >
             <Highlighter className="h-3.5 w-3.5" />
           </button>
           {openMenu === "highlight" && (
-            <div className="absolute top-full left-0 z-50 mt-1 flex gap-1 rounded-lg border border-stone-200 bg-white p-1.5 shadow-xl">
+            <div className="absolute top-full left-0 z-50 mt-1.5 flex gap-1 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
               {HIGHLIGHT_COLORS.map((c) => (
                 <button
                   key={c.label}
@@ -436,8 +446,8 @@ export function BubbleMenuBar({
                     }
                     setOpenMenu(null);
                   }}
-                  className="h-5 w-5 rounded border border-stone-300"
-                  style={{ backgroundColor: c.value ?? "#ffffff" }}
+                  className="h-5 w-5 rounded-md border border-[var(--mn-border-strong)]"
+                  style={{ backgroundColor: c.value ?? "var(--mn-surface)" }}
                 />
               ))}
             </div>
@@ -450,14 +460,16 @@ export function BubbleMenuBar({
             aria-label="Insert or edit link"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => toggleSubmenu("link")}
-            className={`rounded p-1.5 ${
-              editor.isActive("link") ? "bg-stone-200 text-stone-900" : "text-stone-700 hover:bg-stone-100"
+            className={`rounded-lg p-1.5 transition-colors ${
+              editor.isActive("link")
+                ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+                : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
           >
             <LinkIcon className="h-3.5 w-3.5" />
           </button>
           {openMenu === "link" && (
-            <div className="absolute top-full right-0 z-50 mt-1 flex items-center gap-1 rounded-lg border border-stone-200 bg-white p-1.5 shadow-xl">
+            <div className="absolute top-full right-0 z-50 mt-1.5 flex items-center gap-1 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
               <input
                 type="url"
                 aria-label="Link URL"
@@ -472,12 +484,12 @@ export function BubbleMenuBar({
                     setOpenMenu(null);
                   }
                 }}
-                className="w-48 rounded border border-stone-200 px-2 py-1 text-xs focus:border-blue-500 focus:outline-none"
+                className="w-48 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2 py-1 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
               />
               <button
                 type="button"
                 onClick={applyLink}
-                className="rounded bg-stone-900 px-2 py-1 text-xs text-white hover:bg-stone-800"
+                className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
               >
                 Save
               </button>
@@ -487,12 +499,12 @@ export function BubbleMenuBar({
 
         {isInTable && (
           <>
-            <div className="mx-0.5 h-4 w-px bg-stone-200" />
+            <div className="mx-0.5 h-4 w-px bg-[var(--mn-border)]" />
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => editor.chain().focus().addRowAfter().run()}
-              className="rounded px-1.5 py-1 text-[11px] text-stone-700 hover:bg-stone-100"
+              className="rounded-lg px-1.5 py-1 text-[11px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               +Row
             </button>
@@ -500,7 +512,7 @@ export function BubbleMenuBar({
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => editor.chain().focus().addColumnAfter().run()}
-              className="rounded px-1.5 py-1 text-[11px] text-stone-700 hover:bg-stone-100"
+              className="rounded-lg px-1.5 py-1 text-[11px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               +Col
             </button>
@@ -508,7 +520,7 @@ export function BubbleMenuBar({
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => editor.chain().focus().deleteRow().run()}
-              className="rounded px-1.5 py-1 text-[11px] text-stone-700 hover:bg-stone-100"
+              className="rounded-lg px-1.5 py-1 text-[11px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               -Row
             </button>
@@ -516,7 +528,7 @@ export function BubbleMenuBar({
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => editor.chain().focus().deleteColumn().run()}
-              className="rounded px-1.5 py-1 text-[11px] text-stone-700 hover:bg-stone-100"
+              className="rounded-lg px-1.5 py-1 text-[11px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               -Col
             </button>
@@ -525,7 +537,7 @@ export function BubbleMenuBar({
               aria-label="Align left"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setTableTextAlign("left")}
-              className="rounded p-1 text-stone-700 hover:bg-stone-100"
+              className="rounded-lg p-1 text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               <AlignLeft className="h-3 w-3" />
             </button>
@@ -534,7 +546,7 @@ export function BubbleMenuBar({
               aria-label="Align center"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setTableTextAlign("center")}
-              className="rounded p-1 text-stone-700 hover:bg-stone-100"
+              className="rounded-lg p-1 text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               <AlignCenter className="h-3 w-3" />
             </button>
@@ -543,7 +555,7 @@ export function BubbleMenuBar({
               aria-label="Align right"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setTableTextAlign("right")}
-              className="rounded p-1 text-stone-700 hover:bg-stone-100"
+              className="rounded-lg p-1 text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             >
               <AlignRight className="h-3 w-3" />
             </button>
@@ -552,7 +564,7 @@ export function BubbleMenuBar({
               aria-label="Delete table"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => editor.chain().focus().deleteTable().run()}
-              className="rounded p-1 text-red-600 hover:bg-red-50"
+              className="rounded-lg p-1 text-[#d70015] transition-colors hover:bg-[#d70015]/10 dark:text-[#ff453a] dark:hover:bg-[#ff453a]/15"
             >
               <Trash2 className="h-3 w-3" />
             </button>

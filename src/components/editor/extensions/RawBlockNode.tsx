@@ -9,21 +9,21 @@ function RawBlockNodeView({ node, updateAttributes, editor }: ReactNodeViewProps
 
   return (
     <NodeViewWrapper
-      className="mynotion-raw-block my-2 rounded-lg border border-stone-200 bg-stone-50"
+      className="mynotion-raw-block my-2.5 overflow-hidden rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-elevated)]"
       data-type="raw-block"
     >
       <div
-        className="flex items-center justify-between border-b border-stone-200 px-3 py-1 text-[11px] text-stone-500"
+        className="flex items-center justify-between border-b border-[var(--mn-border)] px-3.5 py-1.5 text-[11px] text-[var(--mn-muted)]"
         contentEditable={false}
       >
-        <span className="inline-flex items-center gap-1 font-medium text-stone-600">
+        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--mn-text-secondary)]">
           <Code className="h-3 w-3" />
           Preserved Raw Block
         </span>
         {editor.isEditable && (
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-stone-200/70 hover:text-stone-800"
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             onClick={() => setEditing((prev) => !prev)}
           >
             <Pencil className="h-3 w-3" />
@@ -32,16 +32,16 @@ function RawBlockNodeView({ node, updateAttributes, editor }: ReactNodeViewProps
         )}
       </div>
 
-      <div className="p-2.5" contentEditable={false}>
+      <div className="p-3" contentEditable={false}>
         {editing ? (
           <textarea
             aria-label="Edit raw block"
-            className="min-h-[72px] w-full rounded border border-stone-200 bg-white p-2 font-mono text-xs text-stone-800 focus:border-blue-500 focus:outline-none"
+            className="min-h-[72px] w-full rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] p-2.5 font-mono text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
             value={raw}
             onChange={(e) => updateAttributes({ raw: e.target.value })}
           />
         ) : (
-          <pre className="m-0 overflow-x-auto whitespace-pre-wrap font-mono text-xs text-stone-600">
+          <pre className="m-0 overflow-x-auto whitespace-pre-wrap font-mono text-xs text-[var(--mn-text-secondary)]">
             {raw}
           </pre>
         )}

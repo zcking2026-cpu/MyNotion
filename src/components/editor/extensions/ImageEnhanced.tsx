@@ -109,13 +109,13 @@ function ImageNodeView({
   return (
     <NodeViewWrapper
       className={`mynotion-image-node my-3 flex flex-col items-center ${
-        selected ? "ring-2 ring-blue-400/70 rounded-lg" : ""
+        selected ? "rounded-[10px] ring-2 ring-[var(--mn-accent)]/60" : ""
       }`}
       data-type="image"
     >
       <div className="group relative inline-block max-w-full" contentEditable={false}>
         {loadFailed || !resolvedSrc ? (
-          <div className="flex items-center gap-2 rounded-lg border border-dashed border-stone-300 bg-stone-50 px-4 py-6 text-xs text-stone-500">
+          <div className="flex items-center gap-2 rounded-[10px] border border-dashed border-[var(--mn-border-strong)] bg-[var(--mn-elevated)] px-4 py-6 text-xs text-[var(--mn-muted)]">
             <ImageOff className="h-4 w-4" />
             <span>
               {!src
@@ -132,7 +132,7 @@ function ImageNodeView({
             alt={alt}
             title={title || undefined}
             style={displayedWidth ? { width: `${displayedWidth}px` } : undefined}
-            className="max-w-full rounded-md border border-stone-200/80 object-contain"
+            className="max-w-full rounded-[10px] border border-[var(--mn-border)] object-contain"
             onError={() => setLoadFailed(true)}
           />
         )}
@@ -143,13 +143,13 @@ function ImageNodeView({
               role="separator"
               aria-label="Resize image left"
               onMouseDown={startResize(-1)}
-              className="absolute top-1/2 left-1.5 h-10 w-1.5 -translate-y-1/2 cursor-ew-resize rounded-full bg-stone-900/50 opacity-0 transition-opacity group-hover:opacity-100"
+              className="absolute top-1/2 left-1.5 h-10 w-1.5 -translate-y-1/2 cursor-ew-resize rounded-full bg-[var(--mn-text)]/45 opacity-0 transition-opacity group-hover:opacity-100"
             />
             <div
               role="separator"
               aria-label="Resize image right"
               onMouseDown={startResize(1)}
-              className="absolute top-1/2 right-1.5 h-10 w-1.5 -translate-y-1/2 cursor-ew-resize rounded-full bg-stone-900/50 opacity-0 transition-opacity group-hover:opacity-100"
+              className="absolute top-1/2 right-1.5 h-10 w-1.5 -translate-y-1/2 cursor-ew-resize rounded-full bg-[var(--mn-text)]/45 opacity-0 transition-opacity group-hover:opacity-100"
             />
           </>
         )}
@@ -167,7 +167,7 @@ function ImageNodeView({
             alt: e.target.value.length > 0 ? e.target.value : null,
           })
         }
-        className="mt-1.5 w-full max-w-md bg-transparent text-center text-xs text-stone-500 placeholder:text-stone-400 focus:text-stone-700 focus:outline-none"
+        className="mt-1.5 w-full max-w-md bg-transparent text-center text-xs text-[var(--mn-muted)] placeholder:text-[var(--mn-muted)]/70 focus:text-[var(--mn-text)] focus:outline-none"
       />
     </NodeViewWrapper>
   );

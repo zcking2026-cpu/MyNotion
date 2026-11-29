@@ -341,10 +341,10 @@ export function filterSlashItems(query: string): SlashMenuItem[] {
 }
 
 function renderSlashIcon(iconName: string) {
-  const cls = "h-4 w-4 text-stone-500";
+  const cls = "h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]";
   switch (iconName) {
     case "sparkles":
-      return <Sparkles className="h-4 w-4 text-purple-600" />;
+      return <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]" />;
     case "pilcrow":
       return <Pilcrow className={cls} />;
     case "h1":
@@ -519,16 +519,16 @@ export function SlashMenu({
       role="listbox"
       aria-label="Slash command menu"
       style={{ position: "fixed", left: coords.left, top: coords.top }}
-      className="mynotion-slash-menu z-50 max-h-80 w-72 overflow-y-auto rounded-lg border border-stone-200 bg-white p-1.5 shadow-xl"
+      className="mynotion-slash-menu z-50 max-h-80 w-72 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
     >
       {state.items.length === 0 ? (
-        <div className="px-3 py-2 text-xs text-stone-400">
+        <div className="px-3 py-2 text-xs text-[var(--mn-muted)]">
           No matching blocks for &ldquo;/{state.query}&rdquo;
         </div>
       ) : (
         grouped.map((group) => (
           <div key={group.category} className="mb-1.5 last:mb-0">
-            <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-stone-400 uppercase">
+            <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[var(--mn-muted)] uppercase">
               {group.category}
             </div>
             {group.items.map((item) => {
@@ -542,20 +542,20 @@ export function SlashMenu({
                   onMouseEnter={() => onSelectIndex(currentIdx)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => state.selectItem(item)}
-                  className={`flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors ${
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors ${
                     isSelected
-                      ? "bg-stone-100 text-stone-900"
-                      : "text-stone-700 hover:bg-stone-50"
+                      ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
+                      : "text-[var(--mn-text)] hover:bg-[var(--mn-hover)]"
                   }`}
                 >
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-stone-200 bg-white">
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                     {renderSlashIcon(item.iconName)}
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-xs font-medium">
+                    <span className="block truncate text-[12.5px] font-medium text-[var(--mn-text)]">
                       {item.label}
                     </span>
-                    <span className="block truncate text-[11px] text-stone-400">
+                    <span className="block truncate text-[11px] text-[var(--mn-muted)]">
                       {item.description}
                     </span>
                   </span>

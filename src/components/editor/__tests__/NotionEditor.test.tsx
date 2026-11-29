@@ -7,6 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { Editor, JSONContent } from "@tiptap/core";
+import mermaid from "mermaid";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
 import { useEditorStore } from "../../../stores/editorStore";
@@ -1468,5 +1469,137 @@ describe("NotionEditor", () => {
       expect(updatedRefreshButtons[2]).toHaveProperty("disabled", false);
     });
     expect(screen.queryByText("Stale Hydrate")).toBeNull();
+  });
+
+  it("test_callout_is_emoji_free_and_editor_chrome_uses_semantic_tokens", async () => {
+    const onContentChange = vi.fn();
+    const initialRaw = [
+      "> [!tip] Editorial Tip",
+      "> Keep the writing canvas quiet.",
+      "",
+      "<details>",
+      "<summary>Details</summary>",
+      "",
+      "Toggle content",
+      "",
+      "</details>",
+      "",
+      "```ts",
+      "const greeting = 'hello';",
+      "```",
+      "",
+    ].join("\n");
+
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/editorial.md"
+        initialRaw={initialRaw}
+        notesCatalog={[]}
+        onContentChange={onContentChange}
+      />,
+    );
+
+    const calloutEl = await waitFor(() => {
+      const el = container.querySelector('[data-type="callout"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    expect(calloutEl.textContent ?? "").not.toMatch(/[ℹ️💡⚠️🚨📝]/u);
+    expect(calloutEl.querySelector(".mynotion-callout-icon")).toBeNull();
+
+    const variantSelect = screen.getByLabelText("Callout type") as HTMLSelectElement;
+    expect(Array.from(variantSelect.options).map((o) => o.textContent)).toEqual([
+      "Info",
+      "Tip",
+      "Warning",
+      "Danger",
+      "Note",
+    ]);
+    expect(variantSelect.value).toBe("tip");
+
+    await act(async () => {
+      fireEvent.change(variantSelect, { target: { value: "warning" } });
+    });
+
+    expect(onContentChange).toHaveBeenCalled();
+    const emitted = onContentChange.mock.calls.at(-1)?.[0] as string;
+    expect(emitted).toContain("> [!warning]");
+
+    const toggleBtn = screen.getByRole("button", { name: "Toggle details" });
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => {
+      fireEvent.click(toggleBtn);
+    });
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+
+    const codeBlockWrapper = container.querySelector('[data-type="code-block"]');
+    expect(codeBlockWrapper).not.toBeNull();
+    expect(codeBlockWrapper?.className ?? "").not.toContain("bg-stone-900");
+    expect(codeBlockWrapper?.className ?? "").not.toMatch(/\b(bg-white|stone-)\b/);
+    expect(codeBlockWrapper?.className ?? "").toContain("bg-[var(--mn-elevated)]");
+  });
+
+  it("test_mermaid_syncs_theme_with_data_theme_and_blocks_avoid_hardcoded_stone_classes", async () => {
+    const initSpy = vi.spyOn(mermaid, "initialize");
+    const prevTheme = document.documentElement.getAttribute("data-theme");
+    document.documentElement.setAttribute("data-theme", "dark");
+
+    const initialRaw = [
+      "```mermaid",
+      "flowchart LR",
+      "  A --> B",
+      "```",
+      "",
+      "```bookmark",
+      "url: https://apple.com",
+      "title: Apple",
+      "```",
+      "",
+      '<div data-custom="raw">hello</div>',
+      "",
+    ].join("\n");
+
+    try {
+      const { container } = render(
+        <NotionEditor
+          notePath="notes/theme-sync.md"
+          initialRaw={initialRaw}
+          onContentChange={vi.fn()}
+        />,
+      );
+
+      await waitFor(
+        () => {
+          expect(initSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ theme: "dark" }),
+          );
+        },
+        { timeout: 1500 },
+      );
+
+      await act(async () => {
+        document.documentElement.setAttribute("data-theme", "light");
+      });
+
+      await waitFor(
+        () => {
+          expect(initSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ theme: "default" }),
+          );
+        },
+        { timeout: 1500 },
+      );
+
+      const html = container.innerHTML;
+      expect(html).not.toMatch(/\bbg-white\b/);
+      expect(html).not.toMatch(/\b(?:bg|border|text)-stone-/);
+    } finally {
+      if (prevTheme === null) {
+        document.documentElement.removeAttribute("data-theme");
+      } else {
+        document.documentElement.setAttribute("data-theme", prevTheme);
+      }
+    }
   });
 });
