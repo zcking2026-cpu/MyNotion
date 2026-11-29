@@ -56,8 +56,12 @@ impl StdioTransport {
                 "stdio command must not be empty".into(),
             ));
         }
-
-        let (mut cmd, used_cmd_wrapper) = build_command(trimmed_cmd, args, env);
+        if trimmed_cmd.contains(['\0', '\r', '\n']) || args.iter().any(|a| a.contains('\0')) {
+            return Err(McpError::InvalidConfig(
+                "stdio command and args must not contain NUL (or newline in command)".into(),
+            ));
+        }
+        let (mut cmd, used_cmd_wrapper) = build_command(trimmed_cmd, args, env)?;
         let _ = used_cmd_wrapper;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -364,29 +368,89 @@ fn build_command(
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
-) -> (Command, bool) {
+) -> Result<(Command, bool), McpError> {
     #[cfg(windows)]
     {
         if let Some(cmd_batch) = resolve_windows_batch_in_path(command) {
+            if args.iter().any(|a| a.contains(['\0', '\r', '\n'])) {
+                return Err(McpError::InvalidConfig(
+                    "Windows batch (.cmd/.bat) arguments must not contain newline or NUL characters"
+                        .into(),
+                ));
+            }
             let mut cmd = Command::new("cmd.exe");
-            cmd.arg("/D").arg("/S").arg("/C").arg(cmd_batch).args(args);
+            cmd.arg("/D")
+                .arg("/S")
+                .arg("/C")
+                .raw_arg(build_windows_cmd_shell_line(&cmd_batch, args));
             cmd.envs(env);
             cmd.creation_flags(CREATE_NO_WINDOW);
-            return (cmd, true);
+            return Ok((cmd, true));
         }
         let mut cmd = Command::new(command);
         cmd.args(args);
         cmd.envs(env);
         cmd.creation_flags(CREATE_NO_WINDOW);
-        (cmd, false)
+        Ok((cmd, false))
     }
     #[cfg(not(windows))]
     {
         let mut cmd = Command::new(command);
         cmd.args(args);
         cmd.envs(env);
-        (cmd, false)
+        Ok((cmd, false))
     }
+}
+
+#[cfg(windows)]
+fn quote_windows_cmd_token(token: &str, force_quote: bool) -> String {
+    let needs_quotes = force_quote
+        || token.is_empty()
+        || token.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')' | ';' | ',' | '='
+                )
+        });
+    if !needs_quotes {
+        return token.to_string();
+    }
+    let mut out = String::with_capacity(token.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in token.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn build_windows_cmd_shell_line(cmd_batch: &std::path::Path, args: &[String]) -> String {
+    let mut tokens = Vec::with_capacity(1 + args.len());
+    tokens.push(quote_windows_cmd_token(&cmd_batch.to_string_lossy(), true));
+    for arg in args {
+        tokens.push(quote_windows_cmd_token(arg, false));
+    }
+    format!("\"{}\"", tokens.join(" "))
 }
 
 #[cfg(windows)]
@@ -604,5 +668,55 @@ rl.on('line', (line) => {
         {
             std::path::Path::new(&format!("/proc/{pid}")).exists()
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_windows_cmd_batch_with_spaces_in_path_and_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spaced_dir = tmp.path().join("dir with spaces");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+
+        let js_path = spaced_dir.join("echo server.js");
+        let js_code = r#"
+const readline = require('readline');
+const argVal = process.argv[2] || '';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } });
+  } else if (msg.method === 'tools/call') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: argVal }], isError: false } });
+  }
+});
+"#;
+        std::fs::write(&js_path, js_code).unwrap();
+
+        let cmd_path = spaced_dir.join("launch server.cmd");
+        let cmd_contents = format!("@echo off\r\nnode \"{}\" %*\r\n", js_path.display());
+        std::fs::write(&cmd_path, cmd_contents).unwrap();
+
+        let args = vec!["hello world with spaces".to_string()];
+        let (transport, init) = StdioTransport::connect(
+            &cmd_path.to_string_lossy(),
+            &args,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(init.protocol_version, "2025-03-26");
+
+        let res = transport
+            .request(
+                "tools/call",
+                Some(json!({ "name": "echo", "arguments": {} })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["content"][0]["text"], "hello world with spaces");
+        transport.close().await.unwrap();
     }
 }

@@ -1,6 +1,7 @@
 use crate::index::{GlobalDb, McpServerRecord};
 use crate::mcp::config::{
-    cleanup_orphaned_mcp_secrets, import_mcp_servers_json, resolve_server_secrets,
+    cleanup_orphaned_mcp_secrets, prepare_import_mcp_servers_json, resolve_server_secrets,
+    SecretWriteTransaction,
 };
 use crate::mcp::oauth::{BrowserOpener, OAuthClient};
 use crate::mcp::transport_http::HttpTransport;
@@ -13,7 +14,8 @@ use crate::mcp::types::{
 };
 use crate::secrets::SecretStore;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tauri::AppHandle;
@@ -53,6 +55,7 @@ struct ConnectedMcpSession {
 struct ServerRuntimeState {
     state: McpConnectionState,
     error: Option<String>,
+    last_www_authenticate: Option<String>,
     protocol_version: Option<String>,
     server_info: Option<Value>,
     tools: Vec<McpTool>,
@@ -106,22 +109,34 @@ impl McpManager {
         }
     }
 
-    /// Save raw `{ "mcpServers": { ... } }` JSON: extracts secrets to `SecretStore`,
-    /// disconnects removed/changed/disabled servers, replaces rows in `GlobalDb`,
-    /// cleans up orphaned `mcp:` secrets, and returns updated sanitized server views.
+    /// Save raw `{ "mcpServers": { ... } }` JSON: validates and stages secrets first,
+    /// commits `SecretStore` + `GlobalDb` atomically (rolling back secrets if DB fails),
+    /// and only then disconnects removed/changed/disabled servers and cleans up orphans.
     pub async fn save_config_json(
         &self,
         raw_json: &str,
         vault_overrides: &HashMap<String, bool>,
     ) -> Result<Vec<McpServerStatusInfo>, McpError> {
+        let prepared = prepare_import_mcp_servers_json(raw_json)?;
+
         let old_servers = self
             .inner
             .global_db
             .list_mcp_servers()
             .map_err(|e| McpError::Storage(e.to_string()))?;
 
-        let new_servers = import_mcp_servers_json(raw_json, &self.inner.secrets)?;
+        let secret_tx =
+            SecretWriteTransaction::apply(&prepared.staged_secrets, &self.inner.secrets)?;
+        if let Err(db_err) = self
+            .inner
+            .global_db
+            .replace_mcp_servers(&prepared.records)
+        {
+            secret_tx.rollback(&self.inner.secrets);
+            return Err(McpError::Storage(db_err.to_string()));
+        }
 
+        let new_servers = prepared.records;
         let old_by_id: HashMap<&str, &McpServerRecord> =
             old_servers.iter().map(|s| (s.id.as_str(), s)).collect();
         let new_by_id: HashMap<&str, &McpServerRecord> =
@@ -138,7 +153,6 @@ impl McpManager {
                 }
             }
         }
-        // Also prune runtime state for deleted IDs.
         let removed_ids: Vec<String> = old_by_id
             .keys()
             .filter(|id| !new_by_id.contains_key(**id))
@@ -161,11 +175,6 @@ impl McpManager {
         for id in removed_ids {
             let _ = self.inner.oauth.logout(&id);
         }
-
-        self.inner
-            .global_db
-            .replace_mcp_servers(&new_servers)
-            .map_err(|e| McpError::Storage(e.to_string()))?;
 
         cleanup_orphaned_mcp_secrets(&old_servers, &new_servers, &self.inner.secrets);
 
@@ -262,20 +271,24 @@ impl McpManager {
                 .await
                 {
                     Ok((t, init)) => (TransportClient::Http(t), init),
-                    Err(err @ McpError::AuthRequired { .. }) => {
-                        self.set_runtime_error(
-                            &record.id,
-                            McpConnectionState::AuthRequired,
-                            err.to_string(),
-                        );
-                        return Err(err);
-                    }
                     Err(err) => {
-                        self.set_runtime_error(
-                            &record.id,
-                            McpConnectionState::Error,
-                            err.to_string(),
-                        );
+                        if let McpError::AuthRequired {
+                            ref www_authenticate,
+                            ..
+                        } = err
+                        {
+                            self.set_runtime_auth_required(
+                                &record.id,
+                                err.to_string(),
+                                www_authenticate.clone(),
+                            );
+                        } else {
+                            self.set_runtime_error(
+                                &record.id,
+                                McpConnectionState::Error,
+                                err.to_string(),
+                            );
+                        }
                         return Err(err);
                     }
                 }
@@ -322,6 +335,7 @@ impl McpManager {
             ServerRuntimeState {
                 state: McpConnectionState::Connected,
                 error: None,
+                last_www_authenticate: None,
                 protocol_version: Some(init_result.protocol_version),
                 server_info: init_result.server_info,
                 tools,
@@ -480,38 +494,38 @@ impl McpManager {
     }
 
     /// Resolve a cached namespaced tool identifier (`mcp__<server>__<tool>`) back to
-    /// `(server_id, original_tool_name)`.
-    pub fn resolve_namespaced_tool(&self, namespaced_name: &str) -> Option<(String, String)> {
-        let rt_guard = self
-            .inner
-            .runtimes
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        for rt in rt_guard.values() {
-            if rt.state != McpConnectionState::Connected {
-                continue;
-            }
-            if let Some(tool) = rt.tools.iter().find(|t| t.namespaced_name == namespaced_name) {
-                return Some((tool.server_id.clone(), tool.name.clone()));
-            }
-        }
-        None
+    /// `(server_id, original_tool_name)`, honoring active Vault enable overrides and
+    /// deterministic collision disambiguation.
+    pub fn resolve_namespaced_tool(
+        &self,
+        namespaced_name: &str,
+        vault_overrides: Option<&HashMap<String, bool>>,
+    ) -> Option<(String, String)> {
+        let snap = self.list_capabilities(vault_overrides);
+        snap.tools
+            .into_iter()
+            .find(|t| t.namespaced_name == namespaced_name)
+            .map(|t| (t.server_id, t.name))
     }
 
-    /// Return cached capabilities across connected servers. When `vault_overrides` is provided,
+    /// Return cached capabilities across connected servers with deterministic ordering and
+    /// collision-safe disambiguated `namespaced_name`s. When `vault_overrides` is provided,
     /// servers disabled globally or overridden to `false` in the active Vault are omitted.
     pub fn list_capabilities(
         &self,
         vault_overrides: Option<&HashMap<String, bool>>,
     ) -> McpCapabilitiesSnapshot {
         let mut snap = McpCapabilitiesSnapshot::default();
-        let servers = self.inner.global_db.list_mcp_servers().unwrap_or_default();
+        let mut servers = self.inner.global_db.list_mcp_servers().unwrap_or_default();
+        servers.sort_by(|a, b| a.id.cmp(&b.id));
+
         let rt_guard = self
             .inner
             .runtimes
             .read()
             .unwrap_or_else(|p| p.into_inner());
 
+        let mut used_tool_names = HashSet::new();
         for srv in servers {
             if let Some(overrides) = vault_overrides {
                 let effective = overrides.get(&srv.id).copied().unwrap_or(srv.enabled);
@@ -525,7 +539,11 @@ impl McpManager {
             if rt.state != McpConnectionState::Connected {
                 continue;
             }
-            snap.tools.extend(rt.tools.iter().cloned());
+            for mut tool in rt.tools.iter().cloned() {
+                tool.namespaced_name =
+                    disambiguate_tool_name(&tool.server_id, &tool.name, &mut used_tool_names);
+                snap.tools.push(tool);
+            }
             snap.resources.extend(rt.resources.iter().cloned());
             snap.resource_templates
                 .extend(rt.resource_templates.iter().cloned());
@@ -677,11 +695,20 @@ impl McpManager {
         let session = self.get_connected_session(server_id).await?;
         match session.transport.request(method, params).await {
             Ok(val) => Ok(val),
-            Err(err @ McpError::AuthRequired { .. }) => {
-                self.set_runtime_error(server_id, McpConnectionState::AuthRequired, err.to_string());
+            Err(err) => {
+                if let McpError::AuthRequired {
+                    ref www_authenticate,
+                    ..
+                } = err
+                {
+                    self.set_runtime_auth_required(
+                        server_id,
+                        err.to_string(),
+                        www_authenticate.clone(),
+                    );
+                }
                 Err(err)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -726,16 +753,38 @@ impl McpManager {
             McpError::InvalidConfig(format!("MCP server '{}' has no URL", record.id))
         })?;
 
+        let last_www_authenticate = {
+            let guard = self
+                .inner
+                .runtimes
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .get(&record.id)
+                .and_then(|rt| rt.last_www_authenticate.clone())
+        };
+
         self.inner
             .oauth
             .run_oauth_login(
                 &record.id,
                 &url,
                 record.oauth_client_id.as_deref(),
-                None,
+                last_www_authenticate.as_deref(),
                 open_browser,
             )
             .await?;
+
+        {
+            let mut guard = self
+                .inner
+                .runtimes
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(rt) = guard.get_mut(&record.id) {
+                rt.last_www_authenticate = None;
+            }
+        }
 
         if record.auth_type != "oauth" {
             record.auth_type = "oauth".to_string();
@@ -787,6 +836,57 @@ impl McpManager {
                 ..Default::default()
             },
         );
+    }
+
+    fn set_runtime_auth_required(
+        &self,
+        server_id: &str,
+        err: String,
+        www_authenticate: Option<String>,
+    ) {
+        let mut guard = self
+            .inner
+            .runtimes
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.insert(
+            server_id.to_string(),
+            ServerRuntimeState {
+                state: McpConnectionState::AuthRequired,
+                error: Some(err),
+                last_www_authenticate: www_authenticate,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn disambiguate_tool_name(
+    server_id: &str,
+    tool_name: &str,
+    used: &mut HashSet<String>,
+) -> String {
+    let base = format_namespaced_tool_name(server_id, tool_name);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(server_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(tool_name.as_bytes());
+    let digest = hasher.finalize();
+    let short_hex = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+    let hashed = format!("{base}_{short_hex}");
+    if used.insert(hashed.clone()) {
+        return hashed;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{hashed}_{idx}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        idx += 1;
     }
 }
 
@@ -1123,9 +1223,248 @@ rl.on('line', (line) => {
 
         assert!(manager.list_capabilities(Some(&overrides_a)).tools.is_empty());
         assert_eq!(manager.list_capabilities(Some(&overrides_b)).tools.len(), 1);
+        assert!(manager
+            .resolve_namespaced_tool("mcp__demo__ping", Some(&overrides_a))
+            .is_none());
+        assert_eq!(
+            manager.resolve_namespaced_tool("mcp__demo__ping", Some(&overrides_b)),
+            Some(("demo".to_string(), "ping".to_string()))
+        );
 
         manager.disconnect_all().await;
         let after = manager.list_status(&no_overrides).unwrap();
         assert_eq!(after[0].status, McpConnectionState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn test_manager_disambiguates_colliding_tool_names_and_preserves_sessions_on_invalid_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global_db = GlobalDb::open_in_memory().unwrap();
+        let secrets = SecretStore::new_file_only(tmp.path().join("secrets.json"));
+        let manager = McpManager::new(global_db.clone(), secrets.clone());
+
+        let node_script = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } });
+  } else if (msg.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'ping', inputSchema: { type: 'object' } }] } });
+  }
+});
+"#;
+
+        // Servers "a:b" and "a_b" both sanitize to "a_b" -> colliding base "mcp__a_b__ping"
+        let cfg = serde_json::json!({
+            "mcpServers": {
+                "a:b": { "command": "node", "args": ["-e", node_script] },
+                "a_b": { "command": "node", "args": ["-e", node_script] }
+            }
+        })
+        .to_string();
+        manager.save_config_json(&cfg, &HashMap::new()).await.unwrap();
+        manager.connect_server("a:b").await.unwrap();
+        manager.connect_server("a_b").await.unwrap();
+
+        let snap = manager.list_capabilities(None);
+        assert_eq!(snap.tools.len(), 2);
+        // Deterministic ordering: "a:b" (':' = 0x3A) sorts before "a_b" ('_' = 0x5F)
+        assert_eq!(snap.tools[0].server_id, "a:b");
+        assert_eq!(snap.tools[0].namespaced_name, "mcp__a_b__ping");
+        assert_eq!(snap.tools[1].server_id, "a_b");
+        assert_ne!(snap.tools[1].namespaced_name, "mcp__a_b__ping");
+        assert!(snap.tools[1]
+            .namespaced_name
+            .starts_with("mcp__a_b__ping_"));
+
+        assert_eq!(
+            manager.resolve_namespaced_tool(&snap.tools[0].namespaced_name, None),
+            Some(("a:b".to_string(), "ping".to_string()))
+        );
+        assert_eq!(
+            manager.resolve_namespaced_tool(&snap.tools[1].namespaced_name, None),
+            Some(("a_b".to_string(), "ping".to_string()))
+        );
+
+        // If "a:b" is disabled in the active Vault, "a_b" cleanly gets the canonical name and
+        // "a:b" cannot be resolved or shadow it.
+        let mut overrides = HashMap::new();
+        overrides.insert("a:b".to_string(), false);
+        let filtered = manager.list_capabilities(Some(&overrides));
+        assert_eq!(filtered.tools.len(), 1);
+        assert_eq!(filtered.tools[0].server_id, "a_b");
+        assert_eq!(filtered.tools[0].namespaced_name, "mcp__a_b__ping");
+        assert_eq!(
+            manager.resolve_namespaced_tool("mcp__a_b__ping", Some(&overrides)),
+            Some(("a_b".to_string(), "ping".to_string()))
+        );
+
+        // Invalid save_config_json MUST NOT mutate secrets or disconnect existing live sessions!
+        let bad_cfg = r#"{
+            "mcpServers": {
+                "a:b": { "command": "node", "env": { "TOK": "should_not_persist" } },
+                "bad": { "url": "ftp://unsupported.example/mcp" }
+            }
+        }"#;
+        assert!(manager.save_config_json(bad_cfg, &HashMap::new()).await.is_err());
+        assert_eq!(secrets.get_secret("mcp:a%3Ab:env:TOK").unwrap(), None);
+        assert_eq!(manager.list_capabilities(None).tools.len(), 2);
+
+        manager.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn test_manager_retains_post_www_authenticate_for_oauth_login() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let global_db = GlobalDb::open_in_memory().unwrap();
+        let secrets = SecretStore::new_file_only(tmp.path().join("secrets.json"));
+        let manager = McpManager::new(global_db.clone(), secrets.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let saw_custom_prm_fetch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_custom_prm_srv = saw_custom_prm_fetch.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let prm_flag = saw_custom_prm_srv.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line.trim().is_empty()
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    if method == "POST" && path == "/mcp" {
+                        // POST-only WWW-Authenticate pointing to non-well-known /custom-prm
+                        let raw = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"http://127.0.0.1:{port}/custom-prm\", scope=\"mcp:read\"\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    } else if method == "GET" && path == "/mcp" {
+                        // GET probe returns 404 (no WWW-Authenticate), proving retained challenge is required
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else if method == "GET" && path == "/custom-prm" {
+                        prm_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let body = json!({
+                            "resource": format!("http://127.0.0.1:{port}/mcp"),
+                            "authorization_servers": [format!("http://127.0.0.1:{port}")]
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    } else if method == "GET" && path == "/.well-known/oauth-authorization-server" {
+                        let body = json!({
+                            "issuer": format!("http://127.0.0.1:{port}"),
+                            "authorization_endpoint": format!("http://127.0.0.1:{port}/authorize"),
+                            "token_endpoint": format!("http://127.0.0.1:{port}/token"),
+                            "code_challenge_methods_supported": ["S256"]
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    } else if method == "POST" && path == "/token" {
+                        let body = json!({
+                            "access_token": "tok_ok",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let cfg = serde_json::json!({
+            "mcpServers": {
+                "oauth_post": {
+                    "url": format!("http://127.0.0.1:{port}/mcp"),
+                    "authType": "oauth",
+                    "oauthClientId": "manual_cid"
+                }
+            }
+        })
+        .to_string();
+        manager.save_config_json(&cfg, &HashMap::new()).await.unwrap();
+
+        let conn_err = manager.connect_server("oauth_post").await.unwrap_err();
+        assert!(matches!(conn_err, McpError::AuthRequired { .. }));
+
+        let http = reqwest::Client::new();
+        let opener: BrowserOpener = Arc::new(move |auth_url: &str| {
+            let parsed = url::Url::parse(auth_url).unwrap();
+            let params: HashMap<String, String> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(params.get("scope").map(String::as_str), Some("mcp:read"));
+            let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let state = params.get("state").unwrap().clone();
+            let c = http.clone();
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    let mut cb = url::Url::parse(&redirect_uri).unwrap();
+                    cb.query_pairs_mut()
+                        .append_pair("code", "c1")
+                        .append_pair("state", &state);
+                    let _ = c.get(cb).send().await;
+                });
+                Ok(())
+            })
+        });
+
+        manager
+            .start_oauth_login_with_opener("oauth_post", opener)
+            .await
+            .unwrap();
+        assert!(
+            saw_custom_prm_fetch.load(std::sync::atomic::Ordering::SeqCst),
+            "retained POST WWW-Authenticate resource_metadata URL must be used during login"
+        );
     }
 }

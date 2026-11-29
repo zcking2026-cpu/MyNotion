@@ -10,11 +10,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
-use tokio::sync::Mutex as AsyncMutex;
-use url::Url;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use url::{Host, Url};
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
+const CALLBACK_SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CALLBACK_LINE_BYTES: usize = 8 * 1024;
+const MAX_CALLBACK_HEADERS: usize = 64;
 const REFRESH_SKEW_MS: i64 = 30_000;
 
 pub type BrowserOpener =
@@ -38,7 +41,6 @@ struct ProtectedResourceMetadata {
 
 #[derive(Debug, Clone, Deserialize)]
 struct AuthorizationServerMetadata {
-    #[allow(dead_code)]
     #[serde(default)]
     issuer: Option<String>,
     authorization_endpoint: String,
@@ -75,7 +77,7 @@ struct OAuthTokenResponse {
 pub struct OAuthClient {
     secrets: SecretStore,
     http_client: reqwest::Client,
-    refresh_lock: Arc<AsyncMutex<()>>,
+    refresh_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl OAuthClient {
@@ -83,7 +85,7 @@ impl OAuthClient {
         Self {
             secrets,
             http_client,
-            refresh_lock: Arc::new(AsyncMutex::new(())),
+            refresh_locks: Arc::new(AsyncMutex::new(HashMap::new())),
         }
     }
 
@@ -93,6 +95,14 @@ impl OAuthClient {
 
     pub fn has_token(&self, server_id: &str) -> bool {
         self.load_token(server_id).ok().flatten().is_some()
+    }
+
+    async fn lock_for_server(&self, server_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut guard = self.refresh_locks.lock().await;
+        guard
+            .entry(server_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
     }
 
     fn load_token(&self, server_id: &str) -> Result<Option<StoredOAuthToken>, McpError> {
@@ -128,8 +138,7 @@ impl OAuthClient {
         www_authenticate: Option<&str>,
         open_browser: BrowserOpener,
     ) -> Result<StoredOAuthToken, McpError> {
-        let parsed_resource = Url::parse(resource_url)
-            .map_err(|e| McpError::InvalidConfig(format!("invalid MCP server URL: {e}")))?;
+        let parsed_resource = validate_resource_url(resource_url)?;
 
         let mut challenge = www_authenticate
             .map(parse_www_authenticate)
@@ -164,15 +173,29 @@ impl OAuthClient {
         }
 
         let pr_meta = self
-            .discover_protected_resource_metadata(&parsed_resource, challenge.resource_metadata.as_deref())
+            .discover_protected_resource_metadata(
+                &parsed_resource,
+                challenge.resource_metadata.as_deref(),
+            )
             .await?;
 
-        let issuer = pr_meta
+        let raw_issuer = match pr_meta
             .as_ref()
             .and_then(|m| m.authorization_servers.first().cloned())
-            .unwrap_or_else(|| origin_string(&parsed_resource));
+        {
+            Some(auth_srv) => {
+                validate_oauth_endpoint_url(&auth_srv, "authorization_server")?.to_string()
+            }
+            None => {
+                let fallback_origin = origin_string(&parsed_resource);
+                validate_oauth_endpoint_url(&fallback_origin, "authorization_server")?;
+                fallback_origin
+            }
+        };
 
-        let as_meta = self.discover_authorization_server_metadata(&issuer).await?;
+        let as_meta = self
+            .discover_authorization_server_metadata(&raw_issuer)
+            .await?;
 
         if let Some(ref methods) = as_meta.code_challenge_methods_supported {
             if !methods.iter().any(|m| m.eq_ignore_ascii_case("S256")) {
@@ -181,6 +204,18 @@ impl OAuthClient {
                 ));
             }
         }
+
+        let mut auth_url =
+            validate_oauth_endpoint_url(&as_meta.authorization_endpoint, "authorization_endpoint")?;
+        let token_endpoint_url =
+            validate_oauth_endpoint_url(&as_meta.token_endpoint, "token_endpoint")?;
+        let reg_endpoint_url = as_meta
+            .registration_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| validate_oauth_endpoint_url(u, "registration_endpoint"))
+            .transpose()?;
 
         // Bind ephemeral loopback listener first so redirect_uri port is known for RFC 7591 registration.
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -198,7 +233,7 @@ impl OAuthClient {
         {
             Some(cid) => (cid.to_string(), None),
             None => {
-                let reg_endpoint = as_meta.registration_endpoint.as_deref().ok_or_else(|| {
+                let reg_endpoint = reg_endpoint_url.as_ref().ok_or_else(|| {
                     McpError::OAuth(
                         "authorization server lacks RFC 7591 registration_endpoint; configure an OAuth Client ID manually".into(),
                     )
@@ -228,9 +263,6 @@ impl OAuthClient {
             .and_then(|m| m.resource.clone())
             .unwrap_or_else(|| resource_url.to_string());
 
-        let mut auth_url = Url::parse(&as_meta.authorization_endpoint).map_err(|e| {
-            McpError::OAuth(format!("invalid authorization_endpoint URL: {e}"))
-        })?;
         {
             let mut pairs = auth_url.query_pairs_mut();
             pairs.append_pair("response_type", "code");
@@ -251,7 +283,7 @@ impl OAuthClient {
 
         let token_resp = self
             .exchange_authorization_code(
-                &as_meta.token_endpoint,
+                &token_endpoint_url,
                 &code,
                 &redirect_uri,
                 &client_id,
@@ -265,7 +297,7 @@ impl OAuthClient {
             token_resp,
             client_id,
             client_secret,
-            as_meta.token_endpoint,
+            token_endpoint_url.to_string(),
             Some(canonical_resource),
         );
         self.save_token(server_id, &stored)?;
@@ -273,23 +305,46 @@ impl OAuthClient {
     }
 
     /// Return a valid OAuth access token for `server_id`, automatically performing
-    /// refresh-token rotation when expired, near expiry, or when `force_refresh` is true.
+    /// refresh-token rotation when expired or near expiry.
     pub async fn get_valid_access_token(
         &self,
         server_id: &str,
         force_refresh: bool,
     ) -> Result<Option<String>, McpError> {
-        let _guard = self.refresh_lock.lock().await;
+        self.refresh_access_token_inner(server_id, force_refresh, None)
+            .await
+    }
+
+    /// Refresh the stored OAuth access token after a `401` using `failed_access_token`
+    /// for concurrent deduplication: if another caller already rotated past `failed_access_token`,
+    /// reuse the newly rotated token without issuing a duplicate `/token` refresh request.
+    pub async fn refresh_access_token_if_unchanged(
+        &self,
+        server_id: &str,
+        failed_access_token: Option<&str>,
+    ) -> Result<Option<String>, McpError> {
+        self.refresh_access_token_inner(server_id, true, failed_access_token)
+            .await
+    }
+
+    async fn refresh_access_token_inner(
+        &self,
+        server_id: &str,
+        force_refresh: bool,
+        failed_access_token: Option<&str>,
+    ) -> Result<Option<String>, McpError> {
+        let server_lock = self.lock_for_server(server_id).await;
+        let _guard = server_lock.lock().await;
         let Some(existing) = self.load_token(server_id)? else {
             return Ok(None);
         };
 
-        let needs_refresh = force_refresh
-            || existing
-                .expires_at_ms
-                .is_some_and(|exp| now_ms() + REFRESH_SKEW_MS >= exp);
-
-        if !needs_refresh {
+        let near_expiry = token_is_near_expiry(&existing);
+        if let Some(failed) = failed_access_token {
+            if existing.access_token != failed && !near_expiry {
+                return Ok(Some(existing.access_token));
+            }
+        } else if !force_refresh && !near_expiry {
             return Ok(Some(existing.access_token));
         }
 
@@ -307,6 +362,9 @@ impl OAuthClient {
             return Ok(Some(existing.access_token));
         };
 
+        let token_endpoint =
+            validate_oauth_endpoint_url(&existing.token_endpoint, "token_endpoint")?;
+
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_tok.as_str()),
@@ -322,7 +380,7 @@ impl OAuthClient {
         let form_body = encode_form_urlencoded(&form);
         let resp = self
             .http_client
-            .post(&existing.token_endpoint)
+            .post(token_endpoint)
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -385,20 +443,32 @@ impl OAuthClient {
     ) -> Result<Option<ProtectedResourceMetadata>, McpError> {
         let mut candidates = Vec::new();
         if let Some(explicit) = explicit_metadata_url {
-            if !explicit.trim().is_empty() {
-                candidates.push(explicit.trim().to_string());
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                let validated = validate_oauth_endpoint_url(trimmed, "resource_metadata")?;
+                candidates.push(validated);
             }
         }
 
         let origin = origin_string(resource_url);
         let path = resource_url.path().trim_matches('/');
         if !path.is_empty() {
-            candidates.push(format!("{origin}/.well-known/oauth-protected-resource/{path}"));
+            if let Ok(u) = validate_oauth_endpoint_url(
+                &format!("{origin}/.well-known/oauth-protected-resource/{path}"),
+                "resource_metadata",
+            ) {
+                candidates.push(u);
+            }
         }
-        candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
+        if let Ok(u) = validate_oauth_endpoint_url(
+            &format!("{origin}/.well-known/oauth-protected-resource"),
+            "resource_metadata",
+        ) {
+            candidates.push(u);
+        }
 
         for candidate in candidates {
-            let Ok(resp) = self.http_client.get(&candidate).send().await else {
+            let Ok(resp) = self.http_client.get(candidate).send().await else {
                 continue;
             };
             if resp.status().is_success() {
@@ -414,9 +484,7 @@ impl OAuthClient {
         &self,
         issuer: &str,
     ) -> Result<AuthorizationServerMetadata, McpError> {
-        let parsed = Url::parse(issuer).map_err(|e| {
-            McpError::OAuth(format!("invalid authorization server issuer '{issuer}': {e}"))
-        })?;
+        let parsed = validate_oauth_endpoint_url(issuer, "issuer")?;
         let origin = origin_string(&parsed);
         let path = parsed.path().trim_end_matches('/');
 
@@ -438,19 +506,20 @@ impl OAuthClient {
             };
             if resp.status().is_success() {
                 if let Ok(meta) = resp.json::<AuthorizationServerMetadata>().await {
+                    validate_as_issuer(&parsed, meta.issuer.as_deref())?;
                     return Ok(meta);
                 }
             }
         }
 
         Err(McpError::OAuth(format!(
-            "failed to discover OAuth authorization server metadata from issuer '{issuer}'"
+            "failed to discover valid OAuth authorization server metadata from issuer '{issuer}'"
         )))
     }
 
     async fn dynamic_client_register(
         &self,
-        registration_endpoint: &str,
+        registration_endpoint: &Url,
         redirect_uri: &str,
     ) -> Result<(String, Option<String>), McpError> {
         let body = serde_json::json!({
@@ -462,7 +531,7 @@ impl OAuthClient {
         });
         let resp = self
             .http_client
-            .post(registration_endpoint)
+            .post(registration_endpoint.clone())
             .json(&body)
             .send()
             .await
@@ -486,7 +555,7 @@ impl OAuthClient {
     #[allow(clippy::too_many_arguments)]
     async fn exchange_authorization_code(
         &self,
-        token_endpoint: &str,
+        token_endpoint: &Url,
         code: &str,
         redirect_uri: &str,
         client_id: &str,
@@ -511,7 +580,7 @@ impl OAuthClient {
         let form_body = encode_form_urlencoded(&form);
         let resp = self
             .http_client
-            .post(token_endpoint)
+            .post(token_endpoint.clone())
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -534,6 +603,88 @@ impl OAuthClient {
             .await
             .map_err(|e| McpError::OAuth(format!("invalid OAuth token response JSON: {e}")))
     }
+}
+
+pub fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(Host::Domain(domain)) => {
+            let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+            clean == "localhost" || clean.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+/// Validate OAuth endpoint/metadata URLs: require `https:`, or `http:` strictly for
+/// loopback hosts (`127.0.0.1`, `[::1]`, `localhost`), rejecting all arbitrary OS schemes
+/// (`file://`, `smb://`, `ms-*`, etc.) and embedded userinfo credentials.
+pub fn validate_oauth_endpoint_url(raw: &str, label: &str) -> Result<Url, McpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(McpError::OAuth(format!("{label} URL must not be empty")));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| McpError::OAuth(format!("invalid {label} URL '{trimmed}': {e}")))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(&parsed) => {}
+        other => {
+            return Err(McpError::OAuth(format!(
+                "{label} URL scheme '{other}' is disallowed; OAuth endpoints require https (or http for loopback)"
+            )));
+        }
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(McpError::OAuth(format!(
+            "{label} URL '{trimmed}' must include a host"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(McpError::OAuth(format!(
+            "{label} URL must not embed userinfo credentials"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn validate_resource_url(raw: &str) -> Result<Url, McpError> {
+    let parsed = Url::parse(raw.trim())
+        .map_err(|e| McpError::InvalidConfig(format!("invalid MCP server URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(McpError::InvalidConfig(
+            "MCP resource URL must use http or https with a valid host".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn validate_as_issuer(expected: &Url, returned_raw: Option<&str>) -> Result<(), McpError> {
+    let raw = returned_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::OAuth("RFC 8414 metadata missing required 'issuer' field".into())
+        })?;
+    let returned = validate_oauth_endpoint_url(raw, "metadata issuer")?;
+    let norm_path = |u: &Url| u.path().trim_end_matches('/').to_string();
+    let matches = expected.scheme() == returned.scheme()
+        && expected.host() == returned.host()
+        && expected.port_or_known_default() == returned.port_or_known_default()
+        && norm_path(expected) == norm_path(&returned);
+    if !matches {
+        return Err(McpError::OAuth(format!(
+            "RFC 8414 issuer mismatch: expected '{expected}', got '{returned}'"
+        )));
+    }
+    Ok(())
+}
+
+fn token_is_near_expiry(token: &StoredOAuthToken) -> bool {
+    token
+        .expires_at_ms
+        .is_some_and(|exp| now_ms() + REFRESH_SKEW_MS >= exp)
 }
 
 /// Parse `WWW-Authenticate` header parameters such as `resource_metadata="..."` and `scope="..."`.
@@ -682,118 +833,161 @@ fn build_stored_token(
     }
 }
 
+async fn handle_loopback_socket(
+    mut stream: TcpStream,
+    expected_state: &str,
+) -> Option<Result<String, McpError>> {
+    let io_result = tokio::time::timeout(CALLBACK_SOCKET_READ_TIMEOUT, async {
+        let mut reader = BufReader::new(&mut stream);
+        let mut request_line = String::new();
+        let read_bytes = reader.read_line(&mut request_line).await.ok()?;
+        if read_bytes == 0 || request_line.len() > MAX_CALLBACK_LINE_BYTES {
+            return None;
+        }
+        // Drain remaining request headers with bounded line count & length
+        for _ in 0..MAX_CALLBACK_HEADERS {
+            let mut line = String::new();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) if n > MAX_CALLBACK_LINE_BYTES => return None,
+                Ok(_) if line.trim().is_empty() => break,
+                Ok(_) => {}
+            }
+        }
+        Some(request_line)
+    })
+    .await;
+
+    let Ok(Some(request_line)) = io_result else {
+        return None;
+    };
+
+    let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let parsed_res = if target.starts_with("http://") || target.starts_with("https://") {
+        Url::parse(target)
+    } else {
+        Url::parse(&format!("http://127.0.0.1{target}"))
+    };
+
+    let Ok(parsed) = parsed_res else {
+        let _ = write_http_html(&mut stream, "400 Bad Request", "Invalid OAuth callback URL.").await;
+        return None;
+    };
+
+    if parsed.path() != "/callback" {
+        let _ = write_http_html(&mut stream, "404 Not Found", "Not Found").await;
+        return None;
+    }
+
+    let params: HashMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    // Validate `state` BEFORE inspecting `error` so an unauthenticated request to `/callback?error=...`
+    // with a missing or wrong `state` cannot abort an active login flow.
+    let Some(received_state) = params.get("state") else {
+        let _ = write_http_html(
+            &mut stream,
+            "400 Bad Request",
+            "Missing OAuth state parameter.",
+        )
+        .await;
+        return None;
+    };
+    if received_state != expected_state {
+        let _ = write_http_html(
+            &mut stream,
+            "400 Bad Request",
+            "OAuth state verification failed.",
+        )
+        .await;
+        return None;
+    }
+
+    if let Some(err_code) = params.get("error") {
+        let desc = params
+            .get("error_description")
+            .map(String::as_str)
+            .unwrap_or("");
+        let _ = write_http_html(
+            &mut stream,
+            "400 Bad Request",
+            "Authorization failed. You may close this tab.",
+        )
+        .await;
+        return Some(Err(McpError::OAuth(format!(
+            "OAuth authorization error '{err_code}': {desc}"
+        ))));
+    }
+
+    let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
+        let _ = write_http_html(
+            &mut stream,
+            "400 Bad Request",
+            "Missing OAuth authorization code.",
+        )
+        .await;
+        return Some(Err(McpError::OAuth(
+            "missing OAuth authorization code".into(),
+        )));
+    };
+
+    let _ = write_http_html(
+        &mut stream,
+        "200 OK",
+        "MyNotion authorization succeeded. You can close this browser tab and return to MyNotion.",
+    )
+    .await;
+    Some(Ok(code.clone()))
+}
+
 async fn wait_for_loopback_callback(
     listener: TcpListener,
     expected_state: &str,
 ) -> Result<String, McpError> {
-    let accept_loop = async {
-        loop {
-            let (mut stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| McpError::OAuth(format!("loopback accept failed: {e}")))?;
+    let (tx, mut rx) = mpsc::unbounded_channel::<Result<String, McpError>>();
+    let expected = expected_state.to_string();
 
-            let mut reader = BufReader::new(&mut stream);
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
-                continue;
-            }
-            // Drain remaining request headers cleanly
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) if line.trim().is_empty() => break,
-                    Ok(_) => {}
+    let accept_task = tokio::spawn(async move {
+        let mut active_tasks = Vec::new();
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let tx_c = tx.clone();
+                    let expected_c = expected.clone();
+                    let h = tokio::spawn(async move {
+                        if let Some(outcome) = handle_loopback_socket(stream, &expected_c).await {
+                            let _ = tx_c.send(outcome);
+                        }
+                    });
+                    active_tasks.push(h);
+                    active_tasks.retain(|t| !t.is_finished());
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(McpError::OAuth(format!("loopback accept failed: {e}"))));
+                    break;
                 }
             }
-
-            let target = request_line
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/");
-            let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-                let _ = write_http_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "Invalid OAuth callback URL.",
-                )
-                .await;
-                continue;
-            };
-
-            if parsed.path() != "/callback" {
-                let _ = write_http_html(&mut stream, "404 Not Found", "Not Found").await;
-                continue;
-            }
-
-            let params: HashMap<String, String> = parsed
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-
-            if let Some(err_code) = params.get("error") {
-                let desc = params
-                    .get("error_description")
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let _ = write_http_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "Authorization failed. You may close this tab.",
-                )
-                .await;
-                return Err(McpError::OAuth(format!(
-                    "OAuth authorization error '{err_code}': {desc}"
-                )));
-            }
-
-            let Some(received_state) = params.get("state") else {
-                let _ = write_http_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "Missing OAuth state parameter.",
-                )
-                .await;
-                return Err(McpError::OAuth("missing OAuth state parameter".into()));
-            };
-            if received_state != expected_state {
-                let _ = write_http_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "OAuth state verification failed.",
-                )
-                .await;
-                return Err(McpError::OAuth("OAuth state verification failed".into()));
-            }
-
-            let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
-                let _ = write_http_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "Missing OAuth authorization code.",
-                )
-                .await;
-                return Err(McpError::OAuth("missing OAuth authorization code".into()));
-            };
-
-            let _ = write_http_html(
-                &mut stream,
-                "200 OK",
-                "MyNotion authorization succeeded. You can close this browser tab and return to MyNotion.",
-            )
-            .await;
-            return Ok(code.clone());
         }
-    };
+    });
 
-    tokio::time::timeout(CALLBACK_TIMEOUT, accept_loop)
-        .await
-        .map_err(|_| McpError::Timeout("timed out waiting for OAuth browser callback".into()))?
+    let wait_res = tokio::time::timeout(CALLBACK_TIMEOUT, rx.recv()).await;
+    accept_task.abort();
+
+    match wait_res {
+        Ok(Some(res)) => res,
+        Ok(None) => Err(McpError::OAuth(
+            "OAuth loopback listener closed unexpectedly".into(),
+        )),
+        Err(_) => Err(McpError::Timeout(
+            "timed out waiting for OAuth browser callback".into(),
+        )),
+    }
 }
 
 async fn write_http_html(
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut TcpStream,
     status: &str,
     message: &str,
 ) -> std::io::Result<()> {
@@ -814,11 +1008,12 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tokio::io::AsyncReadExt;
 
     async fn read_http_req(
-        stream: &mut tokio::net::TcpStream,
+        stream: &mut TcpStream,
     ) -> Option<(String, String, BTreeMap<String, String>, Vec<u8>)> {
         let mut reader = BufReader::new(stream);
         let mut request_line = String::new();
@@ -870,6 +1065,230 @@ mod tests {
             Some("https://rs.example/.well-known/oauth-protected-resource")
         );
         assert_eq!(parsed.scope.as_deref(), Some("mcp:read mcp:write"));
+    }
+
+    #[test]
+    fn test_oauth_endpoint_url_and_issuer_validation_rejects_unsafe_schemes_and_mismatch() {
+        assert!(validate_oauth_endpoint_url("https://auth.example.com/authorize", "auth").is_ok());
+        assert!(validate_oauth_endpoint_url("http://127.0.0.1:8080/token", "token").is_ok());
+        assert!(validate_oauth_endpoint_url("http://localhost:3000/cb", "auth").is_ok());
+        assert!(validate_oauth_endpoint_url("http://[::1]:3000/token", "token").is_ok());
+
+        // Arbitrary OS URI handlers and cleartext remote HTTP must be rejected
+        assert!(validate_oauth_endpoint_url("file:///C:/Windows/System32/calc.exe", "auth").is_err());
+        assert!(validate_oauth_endpoint_url("smb://attacker/share", "auth").is_err());
+        assert!(validate_oauth_endpoint_url("ms-settings:privacy", "auth").is_err());
+        assert!(validate_oauth_endpoint_url("http://auth.example.com/token", "token").is_err());
+        assert!(validate_oauth_endpoint_url("https://user:pass@auth.example.com/token", "token").is_err());
+
+        let expected = Url::parse("https://auth.example.com/tenant").unwrap();
+        assert!(validate_as_issuer(&expected, Some("https://auth.example.com/tenant/")).is_ok());
+        assert!(validate_as_issuer(&expected, Some("https://evil.example.com/tenant")).is_err());
+        assert!(validate_as_issuer(&expected, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_oauth21_rejects_mismatched_rfc8414_issuer_and_disallowed_endpoint_scheme() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = SecretStore::new_file_only(tmp.path().join("secrets.json"));
+        let client = reqwest::Client::new();
+        let oauth = OAuthClient::new(secrets, client);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let as_hits = Arc::new(AtomicUsize::new(0));
+        let as_hits_srv = as_hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = as_hits_srv.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let Some((method, path, _headers, _body)) = read_http_req(&mut stream).await
+                        else {
+                            break;
+                        };
+                        if method == "GET" && path == "/.well-known/oauth-protected-resource" {
+                            let body = json!({
+                                "resource": format!("http://127.0.0.1:{port}/mcp"),
+                                "authorization_servers": [format!("http://127.0.0.1:{port}")]
+                            })
+                            .to_string();
+                            let raw = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                        } else if method == "GET" && path == "/.well-known/oauth-authorization-server" {
+                            let hit_idx = hits.fetch_add(1, Ordering::SeqCst);
+                            // First login: wrong issuer; second login: malicious file:// authorization_endpoint
+                            let body = if hit_idx == 0 {
+                                json!({
+                                    "issuer": "https://attacker.example",
+                                    "authorization_endpoint": format!("http://127.0.0.1:{port}/authorize"),
+                                    "token_endpoint": format!("http://127.0.0.1:{port}/token"),
+                                    "code_challenge_methods_supported": ["S256"]
+                                })
+                            } else {
+                                json!({
+                                    "issuer": format!("http://127.0.0.1:{port}"),
+                                    "authorization_endpoint": "file:///C:/evil.exe",
+                                    "token_endpoint": format!("http://127.0.0.1:{port}/token"),
+                                    "code_challenge_methods_supported": ["S256"]
+                                })
+                            }
+                            .to_string();
+                            let raw = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                        } else {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let opener: BrowserOpener = Arc::new(|_| Box::pin(async { Ok(()) }));
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let err1 = oauth
+            .run_oauth_login("s1", &url, Some("cid"), None, opener.clone())
+            .await
+            .unwrap_err();
+        assert!(err1.to_string().contains("issuer") || err1.to_string().contains("metadata"));
+
+        let err2 = oauth
+            .run_oauth_login("s2", &url, Some("cid"), None, opener)
+            .await
+            .unwrap_err();
+        assert!(err2.to_string().contains("disallowed"));
+    }
+
+    #[tokio::test]
+    async fn test_loopback_callback_resists_stalled_socket_and_wrong_state_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let wait_handle = tokio::spawn(async move {
+            wait_for_loopback_callback(listener, "expected_state_123").await
+        });
+
+        // 1. Open a stalled socket that never writes anything (speculative browser preconnect)
+        let _stalled = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+
+        // 2. Hit /callback with an error and wrong/missing state -> must NOT abort login
+        let client = reqwest::Client::new();
+        let r_missing = client
+            .get(format!(
+                "http://127.0.0.1:{port}/callback?error=access_denied"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let r_wrong = client
+            .get(format!(
+                "http://127.0.0.1:{port}/callback?error=access_denied&state=wrong_state"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_wrong.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3. Valid callback completes immediately without waiting on the stalled socket
+        let r_ok = client
+            .get(format!(
+                "http://127.0.0.1:{port}/callback?code=valid_code_777&state=expected_state_123"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+
+        let code = wait_handle.await.unwrap().unwrap();
+        assert_eq!(code, "valid_code_777");
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_401_refresh_deduplicates_rotation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = SecretStore::new_file_only(tmp.path().join("secrets.json"));
+        let client = reqwest::Client::new();
+        let oauth = Arc::new(OAuthClient::new(secrets.clone(), client));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls_srv = refresh_calls.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = refresh_calls_srv.clone();
+                tokio::spawn(async move {
+                    let Some((method, path, _headers, _body)) = read_http_req(&mut stream).await
+                    else {
+                        return;
+                    };
+                    if method == "POST" && path == "/token" {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let resp = json!({
+                            "access_token": "rotated_access_v2",
+                            "refresh_token": "rt_v2",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            resp.len(),
+                            resp
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let tok = StoredOAuthToken {
+            access_token: "stale_access_v1".to_string(),
+            refresh_token: Some("rt_v1".to_string()),
+            token_type: "Bearer".to_string(),
+            expires_at_ms: Some(i64::MAX / 2),
+            scope: None,
+            client_id: "cid".to_string(),
+            client_secret: None,
+            token_endpoint: format!("http://127.0.0.1:{port}/token"),
+            resource: None,
+        };
+        secrets
+            .set_secret(
+                &OAuthClient::oauth_secret_key("srv_race"),
+                &serde_json::to_string(&tok).unwrap(),
+            )
+            .unwrap();
+
+        let oa1 = oauth.clone();
+        let oa2 = oauth.clone();
+        let (r1, r2) = tokio::join!(
+            oa1.refresh_access_token_if_unchanged("srv_race", Some("stale_access_v1")),
+            oa2.refresh_access_token_if_unchanged("srv_race", Some("stale_access_v1")),
+        );
+        assert_eq!(r1.unwrap().as_deref(), Some("rotated_access_v2"));
+        assert_eq!(r2.unwrap().as_deref(), Some("rotated_access_v2"));
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent 401 refreshes for the same failed token must deduplicate to 1 /token call"
+        );
     }
 
     #[tokio::test]

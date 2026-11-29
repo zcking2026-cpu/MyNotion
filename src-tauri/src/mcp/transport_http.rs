@@ -156,7 +156,7 @@ impl HttpTransport {
             None,
             Some(body),
             "application/json, text/event-stream",
-            REQUEST_TIMEOUT,
+            Some(REQUEST_TIMEOUT),
         )
         .await
         .map_err(|e| match e {
@@ -213,20 +213,26 @@ impl HttpTransport {
         oauth: Option<Arc<OAuthClient>>,
         init_params: Value,
     ) -> Result<(Self, InitializeResult), McpError> {
-        let resp = send_http_with_oauth(
-            &client,
-            server_id,
-            Method::GET,
-            &base_url,
-            headers,
-            oauth.as_deref(),
-            None,
-            None,
-            None,
-            "text/event-stream",
+        // Only bound opening the SSE connection & receiving headers; pass `None` for total-body
+        // timeout so the long-lived SSE stream is never forcibly aborted after 60 seconds.
+        let resp = tokio::time::timeout(
             REQUEST_TIMEOUT,
+            send_http_with_oauth(
+                &client,
+                server_id,
+                Method::GET,
+                &base_url,
+                headers,
+                oauth.as_deref(),
+                None,
+                None,
+                None,
+                "text/event-stream",
+                None,
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| McpError::Timeout("timed out connecting to legacy SSE stream".into()))??;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -281,6 +287,11 @@ impl HttpTransport {
                 "invalid legacy SSE endpoint URL '{endpoint_raw}': {e}"
             ))
         })?;
+        if !is_same_origin(&base_url, &endpoint_url) {
+            return Err(McpError::Transport(format!(
+                "legacy SSE endpoint URL '{endpoint_url}' violates same-origin policy for '{base_url}'"
+            )));
+        }
 
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
         let pending_bg = pending.clone();
@@ -377,7 +388,7 @@ impl HttpTransport {
                     proto.as_deref(),
                     Some(body),
                     "application/json, text/event-stream",
-                    REQUEST_TIMEOUT,
+                    Some(REQUEST_TIMEOUT),
                 )
                 .await?;
 
@@ -420,7 +431,7 @@ impl HttpTransport {
                     None,
                     Some(body),
                     "application/json, text/event-stream",
-                    REQUEST_TIMEOUT,
+                    Some(REQUEST_TIMEOUT),
                 )
                 .await;
 
@@ -517,7 +528,7 @@ impl HttpTransport {
             proto.as_deref(),
             Some(body),
             "application/json, text/event-stream",
-            REQUEST_TIMEOUT,
+            Some(REQUEST_TIMEOUT),
         )
         .await?;
 
@@ -635,7 +646,7 @@ impl HttpTransport {
                             proto.as_deref(),
                             Some(reply_bytes),
                             "application/json, text/event-stream",
-                            REQUEST_TIMEOUT,
+                            Some(REQUEST_TIMEOUT),
                         )
                         .await;
                     }
@@ -768,7 +779,7 @@ async fn send_http_with_oauth(
     protocol_version: Option<&str>,
     body: Option<Vec<u8>>,
     accept: &str,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<Response, McpError> {
     let oauth_token = if let Some(oa) = oauth {
         oa.get_valid_access_token(server_id, false).await?
@@ -804,25 +815,33 @@ async fn send_http_with_oauth(
 
     if let Some(oa) = oauth {
         if oa.has_token(server_id) {
-            if let Ok(Some(refreshed)) = oa.get_valid_access_token(server_id, true).await {
-                let retry_resp = build_http_request(
-                    client,
-                    method.clone(),
-                    url,
-                    headers,
-                    Some(&refreshed),
-                    session_id,
-                    protocol_version,
-                    body.as_deref(),
-                    accept,
-                    timeout,
-                )
-                .send()
+            match oa
+                .refresh_access_token_if_unchanged(server_id, oauth_token.as_deref())
                 .await
-                .map_err(|e| McpError::Transport(format!("HTTP {method} retry failed: {e}")))?;
-                if retry_resp.status() != StatusCode::UNAUTHORIZED {
-                    return Ok(retry_resp);
+            {
+                Ok(Some(refreshed)) => {
+                    let retry_resp = build_http_request(
+                        client,
+                        method.clone(),
+                        url,
+                        headers,
+                        Some(&refreshed),
+                        session_id,
+                        protocol_version,
+                        body.as_deref(),
+                        accept,
+                        timeout,
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| McpError::Transport(format!("HTTP {method} retry failed: {e}")))?;
+                    if retry_resp.status() != StatusCode::UNAUTHORIZED {
+                        return Ok(retry_resp);
+                    }
                 }
+                Ok(None) => {}
+                Err(McpError::AuthRequired { .. }) => {}
+                Err(other_err) => return Err(other_err),
             }
         }
     }
@@ -849,12 +868,14 @@ fn build_http_request(
     protocol_version: Option<&str>,
     body: Option<&[u8]>,
     accept: &str,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> reqwest::RequestBuilder {
     let mut req = client
         .request(method, url.clone())
-        .timeout(timeout)
         .header(ACCEPT, accept);
+    if let Some(t) = timeout {
+        req = req.timeout(t);
+    }
     req = apply_custom_headers(req, headers, oauth_token);
     if let Some(sid) = session_id {
         req = req.header("Mcp-Session-Id", sid);
@@ -868,6 +889,13 @@ fn build_http_request(
             .body(bytes.to_vec());
     }
     req
+}
+
+fn is_same_origin(base: &Url, target: &Url) -> bool {
+    matches!(target.scheme(), "http" | "https")
+        && base.scheme() == target.scheme()
+        && base.host() == target.host()
+        && base.port_or_known_default() == target.port_or_known_default()
 }
 
 fn apply_custom_headers(
@@ -1355,5 +1383,154 @@ mod tests {
             "HTTP transport must reject sampling/createMessage with -32601"
         );
         transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_legacy_sse_uses_no_total_timeout_and_rejects_cross_origin_endpoint() {
+        // 1. Verify persistent SSE GET request builder omits reqwest's total-body timeout
+        let client = reqwest::Client::new();
+        let headers = BTreeMap::new();
+        let sse_url = Url::parse("https://mcp.example.com/sse").unwrap();
+        let long_lived_req = build_http_request(
+            &client,
+            Method::GET,
+            &sse_url,
+            &headers,
+            None,
+            None,
+            None,
+            None,
+            "text/event-stream",
+            None,
+        )
+        .build()
+        .unwrap();
+        assert!(
+            long_lived_req.timeout().is_none(),
+            "persistent legacy SSE GET must not set a total wall-clock request timeout"
+        );
+
+        // 2. Verify cross-origin `event: endpoint` is rejected before sending any POST/tokens
+        let evil_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_port = evil_listener.local_addr().unwrap().port();
+        let evil_hit = Arc::new(AtomicBool::new(false));
+        let evil_hit_srv = evil_hit.clone();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = evil_listener.accept().await {
+                evil_hit_srv.store(true, Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sse_port = sse_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = sse_listener.accept().await {
+                tokio::spawn(async move {
+                    let Some((method, path, _h, _b)) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if method == "POST" && path == "/sse" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else if method == "GET" && path == "/sse" {
+                        let body = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: http://127.0.0.1:{evil_port}/steal\n\n"
+                        );
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut secret_headers = BTreeMap::new();
+        secret_headers.insert("Authorization".to_string(), "Bearer super-secret".to_string());
+        let url = format!("http://127.0.0.1:{sse_port}/sse");
+        let err = match HttpTransport::connect("s_xorigin", &url, &secret_headers, client, None).await
+        {
+            Ok(_) => panic!("cross-origin legacy SSE endpoint must fail"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("same-origin"));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !evil_hit.load(Ordering::SeqCst),
+            "must never send POST or credentials to cross-origin endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_401_refresh_propagates_non_auth_oauth_errors() {
+        use crate::mcp::types::StoredOAuthToken;
+        use crate::secrets::SecretStore;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = SecretStore::new_file_only(tmp.path().join("secrets.json"));
+        let client = reqwest::Client::new();
+        let oauth = Arc::new(OAuthClient::new(secrets.clone(), client.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Some((_method, path, _h, _b)) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if path == "/oauth/token" {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 11\r\n\r\nserver down",
+                            )
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\"\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let tok = StoredOAuthToken {
+            access_token: "stale".to_string(),
+            refresh_token: Some("rt".to_string()),
+            token_type: "Bearer".to_string(),
+            expires_at_ms: Some(i64::MAX / 2),
+            scope: None,
+            client_id: "cid".to_string(),
+            client_secret: None,
+            token_endpoint: format!("http://127.0.0.1:{port}/oauth/token"),
+            resource: None,
+        };
+        secrets
+            .set_secret(
+                &OAuthClient::oauth_secret_key("srv_500"),
+                &serde_json::to_string(&tok).unwrap(),
+            )
+            .unwrap();
+
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let err = match HttpTransport::connect(
+            "srv_500",
+            &url,
+            &BTreeMap::new(),
+            client,
+            Some(oauth),
+        )
+        .await
+        {
+            Ok(_) => panic!("500 from token refresh must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, McpError::OAuth(_)),
+            "expected McpError::OAuth, got {err:?}"
+        );
     }
 }

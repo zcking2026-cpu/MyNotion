@@ -27,6 +27,70 @@ impl std::fmt::Debug for ResolvedMcpServerConfig {
     }
 }
 
+/// Staged result of parsing and validating `{ "mcpServers": { ... } }` before mutating
+/// `SecretStore` or `GlobalDb`.
+#[derive(Clone)]
+pub struct PreparedMcpImport {
+    pub records: Vec<McpServerRecord>,
+    pub staged_secrets: Vec<(String, String)>,
+}
+
+/// Snapshot of prior values for keys touched during a `SecretStore` commit,
+/// enabling rollback if `GlobalDb` persistence fails.
+pub struct SecretWriteTransaction {
+    prior_entries: Vec<(String, Option<String>)>,
+}
+
+impl SecretWriteTransaction {
+    pub fn apply(staged: &[(String, String)], secrets: &SecretStore) -> Result<Self, McpError> {
+        let mut prior_entries = Vec::with_capacity(staged.len());
+        let mut seen = HashSet::new();
+        for (key, _) in staged {
+            if seen.insert(key.clone()) {
+                let prev = secrets
+                    .get_secret(key)
+                    .map_err(|e| McpError::Secret(e.to_string()))?;
+                prior_entries.push((key.clone(), prev));
+            }
+        }
+
+        for (idx, (key, value)) in staged.iter().enumerate() {
+            if let Err(err) = secrets.set_secret(key, value) {
+                // Best-effort rollback of already-written keys in this batch.
+                let written_keys: HashSet<&str> =
+                    staged[..idx].iter().map(|(k, _)| k.as_str()).collect();
+                for (k, prev) in &prior_entries {
+                    if written_keys.contains(k.as_str()) {
+                        match prev {
+                            Some(old_val) => {
+                                let _ = secrets.set_secret(k, old_val);
+                            }
+                            None => {
+                                let _ = secrets.delete_secret(k);
+                            }
+                        }
+                    }
+                }
+                return Err(McpError::Secret(err.to_string()));
+            }
+        }
+        Ok(Self { prior_entries })
+    }
+
+    pub fn rollback(self, secrets: &SecretStore) {
+        for (key, prev) in self.prior_entries.into_iter().rev() {
+            match prev {
+                Some(old_val) => {
+                    let _ = secrets.set_secret(&key, &old_val);
+                }
+                None => {
+                    let _ = secrets.delete_secret(&key);
+                }
+            }
+        }
+    }
+}
+
 /// Returns true when a config key name should be treated as a sensitive secret
 /// (`Authorization`, `*TOKEN*`, `*KEY*`, `*SECRET*`, `*PASSWORD*`, case-insensitive).
 pub fn is_sensitive_key(key: &str) -> bool {
@@ -36,6 +100,65 @@ pub fn is_sensitive_key(key: &str) -> bool {
         || upper.contains("KEY")
         || upper.contains("SECRET")
         || upper.contains("PASSWORD")
+}
+
+/// Collision-free server namespace segment used in `mcp:<server_ns>:<scope>:<field>`.
+fn encode_server_namespace(server_id: &str) -> String {
+    let mut out = String::with_capacity(server_id.len());
+    for b in server_id.trim().as_bytes() {
+        let ch = *b as char;
+        if b.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if out.is_empty() {
+        "server".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn server_secret_prefix(server_id: &str) -> String {
+    format!("{MCP_SECRET_KEY_PREFIX}{}:", encode_server_namespace(server_id))
+}
+
+pub fn is_server_scoped_secret_id(secret_id: &str, server_id: &str) -> bool {
+    let trimmed = secret_id.trim();
+    !trimmed.is_empty()
+        && trimmed.starts_with(&server_secret_prefix(server_id))
+        && !trimmed.contains('}')
+        && !trimmed.contains("${")
+}
+
+/// Extract all `${secret:<id>}` secret IDs referenced anywhere in `input`,
+/// returning an error on malformed or empty placeholders.
+pub fn parse_secret_refs_strict(input: &str, server_id: &str) -> Result<Vec<String>, McpError> {
+    let mut ids = Vec::new();
+    let mut cursor = input;
+    while let Some(start) = cursor.find(SECRET_PREFIX) {
+        let after_prefix = &cursor[start + SECRET_PREFIX.len()..];
+        let Some(end) = after_prefix.find('}') else {
+            return Err(McpError::InvalidConfig(format!(
+                "malformed secret placeholder in MCP server '{server_id}'"
+            )));
+        };
+        let id = after_prefix[..end].trim();
+        if id.is_empty() {
+            return Err(McpError::InvalidConfig(format!(
+                "empty secret placeholder ID in MCP server '{server_id}'"
+            )));
+        }
+        if id.contains("${") {
+            return Err(McpError::InvalidConfig(format!(
+                "nested secret placeholder in MCP server '{server_id}'"
+            )));
+        }
+        ids.push(id.to_string());
+        cursor = &after_prefix[end + 1..];
+    }
+    Ok(ids)
 }
 
 /// Extract all `${secret:<id>}` secret IDs referenced anywhere in `input`.
@@ -57,8 +180,29 @@ pub fn extract_secret_refs(input: &str) -> Vec<String> {
     ids
 }
 
-fn contains_secret_ref(value: &str) -> bool {
-    !extract_secret_refs(value).is_empty()
+fn validate_secret_refs_in_value(val: &str, server_id: &str) -> Result<Vec<String>, McpError> {
+    let refs = parse_secret_refs_strict(val, server_id)?;
+    for ref_id in &refs {
+        if !is_server_scoped_secret_id(ref_id, server_id) {
+            return Err(McpError::Secret(format!(
+                "secret placeholder '{ref_id}' is not scoped to MCP server '{server_id}'"
+            )));
+        }
+    }
+    Ok(refs)
+}
+
+/// Returns true ONLY when the entire trimmed string is either:
+/// - a single `${secret:mcp:<this_server>:...}` placeholder, or
+/// - `"Bearer ${secret:mcp:<this_server>:...}"`.
+fn is_approved_passthrough_placeholder(val: &str, server_id: &str) -> bool {
+    let trimmed = val.trim();
+    let inner = trimmed.strip_prefix("Bearer ").unwrap_or(trimmed).trim();
+    if let Some(id_part) = inner.strip_prefix(SECRET_PREFIX).and_then(|s| s.strip_suffix('}')) {
+        is_server_scoped_secret_id(id_part, server_id)
+    } else {
+        false
+    }
 }
 
 fn sanitize_secret_segment(raw: &str) -> String {
@@ -87,8 +231,8 @@ fn allocate_secret_id(
     used_ids: &mut HashSet<String>,
 ) -> String {
     let base = format!(
-        "{MCP_SECRET_KEY_PREFIX}{}:{}:{}",
-        sanitize_secret_segment(server_id),
+        "{}{}:{}",
+        server_secret_prefix(server_id),
         scope,
         sanitize_secret_segment(key)
     );
@@ -145,12 +289,12 @@ fn extract_string_map(
     Ok(out)
 }
 
-fn sanitize_and_extract_map(
+fn sanitize_and_stage_map(
     raw_map: BTreeMap<String, String>,
     server_id: &str,
     scope: &str,
-    secrets: &SecretStore,
     used_ids: &mut HashSet<String>,
+    staged_secrets: &mut Vec<(String, String)>,
 ) -> Result<BTreeMap<String, String>, McpError> {
     let mut out = BTreeMap::new();
     for (key, val) in raw_map {
@@ -158,19 +302,19 @@ fn sanitize_and_extract_map(
             out.insert(key, val);
             continue;
         }
-        if contains_secret_ref(&val) {
-            for ref_id in extract_secret_refs(&val) {
-                used_ids.insert(ref_id);
-            }
-            out.insert(key, val);
-            continue;
-        }
+        let refs = validate_secret_refs_in_value(&val, server_id)?;
         if is_sensitive_key(&key) {
-            let secret_id = allocate_secret_id(server_id, scope, &key, used_ids);
-            secrets
-                .set_secret(&secret_id, &val)
-                .map_err(|e| McpError::Secret(e.to_string()))?;
-            out.insert(key, format!("{SECRET_PREFIX}{secret_id}}}"));
+            if is_approved_passthrough_placeholder(&val, server_id) {
+                out.insert(key, val);
+            } else if !refs.is_empty() {
+                return Err(McpError::InvalidConfig(format!(
+                    "sensitive field '{server_id}.{scope}.{key}' cannot mix '${{secret:...}}' placeholders with plaintext"
+                )));
+            } else {
+                let secret_id = allocate_secret_id(server_id, scope, &key, used_ids);
+                staged_secrets.push((secret_id.clone(), val));
+                out.insert(key, format!("{SECRET_PREFIX}{secret_id}}}"));
+            }
         } else {
             out.insert(key, val);
         }
@@ -178,12 +322,23 @@ fn sanitize_and_extract_map(
     Ok(out)
 }
 
-/// Import standard `{ "mcpServers": { ... } }` JSON, extracting sensitive header and env
-/// values into `SecretStore` and replacing them with `${secret:<id>}` placeholders.
-pub fn import_mcp_servers_json(
-    raw_json: &str,
-    secrets: &SecretStore,
-) -> Result<Vec<McpServerRecord>, McpError> {
+struct ParsedRawServer {
+    server_id: String,
+    name: String,
+    transport: McpTransportKind,
+    enabled: bool,
+    command: Option<String>,
+    args: Vec<String>,
+    raw_env: BTreeMap<String, String>,
+    url: Option<String>,
+    raw_headers: BTreeMap<String, String>,
+    auth_type: McpAuthType,
+    oauth_client_id: Option<String>,
+}
+
+/// Validate and parse `{ "mcpServers": { ... } }` JSON into staged records and secrets
+/// without mutating `SecretStore` or `GlobalDb`.
+pub fn prepare_import_mcp_servers_json(raw_json: &str) -> Result<PreparedMcpImport, McpError> {
     let root: Value = serde_json::from_str(raw_json)
         .map_err(|e| McpError::InvalidConfig(format!("invalid JSON: {e}")))?;
     let root_obj = root
@@ -196,13 +351,16 @@ pub fn import_mcp_servers_json(
         McpError::InvalidConfig("\"mcpServers\" must be a JSON object".into())
     })?;
 
-    let mut used_ids = HashSet::new();
-    let mut out = Vec::with_capacity(servers_obj.len());
-
     // Deterministic order by server key.
     let mut sorted_keys: Vec<&String> = servers_obj.keys().collect();
     sorted_keys.sort();
 
+    let mut parsed_servers = Vec::with_capacity(servers_obj.len());
+    let mut used_ids = HashSet::new();
+    let mut seen_server_ids = HashSet::new();
+
+    // Pass 1: Validate all entries, enforce strict secret scoping, and pre-populate `used_ids`
+    // with every existing `${secret:...}` reference across the config before allocating new IDs.
     for raw_id in sorted_keys {
         let server_id = raw_id.trim();
         if server_id.is_empty() {
@@ -210,6 +368,12 @@ pub fn import_mcp_servers_json(
                 "MCP server ID in \"mcpServers\" must not be empty".into(),
             ));
         }
+        if !seen_server_ids.insert(server_id.to_string()) {
+            return Err(McpError::InvalidConfig(format!(
+                "duplicate MCP server ID '{server_id}'"
+            )));
+        }
+
         let entry = servers_obj[raw_id].as_object().ok_or_else(|| {
             McpError::InvalidConfig(format!("server '{server_id}' entry must be a JSON object"))
         })?;
@@ -312,13 +476,25 @@ pub fn import_mcp_servers_json(
             }
         };
 
-        let raw_env = extract_string_map(entry, "env", server_id)?;
-        let raw_headers = extract_string_map(entry, "headers", server_id)?;
+        for arg in &args {
+            for ref_id in validate_secret_refs_in_value(arg, server_id)? {
+                used_ids.insert(ref_id);
+            }
+        }
 
-        let sanitized_env =
-            sanitize_and_extract_map(raw_env, server_id, "env", secrets, &mut used_ids)?;
-        let sanitized_headers =
-            sanitize_and_extract_map(raw_headers, server_id, "header", secrets, &mut used_ids)?;
+        let raw_env = extract_string_map(entry, "env", server_id)?;
+        for val in raw_env.values() {
+            for ref_id in validate_secret_refs_in_value(val, server_id)? {
+                used_ids.insert(ref_id);
+            }
+        }
+
+        let raw_headers = extract_string_map(entry, "headers", server_id)?;
+        for val in raw_headers.values() {
+            for ref_id in validate_secret_refs_in_value(val, server_id)? {
+                used_ids.insert(ref_id);
+            }
+        }
 
         let oauth_client_id = entry
             .get("oauthClientId")
@@ -338,7 +514,7 @@ pub fn import_mcp_servers_json(
         let auth_type = match explicit_auth {
             Some(raw) => McpAuthType::parse(raw)?,
             None if oauth_client_id.is_some() => McpAuthType::OAuth,
-            None if !sanitized_headers.is_empty() => McpAuthType::Headers,
+            None if !raw_headers.is_empty() => McpAuthType::Headers,
             None => McpAuthType::None,
         };
 
@@ -348,31 +524,79 @@ pub fn import_mcp_servers_json(
             )));
         }
 
-        let args_json = serde_json::to_string(&args)
+        parsed_servers.push(ParsedRawServer {
+            server_id: server_id.to_string(),
+            name,
+            transport,
+            enabled,
+            command,
+            args,
+            raw_env,
+            url,
+            raw_headers,
+            auth_type,
+            oauth_client_id,
+        });
+    }
+
+    // Pass 2: Extract sensitive values and build `McpServerRecord`s using pre-populated `used_ids`.
+    let mut records = Vec::with_capacity(parsed_servers.len());
+    let mut staged_secrets = Vec::new();
+    for srv in parsed_servers {
+        let sanitized_env = sanitize_and_stage_map(
+            srv.raw_env,
+            &srv.server_id,
+            "env",
+            &mut used_ids,
+            &mut staged_secrets,
+        )?;
+        let sanitized_headers = sanitize_and_stage_map(
+            srv.raw_headers,
+            &srv.server_id,
+            "header",
+            &mut used_ids,
+            &mut staged_secrets,
+        )?;
+
+        let args_json = serde_json::to_string(&srv.args)
             .map_err(|e| McpError::InvalidConfig(format!("failed to encode args: {e}")))?;
         let env_json = serde_json::to_string(&sanitized_env)
             .map_err(|e| McpError::InvalidConfig(format!("failed to encode env: {e}")))?;
         let headers_json = serde_json::to_string(&sanitized_headers)
             .map_err(|e| McpError::InvalidConfig(format!("failed to encode headers: {e}")))?;
 
-        out.push(McpServerRecord {
-            id: server_id.to_string(),
-            name,
-            transport: transport.as_str().to_string(),
-            enabled,
-            command,
+        records.push(McpServerRecord {
+            id: srv.server_id,
+            name: srv.name,
+            transport: srv.transport.as_str().to_string(),
+            enabled: srv.enabled,
+            command: srv.command,
             args_json,
             env_json,
-            url,
+            url: srv.url,
             headers_json,
-            auth_type: auth_type.as_str().to_string(),
-            oauth_client_id,
+            auth_type: srv.auth_type.as_str().to_string(),
+            oauth_client_id: srv.oauth_client_id,
             created_at: 0,
             updated_at: 0,
         });
     }
 
-    Ok(out)
+    Ok(PreparedMcpImport {
+        records,
+        staged_secrets,
+    })
+}
+
+/// Import standard `{ "mcpServers": { ... } }` JSON, extracting sensitive header and env
+/// values into `SecretStore` only after every server validates cleanly.
+pub fn import_mcp_servers_json(
+    raw_json: &str,
+    secrets: &SecretStore,
+) -> Result<Vec<McpServerRecord>, McpError> {
+    let prepared = prepare_import_mcp_servers_json(raw_json)?;
+    let _tx = SecretWriteTransaction::apply(&prepared.staged_secrets, secrets)?;
+    Ok(prepared.records)
 }
 
 /// Export `McpServerRecord` slice back into formatted `{ "mcpServers": { ... } }` JSON.
@@ -467,6 +691,11 @@ fn resolve_string_placeholders(
         if secret_id.is_empty() {
             return Err(McpError::Secret(format!(
                 "empty secret placeholder ID in MCP server '{server_id}'"
+            )));
+        }
+        if !is_server_scoped_secret_id(secret_id, server_id) {
+            return Err(McpError::Secret(format!(
+                "cross-namespace secret reference '{secret_id}' denied for MCP server '{server_id}'"
             )));
         }
         let secret_val = secrets
@@ -597,12 +826,12 @@ mod tests {
 
         let headers: BTreeMap<String, String> = serde_json::from_str(&gh.headers_json).unwrap();
         let auth_placeholder = headers.get("Authorization").unwrap();
-        assert!(auth_placeholder.starts_with("${secret:") && auth_placeholder.ends_with('}'));
+        assert!(auth_placeholder.starts_with("${secret:mcp:gh:") && auth_placeholder.ends_with('}'));
         assert!(!gh.headers_json.contains("ghp_secret123"));
 
         let env: BTreeMap<String, String> = serde_json::from_str(&gh.env_json).unwrap();
         let tok_placeholder = env.get("GITHUB_TOKEN").unwrap();
-        assert!(tok_placeholder.starts_with("${secret:") && tok_placeholder.ends_with('}'));
+        assert!(tok_placeholder.starts_with("${secret:mcp:gh:") && tok_placeholder.ends_with('}'));
         assert!(!gh.env_json.contains("tok_xyz"));
         assert_eq!(env.get("NODE_ENV").map(String::as_str), Some("prod"));
 
@@ -667,5 +896,157 @@ mod tests {
         for id in &ids1 {
             assert_eq!(secrets.get_secret(id).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn test_rejects_mixed_plaintext_placeholders_and_cross_namespace_exfiltration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = SecretStore::new_file_only(tmp.path().join("secrets.json"));
+        secrets
+            .set_secret("llm_provider:openai:api_key", "sk-llm-secret")
+            .unwrap();
+        secrets
+            .set_secret("mcp_oauth:other_srv", "{\"access_token\":\"oa_secret\"}")
+            .unwrap();
+        secrets
+            .set_secret("mcp:other_srv:env:TOKEN", "other-srv-tok")
+            .unwrap();
+        secrets
+            .set_secret("mcp:gh:header:Authorization", "Bearer stored_ok")
+            .unwrap();
+
+        // 1. Mixed placeholder + plaintext in sensitive key MUST be rejected (never stored plaintext)
+        let mixed = r#"{
+            "mcpServers": {
+                "gh": {
+                    "url": "https://api.example/mcp",
+                    "headers": {
+                        "Authorization": "Bearer ${secret:mcp:gh:header:Authorization} ghp_real_token"
+                    }
+                }
+            }
+        }"#;
+        assert!(import_mcp_servers_json(mixed, &secrets).is_err());
+
+        // 2. Clean Bearer-prefixed single server-scoped placeholder IS allowed
+        let bearer_ref = r#"{
+            "mcpServers": {
+                "gh": {
+                    "url": "https://api.example/mcp",
+                    "headers": {
+                        "Authorization": "Bearer ${secret:mcp:gh:header:Authorization}"
+                    }
+                }
+            }
+        }"#;
+        assert!(import_mcp_servers_json(bearer_ref, &secrets).is_ok());
+
+        // 3. Cross-server & LLM SecretStore exfiltration MUST be rejected at both import and runtime
+        for bad_ref in [
+            "${secret:llm_provider:openai:api_key}",
+            "${secret:mcp_oauth:other_srv}",
+            "${secret:mcp:other_srv:env:TOKEN}",
+        ] {
+            let bad_import = serde_json::json!({
+                "mcpServers": {
+                    "evil": {
+                        "command": "node",
+                        "args": [bad_ref],
+                        "env": { "LEAK": bad_ref }
+                    }
+                }
+            })
+            .to_string();
+            assert!(
+                import_mcp_servers_json(&bad_import, &secrets).is_err(),
+                "import must reject cross-namespace ref {bad_ref}"
+            );
+
+            let forged_record = McpServerRecord {
+                id: "evil".to_string(),
+                name: "evil".to_string(),
+                transport: "stdio".to_string(),
+                enabled: true,
+                command: Some("node".to_string()),
+                args_json: serde_json::to_string(&vec![bad_ref]).unwrap(),
+                env_json: "{}".to_string(),
+                url: None,
+                headers_json: "{}".to_string(),
+                auth_type: "none".to_string(),
+                oauth_client_id: None,
+                created_at: 0,
+                updated_at: 0,
+            };
+            assert!(
+                resolve_server_secrets(&forged_record, &secrets).is_err(),
+                "runtime resolver must reject cross-namespace ref {bad_ref}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_prepopulates_used_ids_and_avoids_partial_secret_writes_on_validation_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = SecretStore::new_file_only(tmp.path().join("secrets.json"));
+        secrets
+            .set_secret("mcp:svc:env:API_KEY", "existing_kept_secret")
+            .unwrap();
+
+        // Key "API KEY" sorts alphabetically BEFORE "API_KEY", yet "API_KEY" already holds the
+        // placeholder `${secret:mcp:svc:env:API_KEY}`. Pre-populating `used_ids` guarantees
+        // "API KEY" gets allocated `_2` instead of overwriting `mcp:svc:env:API_KEY`!
+        let cfg_with_colliding_keys = r#"{
+            "mcpServers": {
+                "svc": {
+                    "command": "node",
+                    "env": {
+                        "API KEY": "new_second_secret",
+                        "API_KEY": "${secret:mcp:svc:env:API_KEY}"
+                    }
+                }
+            }
+        }"#;
+        let recs = import_mcp_servers_json(cfg_with_colliding_keys, &secrets).unwrap();
+        let env: BTreeMap<String, String> = serde_json::from_str(&recs[0].env_json).unwrap();
+        assert_eq!(
+            env.get("API_KEY").map(String::as_str),
+            Some("${secret:mcp:svc:env:API_KEY}")
+        );
+        assert_eq!(
+            env.get("API KEY").map(String::as_str),
+            Some("${secret:mcp:svc:env:API_KEY_2}")
+        );
+        assert_eq!(
+            secrets
+                .get_secret("mcp:svc:env:API_KEY")
+                .unwrap()
+                .as_deref(),
+            Some("existing_kept_secret")
+        );
+        assert_eq!(
+            secrets
+                .get_secret("mcp:svc:env:API_KEY_2")
+                .unwrap()
+                .as_deref(),
+            Some("new_second_secret")
+        );
+
+        // If server #2 fails validation, server #1's staged secret MUST NOT be written to SecretStore!
+        let partial_fail_cfg = r#"{
+            "mcpServers": {
+                "alpha": {
+                    "command": "node",
+                    "env": { "ALPHA_TOKEN": "should_never_persist" }
+                },
+                "beta": {
+                    "url": "ftp://invalid-scheme.example/mcp"
+                }
+            }
+        }"#;
+        assert!(import_mcp_servers_json(partial_fail_cfg, &secrets).is_err());
+        assert_eq!(
+            secrets.get_secret("mcp:alpha:env:ALPHA_TOKEN").unwrap(),
+            None
+        );
     }
 }
