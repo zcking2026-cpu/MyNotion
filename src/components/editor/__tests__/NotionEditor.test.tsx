@@ -1,5 +1,12 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { Editor } from "@tiptap/core";
+import {
+  act,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import type { Editor, JSONContent } from "@tiptap/core";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
 import { NotionEditor } from "../NotionEditor";
@@ -567,5 +574,574 @@ describe("NotionEditor", () => {
       range: { from: 1, to: 7 },
       mode: "selection",
     });
+  });
+
+  it("test_drag_and_drop_reorders_blocks_without_inserting_position_text", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    render(
+      <NotionEditor
+        notePath="dnd.md"
+        initialRaw={"First block\n\nSecond block\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    const firstPara = await screen.findByText("First block");
+    const firstEl = firstPara.closest("p")!;
+    const secondEl = screen.getByText("Second block").closest("p")!;
+
+    vi.spyOn(secondEl, "getBoundingClientRect").mockReturnValue({
+      top: 100,
+      bottom: 140,
+      left: 0,
+      right: 300,
+      width: 300,
+      height: 40,
+      x: 0,
+      y: 100,
+      toJSON: () => ({}),
+    });
+
+    await act(async () => {
+      fireEvent.mouseMove(firstEl);
+    });
+
+    const dragHandle = await screen.findByRole("button", {
+      name: /Block actions and drag handle/i,
+    });
+
+    const dtStore = new Map<string, string>();
+    const dataTransfer = {
+      effectAllowed: "none",
+      dropEffect: "none",
+      setData: vi.fn((type: string, val: string) => {
+        dtStore.set(type, val);
+      }),
+      getData: vi.fn((type: string) => dtStore.get(type) ?? ""),
+      types: [] as string[],
+    };
+
+    const proseMirrorEl = editorInstance!.view.dom;
+    const proseMirrorBubbleDropSpy = vi.fn();
+    proseMirrorEl.addEventListener("drop", proseMirrorBubbleDropSpy);
+
+    const dragOverEv = createEvent.dragOver(secondEl, { dataTransfer });
+    Object.defineProperty(dragOverEv, "clientY", { value: 135 });
+    const dropEv = createEvent.drop(secondEl, { dataTransfer });
+    Object.defineProperty(dropEv, "clientY", { value: 135 });
+
+    await act(async () => {
+      fireEvent.dragStart(dragHandle, { dataTransfer });
+      fireEvent(secondEl, dragOverEv);
+      fireEvent(secondEl, dropEv);
+      fireEvent.dragEnd(dragHandle);
+    });
+
+    expect(proseMirrorBubbleDropSpy).not.toHaveBeenCalled();
+    expect(dtStore.has("text/plain")).toBe(false);
+    expect(dtStore.has("application/x-mynotion-block")).toBe(true);
+
+    const json = editorInstance!.getJSON() as JSONContent;
+    const texts = (json.content ?? []).map((n) =>
+      (n.content ?? []).map((c) => c.text ?? "").join(""),
+    );
+    expect(texts).toEqual(["Second block", "First block"]);
+
+    const serialized = onContentChange.mock.calls.at(-1)?.[0] as string;
+    expect(serialized).toBe("Second block\n\nFirst block\n");
+  });
+
+  it("test_undo_isolated_across_note_switches_and_external_reloads", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { rerender } = render(
+      <NotionEditor
+        notePath="note-a.md"
+        initialRaw={"Note A initial\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    await act(async () => {
+      editorInstance!.chain().focus("end").insertContent(" edited").run();
+    });
+    expect(onContentChange).toHaveBeenCalledWith("Note A initial edited\n");
+
+    onContentChange.mockClear();
+
+    rerender(
+      <NotionEditor
+        notePath="note-b.md"
+        initialRaw={"Note B clean\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Note B clean")).toBeTruthy();
+    });
+
+    await act(async () => {
+      editorInstance!.commands.undo();
+    });
+
+    expect(screen.getByText("Note B clean")).toBeTruthy();
+    expect(screen.queryByText(/Note A/)).toBeNull();
+    expect(onContentChange).not.toHaveBeenCalled();
+
+    // External reload on Note B must also skip Undo history
+    rerender(
+      <NotionEditor
+        notePath="note-b.md"
+        initialRaw={"Note B disk update\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Note B disk update")).toBeTruthy();
+    });
+
+    await act(async () => {
+      editorInstance!.commands.undo();
+    });
+
+    expect(screen.getByText("Note B disk update")).toBeTruthy();
+    expect(onContentChange).not.toHaveBeenCalled();
+  });
+
+  it("test_inflight_bookmark_fetch_aborted_on_note_switch", async () => {
+    let resolveMeta!: (meta: tauriApi.BookmarkMetadata) => void;
+    const pendingPromise = new Promise<tauriApi.BookmarkMetadata>((resolve) => {
+      resolveMeta = resolve;
+    });
+    vi.spyOn(tauriApi, "fetchBookmarkMetadata").mockReturnValue(pendingPromise);
+
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { rerender } = render(
+      <NotionEditor
+        notePath="bm-a.md"
+        initialRaw=""
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    await act(async () => {
+      editorInstance!.commands.insertBookmark("https://example.com/shared");
+    });
+
+    onContentChange.mockClear();
+
+    const noteBRaw = [
+      "```bookmark",
+      "url: https://example.com/shared",
+      "title: Note B Original Title",
+      "```",
+      "",
+    ].join("\n");
+
+    rerender(
+      <NotionEditor
+        notePath="bm-b.md"
+        initialRaw={noteBRaw}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Note B Original Title")).toBeTruthy();
+    });
+
+    await act(async () => {
+      resolveMeta({
+        url: "https://example.com/shared",
+        title: "Stale Title From Note A",
+        description: "Should not leak",
+        favicon: null,
+        fetched_offline_fallback: false,
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Note B Original Title")).toBeTruthy();
+    expect(screen.queryByText("Stale Title From Note A")).toBeNull();
+    expect(onContentChange).not.toHaveBeenCalled();
+  });
+
+  it("test_insert_image_modal_accepts_relative_vault_path", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    render(
+      <NotionEditor
+        notePath="notes/img.md"
+        initialRaw=""
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    await act(async () => {
+      editorInstance!.chain().focus().insertContent("/image").run();
+    });
+
+    const imgItem = await screen.findByRole("button", { name: /^Image/i });
+    await act(async () => {
+      fireEvent.click(imgItem);
+    });
+
+    const input = await screen.findByLabelText("Image URL or relative path");
+    expect(input.getAttribute("type")).toBe("text");
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "assets/diagram.png" } });
+      fireEvent.submit(input.closest("form")!);
+    });
+
+    const json = editorInstance!.getJSON();
+    const imgNode = (json.content ?? []).find((n) => n.type === "image");
+    expect(imgNode?.attrs?.src).toBe("assets/diagram.png");
+    const serialized = onContentChange.mock.calls.at(-1)?.[0] as string;
+    expect(serialized).toContain("![](assets/diagram.png)");
+  });
+
+  it("test_table_alignment_from_body_cell_persists_in_header_and_markdown", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const initialRaw = [
+      "| Col A | Col B |",
+      "| --- | --- |",
+      "| body 1 | body 2 |",
+      "",
+    ].join("\n");
+
+    render(
+      <NotionEditor
+        notePath="table-align.md"
+        initialRaw={initialRaw}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("body 2")).toBeTruthy();
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // Find position inside "body 2" (row 1, col 1)
+    let body2From = 0;
+    editorInstance!.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text === "body 2") {
+        body2From = pos;
+        return false;
+      }
+      return true;
+    });
+
+    await act(async () => {
+      editorInstance!
+        .chain()
+        .focus()
+        .setTextSelection({ from: body2From, to: body2From + 6 })
+        .run();
+    });
+
+    const alignRightBtn = await screen.findByRole(
+      "button",
+      { name: "Align right" },
+      { timeout: 1500 },
+    );
+
+    await act(async () => {
+      fireEvent.click(alignRightBtn);
+    });
+
+    const serialized = onContentChange.mock.calls.at(-1)?.[0] as string;
+    expect(serialized).toContain("| --- | ---: |");
+
+    const json = editorInstance!.getJSON() as JSONContent;
+    const table = (json.content ?? []).find((n) => n.type === "table");
+    const headerCell = table?.content?.[0]?.content?.[1];
+    const bodyCell = table?.content?.[1]?.content?.[1];
+    expect(headerCell?.attrs?.textAlign).toBe("right");
+    expect(bodyCell?.attrs?.textAlign).toBe("right");
+  });
+
+  it("test_drag_handle_turn_into_preserves_marks_lifts_containers_and_hides_for_atoms", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const initialRaw = [
+      "Hello **bold** [[arch]]",
+      "",
+      "> [!tip]",
+      "> Line 1",
+      ">",
+      "> Line 2",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  A --> B",
+      "```",
+      "",
+    ].join("\n");
+
+    const { container } = render(
+      <NotionEditor
+        notePath="turninto.md"
+        initialRaw={initialRaw}
+        notesCatalog={[{ relPath: "docs/arch.md", title: "Architecture" }]}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("bold")).toBeTruthy();
+      expect(screen.getByText("Line 1")).toBeTruthy();
+    });
+
+    // 1. Paragraph -> Callout preserves bold mark & wikilink
+    const firstPara = screen.getByText("bold").closest("p")!;
+    await act(async () => {
+      fireEvent.mouseMove(firstPara);
+    });
+    await act(async () => {
+      fireEvent.click(
+        await screen.findByRole("button", { name: /Block actions and drag handle/i }),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Turn into/i }));
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Callout" }));
+    });
+
+    const afterCallout = editorInstance!.getJSON() as JSONContent;
+    const firstCallout = afterCallout.content?.[0];
+    expect(firstCallout?.type).toBe("callout");
+    const firstCalloutInline = firstCallout?.content?.[0]?.content ?? [];
+    expect(
+      firstCalloutInline.some(
+        (n) => n.type === "text" && n.marks?.some((m) => m.type === "bold"),
+      ),
+    ).toBe(true);
+    expect(firstCalloutInline.some((n) => n.type === "wikilink")).toBe(true);
+
+    // 2. Multi-para Callout -> Heading 2 lifts children out of container
+    const line1El = screen.getByText("Line 1");
+    await act(async () => {
+      fireEvent.mouseMove(line1El);
+    });
+    await act(async () => {
+      fireEvent.click(
+        await screen.findByRole("button", { name: /Block actions and drag handle/i }),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Turn into/i }));
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Heading 2" }));
+    });
+
+    const afterLift = editorInstance!.getJSON();
+    const topTypes = (afterLift.content ?? []).map((n) => n.type);
+    expect(topTypes).toEqual(["callout", "heading", "heading", "mermaidBlock"]);
+
+    // 3. Atom block (Mermaid) hides "Turn into"
+    const mermaidWrapper = container.querySelector('[data-type="mermaid-block"]')!;
+    await act(async () => {
+      fireEvent.mouseMove(mermaidWrapper);
+    });
+    await act(async () => {
+      fireEvent.click(
+        await screen.findByRole("button", { name: /Block actions and drag handle/i }),
+      );
+    });
+    expect(screen.queryByRole("menuitem", { name: /Turn into/i })).toBeNull();
+  });
+
+  it("test_wikilink_section_resolution_dedup_copy_block_link_and_catalog_refresh", async () => {
+    const onOpenWikilink = vi.fn();
+    const onContentChange = vi.fn();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const initialRaw = [
+      "See [[rust-notes#async-io]] here.",
+      "",
+      "## Notes",
+      "",
+      "## Notes",
+      "",
+    ].join("\n");
+
+    const { container, rerender } = render(
+      <NotionEditor
+        notePath="folder/main-note.md"
+        initialRaw={initialRaw}
+        notesCatalog={[{ relPath: "notes/rust-notes.md", title: "Rust Guide" }]}
+        onContentChange={onContentChange}
+        onOpenWikilink={onOpenWikilink}
+      />,
+    );
+
+    const linkSpan = await screen.findByText("Rust Guide#async-io");
+    expect(linkSpan.getAttribute("data-resolved")).toBe("true");
+    fireEvent.click(linkSpan);
+    expect(onOpenWikilink).toHaveBeenCalledWith("rust-notes#async-io");
+
+    // Dynamic catalog update refreshes existing WikilinkNodeView without mutating doc
+    rerender(
+      <NotionEditor
+        notePath="folder/main-note.md"
+        initialRaw={initialRaw}
+        notesCatalog={[
+          { relPath: "notes/rust-notes.md", title: "Rust Async Handbook" },
+        ]}
+        onContentChange={onContentChange}
+        onOpenWikilink={onOpenWikilink}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Rust Async Handbook#async-io")).toBeTruthy();
+    });
+    expect(onContentChange).not.toHaveBeenCalled();
+
+    // Duplicate headings Copy block link emits deduplicated slug `notes-1`
+    const h2Els = container.querySelectorAll("h2");
+    expect(h2Els).toHaveLength(2);
+    await act(async () => {
+      fireEvent.mouseMove(h2Els[1]);
+    });
+    await act(async () => {
+      fireEvent.click(
+        await screen.findByRole("button", { name: /Block actions and drag handle/i }),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(
+        await screen.findByRole("menuitem", { name: /Copy block link/i }),
+      );
+    });
+    expect(writeTextMock).toHaveBeenCalledWith("[[main-note#notes-1]]");
+  });
+
+  it("test_late_fold_hydration_does_not_clobber_user_toggle_and_menus_reset_on_switch", async () => {
+    let resolveFold!: (ids: string[]) => void;
+    vi.spyOn(tauriApi, "getFoldState").mockImplementation(
+      () =>
+        new Promise<string[]>((resolve) => {
+          resolveFold = resolve;
+        }),
+    );
+    vi.spyOn(tauriApi, "setFoldState").mockResolvedValue(undefined);
+
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { rerender } = render(
+      <NotionEditor
+        notePath="race-a.md"
+        initialRaw={"## Section A\n\nBody A\n\n## Section B\n\nVisible tail\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    const foldBtn = await screen.findByRole("button", {
+      name: /Toggle fold Section A/i,
+    });
+
+    // User folds before getFoldState resolves
+    await act(async () => {
+      fireEvent.click(foldBtn);
+    });
+    expect(screen.getByText("Body A").closest("p")?.classList.contains("hidden")).toBe(
+      true,
+    );
+
+    // Stale getFoldState resolves with [] -> must NOT unfold user's section
+    await act(async () => {
+      resolveFold([]);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Body A").closest("p")?.classList.contains("hidden")).toBe(
+      true,
+    );
+
+    // Open slash menu on Note A, then switch to Note B -> slash menu resets
+    await act(async () => {
+      editorInstance!.chain().focus("end").insertContent(" /call").run();
+    });
+    expect(await screen.findByRole("listbox", { name: "Slash command menu" })).toBeTruthy();
+
+    onContentChange.mockClear();
+    rerender(
+      <NotionEditor
+        notePath="race-b.md"
+        initialRaw={"Note B\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByRole("listbox", { name: "Slash command menu" })).toBeNull();
+    });
+    expect(onContentChange).not.toHaveBeenCalled();
   });
 });

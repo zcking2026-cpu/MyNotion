@@ -1,3 +1,4 @@
+import { EditorState } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
 import "katex/dist/katex.min.css";
 import { FileText, Upload } from "lucide-react";
@@ -13,7 +14,10 @@ import {
   createNotionExtensions,
   HEADING_FOLD_PLUGIN_KEY,
 } from "./extensions";
-import type { WikilinkSuggestionState } from "./extensions/WikilinkNode";
+import type {
+  WikilinkStorage,
+  WikilinkSuggestionState,
+} from "./extensions/WikilinkNode";
 import {
   createSlashCommandExtension,
   SlashMenu,
@@ -137,6 +141,7 @@ export function NotionEditor({
   const lastEmittedRawRef = useRef(initialRaw);
   const loadedNotePathRef = useRef(notePath);
   const isExternalSyncRef = useRef(false);
+  const userToggledFoldForNoteRef = useRef<string | null>(null);
 
   notePathRef.current = notePath;
   notesCatalogRef.current = notesCatalog;
@@ -168,7 +173,7 @@ export function NotionEditor({
 
   const initialDoc = useMemo(
     () => parseMarkdownToTiptap(initialRaw).doc,
-    // Intentionally computed once for initial editor mount; subsequent syncs go through setContent.
+    // Intentionally computed once for initial editor mount; subsequent syncs update view state directly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
@@ -248,6 +253,7 @@ export function NotionEditor({
       },
       getRenderDatabaseBlock: () => renderDatabaseBlockRef.current,
       onFoldChange: (collapsedIds) => {
+        userToggledFoldForNoteRef.current = notePathRef.current;
         void setFoldState(notePathRef.current, collapsedIds);
       },
       onHeadingsChange: (headings) => {
@@ -289,7 +295,16 @@ export function NotionEditor({
     editor.setEditable(!readOnly, false);
   }, [editor, readOnly]);
 
-  // Sync note switches or external reloads without triggering onContentChange.
+  // Refresh live wikilink node views whenever notesCatalog updates.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) {
+      return;
+    }
+    const storage = editor.storage as unknown as { wikilink?: WikilinkStorage };
+    storage.wikilink?.refreshAll();
+  }, [editor, notesCatalog]);
+
+  // Sync note switches (with fresh EditorState/history) or external reloads (addToHistory: false).
   useEffect(() => {
     if (!editor || editor.isDestroyed) {
       return;
@@ -304,16 +319,34 @@ export function NotionEditor({
     originalRawRef.current = initialRaw;
     lastEmittedRawRef.current = initialRaw;
 
+    if (noteChanged) {
+      userToggledFoldForNoteRef.current = null;
+      setSlashState(null);
+      setSlashIndex(0);
+      setWikilinkState(null);
+      setWikilinkIndex(0);
+      setImageModalOpen(false);
+      setImageUrlDraft("");
+    }
+
     isExternalSyncRef.current = true;
     try {
       const parsed = parseMarkdownToTiptap(initialRaw);
-      editor.commands.setContent(parsed.doc, { emitUpdate: false });
+      const nextDoc = editor.schema.nodeFromJSON(parsed.doc);
       if (noteChanged) {
-        editor.view.dispatch(
-          editor.state.tr.setMeta(HEADING_FOLD_PLUGIN_KEY, {
-            setIds: [],
-          }),
-        );
+        // Fresh EditorState resets prosemirror-history and heading fold state atomically.
+        const freshState = EditorState.create({
+          schema: editor.state.schema,
+          doc: nextDoc,
+          plugins: editor.state.plugins,
+        });
+        editor.view.updateState(freshState);
+      } else {
+        const tr = editor.state.tr
+          .replaceWith(0, editor.state.doc.content.size, nextDoc.content)
+          .setMeta("addToHistory", false)
+          .setMeta("preventUpdate", true);
+        editor.view.dispatch(tr);
       }
     } finally {
       isExternalSyncRef.current = false;
@@ -328,7 +361,12 @@ export function NotionEditor({
     let cancelled = false;
     void getFoldState(notePath)
       .then((collapsedIds) => {
-        if (cancelled || editor.isDestroyed) {
+        if (
+          cancelled ||
+          editor.isDestroyed ||
+          notePathRef.current !== notePath ||
+          userToggledFoldForNoteRef.current === notePath
+        ) {
           return;
         }
         editor.view.dispatch(
@@ -363,11 +401,12 @@ export function NotionEditor({
     if (!file || !editor) {
       return;
     }
+    const capturedNotePath = notePathRef.current;
     try {
       const ext = file.name.split(".").pop()?.toLowerCase() || "png";
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const saved = await saveVaultAsset(notePathRef.current, bytes, ext);
-      if (!editor.isDestroyed) {
+      const saved = await saveVaultAsset(capturedNotePath, bytes, ext);
+      if (!editor.isDestroyed && notePathRef.current === capturedNotePath) {
         editor
           .chain()
           .focus()
@@ -393,7 +432,11 @@ export function NotionEditor({
         onTriggerInlineAi={onTriggerInlineAi}
       />
 
-      <BubbleMenuBar editor={editor} onTriggerInlineAi={onTriggerInlineAi} />
+      <BubbleMenuBar
+        editor={editor}
+        notePath={notePath}
+        onTriggerInlineAi={onTriggerInlineAi}
+      />
 
       <EditorContent
         editor={editor}
@@ -420,7 +463,8 @@ export function NotionEditor({
             </h3>
             <form onSubmit={handleInsertImageUrl} className="space-y-2">
               <input
-                type="url"
+                type="text"
+                aria-label="Image URL or relative path"
                 placeholder="Paste image URL or relative path..."
                 value={imageUrlDraft}
                 onChange={(e) => setImageUrlDraft(e.target.value)}

@@ -26,6 +26,23 @@ function stripMdExt(relPath: string): string {
   return norm.toLowerCase().endsWith(".md") ? norm.slice(0, -3) : norm;
 }
 
+export function splitWikilinkTarget(rawTarget: string): {
+  notePart: string;
+  section: string | null;
+} {
+  const trimmed = rawTarget.trim();
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx === -1) {
+    return { notePart: trimmed, section: null };
+  }
+  const notePart = trimmed.slice(0, hashIdx).trim();
+  const sec = trimmed.slice(hashIdx + 1).trim();
+  return {
+    notePart,
+    section: sec.length > 0 ? sec : null,
+  };
+}
+
 export function getNoteStem(relPath: string): string {
   const noExt = stripMdExt(relPath);
   const idx = noExt.lastIndexOf("/");
@@ -36,7 +53,8 @@ export function resolveWikilinkNote(
   target: string,
   catalog: NoteSummary[],
 ): NoteSummary | null {
-  const clean = stripMdExt(target.trim());
+  const { notePart } = splitWikilinkTarget(target);
+  const clean = stripMdExt(notePart);
   if (!clean) {
     return null;
   }
@@ -109,6 +127,11 @@ export interface WikilinkOptions {
   onSuggestionKeyDown?: (event: KeyboardEvent) => boolean;
 }
 
+export interface WikilinkStorage {
+  refreshListeners: Set<() => void>;
+  refreshAll: () => void;
+}
+
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
     wikilink: {
@@ -117,7 +140,7 @@ declare module "@tiptap/core" {
   }
 }
 
-export const WikilinkNode = Node.create<WikilinkOptions>({
+export const WikilinkNode = Node.create<WikilinkOptions, WikilinkStorage>({
   name: "wikilink",
   group: "inline",
   inline: true,
@@ -130,6 +153,18 @@ export const WikilinkNode = Node.create<WikilinkOptions>({
       onOpenWikilink: () => {},
       onSuggestionStateChange: undefined,
       onSuggestionKeyDown: undefined,
+    };
+  },
+
+  addStorage() {
+    const refreshListeners = new Set<() => void>();
+    return {
+      refreshListeners,
+      refreshAll: () => {
+        for (const listener of refreshListeners) {
+          listener();
+        }
+      },
     };
   },
 
@@ -209,6 +244,8 @@ export const WikilinkNode = Node.create<WikilinkOptions>({
   },
 
   addNodeView() {
+    const storage = this.storage;
+
     return ({ node: initialNode }) => {
       let currentNode = initialNode;
 
@@ -226,8 +263,14 @@ export const WikilinkNode = Node.create<WikilinkOptions>({
             ? node.attrs.alias.trim()
             : null;
         const catalog = this.options.getNotesCatalog();
+        const { section } = splitWikilinkTarget(target);
         const matched = resolveWikilinkNote(target, catalog);
-        const label = alias ?? matched?.title ?? target;
+        const resolvedBase = matched
+          ? section
+            ? `${matched.title}#${section}`
+            : matched.title
+          : target;
+        const label = alias ?? resolvedBase;
 
         dom.setAttribute("data-target", target);
         if (alias) {
@@ -237,8 +280,15 @@ export const WikilinkNode = Node.create<WikilinkOptions>({
         }
         dom.dataset.resolved = matched ? "true" : "false";
         dom.textContent = label;
-        dom.title = matched ? `Open note: ${matched.relPath}` : `Open or create: ${target}`;
+        dom.title = matched
+          ? `Open note: ${matched.relPath}${section ? `#${section}` : ""}`
+          : `Open or create: ${target}`;
       };
+
+      const refreshListener = (): void => {
+        renderContent(currentNode);
+      };
+      storage.refreshListeners.add(refreshListener);
 
       const triggerOpen = (e: Event): void => {
         e.preventDefault();
@@ -273,6 +323,9 @@ export const WikilinkNode = Node.create<WikilinkOptions>({
           currentNode = updatedNode;
           renderContent(updatedNode);
           return true;
+        },
+        destroy: () => {
+          storage.refreshListeners.delete(refreshListener);
         },
       };
     };

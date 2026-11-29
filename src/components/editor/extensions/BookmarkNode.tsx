@@ -5,6 +5,10 @@ import { ExternalLink, Globe, RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { fetchBookmarkMetadata } from "../../../lib/tauri";
 
+export interface BookmarkOptions {
+  getNotePath: () => string;
+}
+
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
     bookmark: {
@@ -21,7 +25,12 @@ function getHostnameLabel(rawUrl: string): string {
   }
 }
 
-function BookmarkNodeView({ node, updateAttributes, editor }: ReactNodeViewProps) {
+function BookmarkNodeView({
+  node,
+  updateAttributes,
+  editor,
+  extension,
+}: ReactNodeViewProps) {
   const url = String(node.attrs.url ?? "");
   const title = typeof node.attrs.title === "string" ? node.attrs.title : null;
   const description =
@@ -33,16 +42,22 @@ function BookmarkNodeView({ node, updateAttributes, editor }: ReactNodeViewProps
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [faviconBroken, setFaviconBroken] = useState(false);
 
+  const options = extension.options as BookmarkOptions;
+
   const hydrateUrl = async (targetUrl: string): Promise<void> => {
     const trimmed = targetUrl.trim();
     if (!trimmed) {
       return;
     }
+    const capturedNotePath = options.getNotePath();
     setLoading(true);
     setErrorMsg(null);
     setFaviconBroken(false);
     try {
       const meta = await fetchBookmarkMetadata(trimmed);
+      if (editor.isDestroyed || options.getNotePath() !== capturedNotePath) {
+        return;
+      }
       updateAttributes({
         url: meta.url || trimmed,
         title: meta.title || getHostnameLabel(trimmed),
@@ -50,6 +65,9 @@ function BookmarkNodeView({ node, updateAttributes, editor }: ReactNodeViewProps
         favicon: meta.favicon ?? null,
       });
     } catch (err) {
+      if (editor.isDestroyed || options.getNotePath() !== capturedNotePath) {
+        return;
+      }
       setErrorMsg(err instanceof Error ? err.message : String(err));
       updateAttributes({
         url: trimmed,
@@ -58,7 +76,9 @@ function BookmarkNodeView({ node, updateAttributes, editor }: ReactNodeViewProps
         favicon: null,
       });
     } finally {
-      setLoading(false);
+      if (!editor.isDestroyed && options.getNotePath() === capturedNotePath) {
+        setLoading(false);
+      }
     }
   };
 
@@ -168,11 +188,17 @@ function BookmarkNodeView({ node, updateAttributes, editor }: ReactNodeViewProps
 const STANDALONE_URL_RE = /^https?:\/\/[^\s<>"]+$/i;
 const BOOKMARK_PASTE_KEY = new PluginKey("bookmarkUrlPaste");
 
-export const BookmarkNode = Node.create({
+export const BookmarkNode = Node.create<BookmarkOptions>({
   name: "bookmark",
   group: "block",
   atom: true,
   selectable: true,
+
+  addOptions() {
+    return {
+      getNotePath: () => "untitled.md",
+    };
+  },
 
   addAttributes() {
     return {
@@ -200,6 +226,7 @@ export const BookmarkNode = Node.create({
         (url = "") =>
         ({ commands, editor }) => {
           const trimmed = url.trim();
+          const capturedNotePath = this.options.getNotePath();
           const inserted = commands.insertContent({
             type: this.name,
             attrs: {
@@ -212,7 +239,10 @@ export const BookmarkNode = Node.create({
           if (inserted && trimmed) {
             void fetchBookmarkMetadata(trimmed)
               .then((meta) => {
-                if (editor.isDestroyed) {
+                if (
+                  editor.isDestroyed ||
+                  this.options.getNotePath() !== capturedNotePath
+                ) {
                   return;
                 }
                 const { doc } = editor.state;
@@ -242,6 +272,7 @@ export const BookmarkNode = Node.create({
 
   addProseMirrorPlugins() {
     const nodeType = this.type;
+    const options = this.options;
     return [
       new Plugin({
         key: BOOKMARK_PASTE_KEY,
@@ -261,6 +292,7 @@ export const BookmarkNode = Node.create({
               return false;
             }
             event.preventDefault();
+            const capturedNotePath = options.getNotePath();
             const from = selection.$from.before();
             const to = selection.$from.after();
             const node = nodeType.create({
@@ -272,7 +304,10 @@ export const BookmarkNode = Node.create({
             view.dispatch(state.tr.replaceWith(from, to, node));
             void fetchBookmarkMetadata(plain)
               .then((meta) => {
-                if (this.editor.isDestroyed) {
+                if (
+                  this.editor.isDestroyed ||
+                  options.getNotePath() !== capturedNotePath
+                ) {
                   return;
                 }
                 this.editor.state.doc.descendants((n, pos) => {

@@ -132,7 +132,9 @@ export function createNotionExtensions(
     MathInlineNode,
     MathBlockNode,
     MermaidNode,
-    BookmarkNode,
+    BookmarkNode.configure({
+      getNotePath: opts.getNotePath,
+    }),
     WikilinkNode.configure({
       getNotesCatalog: opts.getNotesCatalog,
       onOpenWikilink: opts.onOpenWikilink,

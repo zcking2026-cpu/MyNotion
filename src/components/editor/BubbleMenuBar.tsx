@@ -1,4 +1,5 @@
 import { isTextSelection, posToDOMRect, type Editor } from "@tiptap/core";
+import { cellAround, CellSelection, TableMap } from "@tiptap/pm/tables";
 import { BubbleMenu } from "@tiptap/react/menus";
 import {
   AlignCenter,
@@ -16,12 +17,13 @@ import {
   Trash2,
   Underline,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { TableTextAlign } from "../../lib/markdown/types";
 import type { InlineAiTrigger } from "./types";
 
 export interface BubbleMenuBarProps {
   editor: Editor | null;
+  notePath: string;
   onTriggerInlineAi?: (ctx: InlineAiTrigger) => void;
 }
 
@@ -45,11 +47,101 @@ const HIGHLIGHT_COLORS = [
   { label: "Purple", value: "#e9d5ff" },
 ];
 
-export function BubbleMenuBar({ editor, onTriggerInlineAi }: BubbleMenuBarProps) {
+function applyTableColumnTextAlign(editor: Editor, align: TableTextAlign): boolean {
+  const { state, view } = editor;
+  const { selection } = state;
+  const $from = selection.$from;
+
+  let tableDepth = -1;
+  for (let d = $from.depth; d > 0; d -= 1) {
+    if ($from.node(d).type.name === "table") {
+      tableDepth = d;
+      break;
+    }
+  }
+  if (tableDepth === -1) {
+    return false;
+  }
+
+  const table = $from.node(tableDepth);
+  const tableStart = $from.start(tableDepth);
+  const map = TableMap.get(table);
+
+  let left = 0;
+  let right = 0;
+  if (selection instanceof CellSelection) {
+    const rect = map.rectBetween(
+      selection.$anchorCell.pos - tableStart,
+      selection.$headCell.pos - tableStart,
+    );
+    left = rect.left;
+    right = rect.right;
+  } else {
+    const $cell = cellAround($from);
+    if (!$cell) {
+      return false;
+    }
+    const rect = map.findCell($cell.pos - tableStart);
+    left = rect.left;
+    right = rect.right;
+  }
+
+  const updatedCellPositions = new Set<number>();
+  const { tr } = state;
+  for (let row = 0; row < map.height; row += 1) {
+    for (let col = left; col < right; col += 1) {
+      const relCellPos = map.map[row * map.width + col];
+      if (updatedCellPositions.has(relCellPos)) {
+        continue;
+      }
+      updatedCellPositions.add(relCellPos);
+      const absPos = tableStart + relCellPos;
+      const cellNode = tr.doc.nodeAt(absPos);
+      if (cellNode) {
+        tr.setNodeMarkup(absPos, undefined, {
+          ...cellNode.attrs,
+          textAlign: align,
+        });
+      }
+    }
+  }
+
+  if (updatedCellPositions.size === 0) {
+    return false;
+  }
+  view.dispatch(tr);
+  return true;
+}
+
+export function BubbleMenuBar({
+  editor,
+  notePath,
+  onTriggerInlineAi,
+}: BubbleMenuBarProps) {
   const [openMenu, setOpenMenu] = useState<
     "turnInto" | "color" | "highlight" | "link" | null
   >(null);
   const [linkDraft, setLinkDraft] = useState("");
+
+  useEffect(() => {
+    setOpenMenu(null);
+    setLinkDraft("");
+  }, [notePath]);
+
+  useEffect(() => {
+    if (!editor) {
+      return;
+    }
+    const handleSelectionUpdate = () => {
+      if (editor.state.selection.empty) {
+        setOpenMenu(null);
+      }
+    };
+    editor.on("selectionUpdate", handleSelectionUpdate);
+    return () => {
+      editor.off("selectionUpdate", handleSelectionUpdate);
+    };
+  }, [editor]);
 
   if (!editor) {
     return null;
@@ -78,6 +170,7 @@ export function BubbleMenuBar({ editor, onTriggerInlineAi }: BubbleMenuBarProps)
   const handleAskAi = () => {
     const { from, to } = editor.state.selection;
     const selectionText = editor.state.doc.textBetween(from, to, "\n");
+    setOpenMenu(null);
     onTriggerInlineAi?.({
       selectionText,
       range: { from, to },
@@ -86,7 +179,8 @@ export function BubbleMenuBar({ editor, onTriggerInlineAi }: BubbleMenuBarProps)
   };
 
   const setTableTextAlign = (align: TableTextAlign) => {
-    editor.chain().focus().setCellAttribute("textAlign", align).run();
+    applyTableColumnTextAlign(editor, align);
+    editor.commands.focus();
   };
 
   const activeTurnIntoLabel = editor.isActive("heading", { level: 1 })
@@ -110,6 +204,9 @@ export function BubbleMenuBar({ editor, onTriggerInlineAi }: BubbleMenuBarProps)
   return (
     <BubbleMenu
       editor={editor}
+      options={{
+        onHide: () => setOpenMenu(null),
+      }}
       getReferencedVirtualElement={() => {
         try {
           const { from, to } = editor.state.selection;

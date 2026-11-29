@@ -1,5 +1,5 @@
 import type { Editor } from "@tiptap/core";
-import type { Node as PMNode } from "@tiptap/pm/model";
+import type { Node as PMNode, Schema } from "@tiptap/pm/model";
 import { NodeSelection } from "@tiptap/pm/state";
 import {
   Copy,
@@ -11,8 +11,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { extractHeadingsWithFold, slugifyHeading } from "./extensions/HeadingFold";
 import { getNoteStem } from "./extensions/WikilinkNode";
-import { slugifyHeading } from "./extensions/HeadingFold";
 import type { InlineAiTrigger } from "./types";
 
 export interface DragHandleMenuProps {
@@ -55,6 +55,62 @@ const TURN_INTO_OPTIONS: { id: TurnIntoTarget; label: string }[] = [
   { id: "toggle", label: "Toggle" },
   { id: "codeBlock", label: "Code Block" },
 ];
+
+const NON_CONVERTIBLE_BLOCK_TYPES = new Set([
+  "image",
+  "mermaidBlock",
+  "mathBlock",
+  "bookmark",
+  "databaseEmbed",
+  "rawBlock",
+  "horizontalRule",
+  "columns",
+  "table",
+]);
+
+function canTurnIntoBlock(node: PMNode): boolean {
+  return !NON_CONVERTIBLE_BLOCK_TYPES.has(node.type.name);
+}
+
+function extractBlocksForTurnInto(node: PMNode, schema: Schema): PMNode[] {
+  const paraType = schema.nodes.paragraph;
+  const name = node.type.name;
+
+  if (name === "callout" || name === "toggle" || name === "blockquote") {
+    const children: PMNode[] = [];
+    node.content.forEach((child) => {
+      children.push(child);
+    });
+    return children.length > 0 ? children : paraType ? [paraType.create()] : [];
+  }
+
+  if (name === "bulletList" || name === "orderedList" || name === "taskList") {
+    const blocks: PMNode[] = [];
+    node.content.forEach((item) => {
+      item.content.forEach((child) => {
+        blocks.push(child);
+      });
+    });
+    return blocks.length > 0 ? blocks : paraType ? [paraType.create()] : [];
+  }
+
+  if (name === "codeBlock") {
+    if (!paraType) {
+      return [];
+    }
+    const text = node.textContent;
+    return [paraType.create(null, text ? schema.text(text) : undefined)];
+  }
+
+  if (name === "paragraph" || name === "heading") {
+    if (!paraType) {
+      return [node];
+    }
+    return [paraType.create(null, node.content)];
+  }
+
+  return [node];
+}
 
 function resolveTopLevelBlockFromTarget(
   editor: Editor,
@@ -101,6 +157,14 @@ export function DragHandleMenu({
   const draggedPosRef = useRef<number | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
+  // Clear transient hover & menu state on note switches.
+  useEffect(() => {
+    setHovered(null);
+    setMenuOpen(false);
+    setShowTurnInto(false);
+    draggedPosRef.current = null;
+  }, [notePath]);
+
   const updateHoveredFromMouse = useCallback(
     (event: MouseEvent) => {
       if (!editor || editor.isDestroyed || !editor.isEditable || menuOpen) {
@@ -136,20 +200,27 @@ export function DragHandleMenu({
       return;
     }
 
-    const handleDragOver = (e: DragEvent) => {
+    const handleDragOverCapture = (e: DragEvent) => {
       if (draggedPosRef.current === null) {
         return;
       }
       e.preventDefault();
+      e.stopPropagation();
       if (e.dataTransfer) {
         e.dataTransfer.dropEffect = "move";
       }
     };
 
-    const handleDrop = (e: DragEvent) => {
+    const handleDropCapture = (e: DragEvent) => {
       const sourcePos = draggedPosRef.current;
+      if (sourcePos === null) {
+        return;
+      }
       draggedPosRef.current = null;
-      if (sourcePos === null || !editor || editor.isDestroyed) {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (editor.isDestroyed) {
         return;
       }
       const targetFound = resolveTopLevelBlockFromTarget(
@@ -159,14 +230,19 @@ export function DragHandleMenu({
       if (!targetFound || targetFound.pos === sourcePos) {
         return;
       }
-      e.preventDefault();
       const sourceNode = editor.state.doc.nodeAt(sourcePos);
       if (!sourceNode) {
         return;
       }
 
       const targetRect = targetFound.element.getBoundingClientRect();
-      const insertAfter = e.clientY > targetRect.top + targetRect.height / 2;
+      const hasCoords =
+        typeof e.clientY === "number" &&
+        Number.isFinite(e.clientY) &&
+        targetRect.height > 0;
+      const insertAfter = hasCoords
+        ? e.clientY > targetRect.top + targetRect.height / 2
+        : sourcePos < targetFound.pos;
       const rawInsertPos = insertAfter
         ? targetFound.pos + targetFound.node.nodeSize
         : targetFound.pos;
@@ -194,14 +270,16 @@ export function DragHandleMenu({
 
     container.addEventListener("mousemove", updateHoveredFromMouse);
     container.addEventListener("mouseleave", handleMouseLeave);
-    container.addEventListener("dragover", handleDragOver);
-    container.addEventListener("drop", handleDrop);
+    container.addEventListener("dragenter", handleDragOverCapture, { capture: true });
+    container.addEventListener("dragover", handleDragOverCapture, { capture: true });
+    container.addEventListener("drop", handleDropCapture, { capture: true });
     document.addEventListener("mousedown", handleOutsideClick);
     return () => {
       container.removeEventListener("mousemove", updateHoveredFromMouse);
       container.removeEventListener("mouseleave", handleMouseLeave);
-      container.removeEventListener("dragover", handleDragOver);
-      container.removeEventListener("drop", handleDrop);
+      container.removeEventListener("dragenter", handleDragOverCapture, { capture: true });
+      container.removeEventListener("dragover", handleDragOverCapture, { capture: true });
+      container.removeEventListener("drop", handleDropCapture, { capture: true });
       document.removeEventListener("mousedown", handleOutsideClick);
     };
   }, [containerRef, editor, updateHoveredFromMouse]);
@@ -238,10 +316,13 @@ export function DragHandleMenu({
 
   const handleCopyBlockLink = async () => {
     const stem = getNoteStem(notePath);
-    const linkText =
-      hovered.node.type.name === "heading"
-        ? `[[${stem}#${slugifyHeading(hovered.node.textContent)}]]`
-        : `[[${stem}]]`;
+    let linkText = `[[${stem}]]`;
+    if (hovered.node.type.name === "heading") {
+      const headings = extractHeadingsWithFold(editor.state.doc, new Set());
+      const match = headings.find((h) => h.pos === hovered.pos);
+      const slug = match?.id ?? slugifyHeading(hovered.node.textContent);
+      linkText = `[[${stem}#${slug}]]`;
+    }
     try {
       await navigator.clipboard?.writeText(linkText);
     } catch {
@@ -263,85 +344,168 @@ export function DragHandleMenu({
   };
 
   const handleTurnInto = (target: TurnIntoTarget) => {
-    const chain = editor.chain().focus().setTextSelection(hovered.pos + 1);
+    const { schema } = editor.state;
+    const node = editor.state.doc.nodeAt(hovered.pos);
+    if (!node || !canTurnIntoBlock(node)) {
+      setMenuOpen(false);
+      setShowTurnInto(false);
+      return;
+    }
+
+    const from = hovered.pos;
+    const to = hovered.pos + node.nodeSize;
+
+    const replaceWithNodes = (replacement: PMNode | PMNode[]) => {
+      const tr = editor.state.tr.replaceWith(from, to, replacement);
+      editor.view.dispatch(tr);
+    };
+
     switch (target) {
       case "paragraph":
-        chain.setParagraph().run();
-        break;
       case "heading1":
-        chain.setHeading({ level: 1 }).run();
-        break;
       case "heading2":
-        chain.setHeading({ level: 2 }).run();
+      case "heading3": {
+        const level =
+          target === "heading1"
+            ? 1
+            : target === "heading2"
+              ? 2
+              : target === "heading3"
+                ? 3
+                : null;
+        const targetType = level ? schema.nodes.heading : schema.nodes.paragraph;
+        const attrs = level ? { level } : undefined;
+        if (!targetType) {
+          break;
+        }
+        if (node.type.name === "paragraph" || node.type.name === "heading") {
+          const tr = editor.state.tr.setNodeMarkup(from, targetType, attrs);
+          editor.view.dispatch(tr);
+        } else {
+          const extracted = extractBlocksForTurnInto(node, schema);
+          const converted = extracted.map((blk) =>
+            blk.type.name === "paragraph" || blk.type.name === "heading"
+              ? targetType.create(attrs, blk.content)
+              : blk.type.name === "codeBlock"
+                ? targetType.create(
+                    attrs,
+                    blk.textContent ? schema.text(blk.textContent) : undefined,
+                  )
+                : blk,
+          );
+          if (converted.length > 0) {
+            replaceWithNodes(converted);
+          }
+        }
         break;
-      case "heading3":
-        chain.setHeading({ level: 3 }).run();
+      }
+      case "codeBlock": {
+        const codeType = schema.nodes.codeBlock;
+        if (!codeType) {
+          break;
+        }
+        const text = node.textContent;
+        replaceWithNodes(
+          codeType.create(
+            { language: null, title: null },
+            text ? schema.text(text) : undefined,
+          ),
+        );
         break;
+      }
       case "bulletList":
-        chain.toggleBulletList().run();
-        break;
       case "orderedList":
-        chain.toggleOrderedList().run();
-        break;
-      case "taskList":
-        chain.toggleTaskList().run();
-        break;
-      case "blockquote":
-        chain.toggleBlockquote().run();
-        break;
-      case "codeBlock":
-        chain.setCodeBlock().run();
-        break;
-      case "callout":
-        editor
-          .chain()
-          .focus()
-          .command(({ tr }) => {
-            const calloutType = editor.state.schema.nodes.callout;
-            const paraType = editor.state.schema.nodes.paragraph;
-            if (!calloutType || !paraType) {
-              return false;
-            }
-            const text = hovered.node.textContent;
-            const inner = text
-              ? paraType.create(null, editor.state.schema.text(text))
-              : paraType.create();
-            tr.replaceWith(
-              hovered.pos,
-              hovered.pos + hovered.node.nodeSize,
-              calloutType.create({ variant: "info", title: null }, inner),
+      case "taskList": {
+        const listType = schema.nodes[target];
+        const itemType =
+          target === "taskList" ? schema.nodes.taskItem : schema.nodes.listItem;
+        const paraType = schema.nodes.paragraph;
+        if (!listType || !itemType || !paraType) {
+          break;
+        }
+
+        const itemAttrs = target === "taskList" ? { checked: false } : undefined;
+        const items: PMNode[] = [];
+        if (
+          node.type.name === "bulletList" ||
+          node.type.name === "orderedList" ||
+          node.type.name === "taskList"
+        ) {
+          node.content.forEach((existingItem) => {
+            const innerChildren: PMNode[] = [];
+            existingItem.content.forEach((child, idx) => {
+              if (idx === 0 && child.type.name !== "paragraph") {
+                innerChildren.push(paraType.create(null, child.content));
+              } else {
+                innerChildren.push(child);
+              }
+            });
+            items.push(
+              itemType.create(
+                target === "taskList"
+                  ? { checked: Boolean(existingItem.attrs?.checked) }
+                  : undefined,
+                innerChildren.length > 0 ? innerChildren : [paraType.create()],
+              ),
             );
-            return true;
-          })
-          .run();
+          });
+        } else {
+          const blocks = extractBlocksForTurnInto(node, schema);
+          for (const blk of blocks) {
+            const firstPara =
+              blk.type.name === "paragraph"
+                ? blk
+                : blk.type.name === "heading"
+                  ? paraType.create(null, blk.content)
+                  : paraType.create(
+                      null,
+                      blk.textContent ? schema.text(blk.textContent) : undefined,
+                    );
+            items.push(itemType.create(itemAttrs, [firstPara]));
+          }
+        }
+        if (items.length > 0) {
+          replaceWithNodes(listType.create(null, items));
+        }
         break;
-      case "toggle":
-        editor
-          .chain()
-          .focus()
-          .command(({ tr }) => {
-            const toggleType = editor.state.schema.nodes.toggle;
-            const paraType = editor.state.schema.nodes.paragraph;
-            if (!toggleType || !paraType) {
-              return false;
-            }
-            const text = hovered.node.textContent;
-            const inner = text
-              ? paraType.create(null, editor.state.schema.text(text))
-              : paraType.create();
-            tr.replaceWith(
-              hovered.pos,
-              hovered.pos + hovered.node.nodeSize,
-              toggleType.create({ summary: "Toggle" }, inner),
-            );
-            return true;
-          })
-          .run();
+      }
+      case "blockquote": {
+        const bqType = schema.nodes.blockquote;
+        if (!bqType) {
+          break;
+        }
+        const blocks = extractBlocksForTurnInto(node, schema);
+        replaceWithNodes(bqType.create(null, blocks));
         break;
+      }
+      case "callout": {
+        const calloutType = schema.nodes.callout;
+        if (!calloutType) {
+          break;
+        }
+        const blocks = extractBlocksForTurnInto(node, schema);
+        replaceWithNodes(
+          calloutType.create({ variant: "info", title: null }, blocks),
+        );
+        break;
+      }
+      case "toggle": {
+        const toggleType = schema.nodes.toggle;
+        if (!toggleType) {
+          break;
+        }
+        const blocks = extractBlocksForTurnInto(node, schema);
+        replaceWithNodes(toggleType.create({ summary: "Toggle" }, blocks));
+        break;
+      }
     }
+
     setMenuOpen(false);
     setShowTurnInto(false);
+    setHovered(null);
   };
+
+  const allowTurnInto = canTurnIntoBlock(hovered.node);
 
   return (
     <div
@@ -368,7 +532,10 @@ export function DragHandleMenu({
         onDragStart={(e) => {
           draggedPosRef.current = hovered.pos;
           e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", String(hovered.pos));
+          e.dataTransfer.setData(
+            "application/x-mynotion-block",
+            String(hovered.pos),
+          );
           try {
             const tr = editor.state.tr.setSelection(
               NodeSelection.create(editor.state.doc, hovered.pos),
@@ -397,35 +564,37 @@ export function DragHandleMenu({
           aria-label="Block actions menu"
           className="absolute top-7 left-0 z-40 w-48 rounded-lg border border-stone-200 bg-white p-1 text-xs shadow-xl"
         >
-          <div className="relative">
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => setShowTurnInto((prev) => !prev)}
-              className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-stone-700 hover:bg-stone-100"
-            >
-              <span className="inline-flex items-center gap-2">
-                <RefreshCw className="h-3.5 w-3.5 text-stone-400" />
-                Turn into
-              </span>
-              <span className="text-[10px] text-stone-400">▸</span>
-            </button>
-            {showTurnInto && (
-              <div className="absolute top-0 left-full ml-1 w-40 rounded-lg border border-stone-200 bg-white p-1 shadow-xl">
-                {TURN_INTO_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="menuitem"
-                    onClick={() => handleTurnInto(opt.id)}
-                    className="flex w-full items-center rounded px-2 py-1 text-left text-stone-700 hover:bg-stone-100"
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          {allowTurnInto && (
+            <div className="relative">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => setShowTurnInto((prev) => !prev)}
+                className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-stone-700 hover:bg-stone-100"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <RefreshCw className="h-3.5 w-3.5 text-stone-400" />
+                  Turn into
+                </span>
+                <span className="text-[10px] text-stone-400">▸</span>
+              </button>
+              {showTurnInto && (
+                <div className="absolute top-0 left-full ml-1 w-40 rounded-lg border border-stone-200 bg-white p-1 shadow-xl">
+                  {TURN_INTO_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleTurnInto(opt.id)}
+                      className="flex w-full items-center rounded px-2 py-1 text-left text-stone-700 hover:bg-stone-100"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           <button
             type="button"
