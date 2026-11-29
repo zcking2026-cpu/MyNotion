@@ -175,4 +175,67 @@ describe("SettingsModal, LlmSettings & aiStore", () => {
       expect(screen.getByRole("tab", { name: "MCP Servers" })).toBeTruthy();
     });
   });
+
+  it("resets form state when cancelling edit or deleting the currently edited last provider", async () => {
+    const soleProvider: tauriApi.LlmProviderConfig = {
+      id: "p-sole",
+      name: "OpenAI Sole",
+      kind: "openai_compatible",
+      base_url: "https://api.openai.com/v1",
+      model_id: "gpt-4o",
+      context_window: 128000,
+      temperature: 0.2,
+      has_api_key: true,
+      is_default: true,
+      created_at: 1000,
+      updated_at: 1000,
+    };
+
+    let currentList = [soleProvider];
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listLlmProviders").mockImplementation(
+      async () => currentList,
+    );
+    vi.spyOn(tauriApi, "deleteLlmProvider").mockImplementation(async (id) => {
+      currentList = currentList.filter((p) => p.id !== id);
+    });
+
+    render(<SettingsModal open={true} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Edit OpenAI Sole" })).toBeTruthy();
+    });
+
+    // 1. Edit, type a secret in API Key, and click Cancel -> form state & apiKey are scrubbed
+    fireEvent.click(screen.getByRole("button", { name: "Edit OpenAI Sole" }));
+    const apiKeyInput = screen.getByLabelText("API Key") as HTMLInputElement;
+    fireEvent.change(apiKeyInput, { target: { value: "sk-temporary-typed" } });
+    expect(apiKeyInput.value).toBe("sk-temporary-typed");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Cancel" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /Add Provider/i }));
+    expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("Profile Name") as HTMLInputElement).value).toBe("");
+    expect(screen.getByText("New Provider Profile")).toBeTruthy();
+
+    // 2. Edit the sole remaining provider, then delete it -> auto-shown empty form is clean (not stale edit)
+    fireEvent.click(screen.getByRole("button", { name: "Edit OpenAI Sole" }));
+    expect(screen.getByText("Edit Provider Profile")).toBeTruthy();
+    expect(screen.getByText("Clear stored API key")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Delete OpenAI Sole" }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("New Provider Profile")).toBeTruthy();
+    });
+    expect(screen.queryByText("Edit Provider Profile")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Update Provider" })).toBeNull();
+    expect(screen.queryByText("Clear stored API key")).toBeNull();
+    expect(screen.getByText("Quick Presets")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save Provider" })).toBeTruthy();
+    expect((screen.getByLabelText("Profile Name") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
+  });
 });

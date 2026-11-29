@@ -1,6 +1,7 @@
 use crate::index::LlmProviderRecord;
 use crate::llm::types::{
-    extract_http_error_message, LlmChatRequest, LlmError, LlmMessageRole, LlmStreamEvent,
+    extract_http_error_message, extract_stream_error_message, LlmChatRequest, LlmError,
+    LlmMessageRole, LlmStreamEvent,
 };
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -425,11 +426,17 @@ where
             "error" => {
                 let message = payload
                     .get("error")
-                    .and_then(|e| e.get("message").or(Some(e)))
-                    .and_then(Value::as_str)
-                    .or_else(|| payload.get("message").and_then(Value::as_str))
-                    .unwrap_or("Anthropic stream error")
-                    .to_string();
+                    .filter(|v| !v.is_null())
+                    .map(extract_stream_error_message)
+                    .or_else(|| {
+                        payload
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "Anthropic stream error".to_string());
                 emit(LlmStreamEvent::Error { message });
                 return Ok(());
             }

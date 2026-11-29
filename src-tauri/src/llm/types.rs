@@ -205,3 +205,23 @@ pub fn extract_http_error_message(status: reqwest::StatusCode, body: &str) -> St
         format!("HTTP {}: {}", status.as_u16(), preview)
     }
 }
+
+/// Extract a descriptive error message from a non-null JSON stream error payload.
+pub fn extract_stream_error_message(err_val: &serde_json::Value) -> String {
+    if let Some(msg) = err_val
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return msg.to_string();
+    }
+    if let Some(raw) = err_val
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return raw.to_string();
+    }
+    err_val.to_string()
+}

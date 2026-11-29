@@ -20,21 +20,49 @@ pub fn provider_secret_key(provider_id: &str) -> String {
     format!("llm_provider:{provider_id}:api_key")
 }
 
+struct RegisteredStream {
+    generation: u64,
+    token: CancellationToken,
+}
+
+#[derive(Default)]
+struct StreamRegistryState {
+    next_generation: u64,
+    streams: HashMap<String, RegisteredStream>,
+}
+
 /// Registry of active streaming chat requests supporting cooperative cancellation.
 #[derive(Clone, Default)]
 pub struct StreamRegistry {
-    tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    inner: Arc<Mutex<StreamRegistryState>>,
 }
 
 impl StreamRegistry {
-    pub fn register(&self, stream_id: String, token: CancellationToken) {
-        let mut guard = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
-        guard.insert(stream_id, token);
+    /// Register a cancellation token under `stream_id`, returning its unique generation ID.
+    /// Any existing active stream under the same `stream_id` is cancelled first so it cannot
+    /// be orphaned or mis-attributed.
+    pub fn register(&self, stream_id: String, token: CancellationToken) -> u64 {
+        let (generation, prev) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.next_generation = guard.next_generation.wrapping_add(1);
+            let generation = guard.next_generation;
+            let prev = guard
+                .streams
+                .insert(stream_id, RegisteredStream { generation, token });
+            (generation, prev)
+        };
+        if let Some(old) = prev {
+            old.token.cancel();
+        }
+        generation
     }
 
     pub fn cancel(&self, stream_id: &str) -> bool {
-        let guard = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(tok) = guard.get(stream_id) {
+        let token = {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.streams.get(stream_id).map(|entry| entry.token.clone())
+        };
+        if let Some(tok) = token {
             tok.cancel();
             true
         } else {
@@ -42,15 +70,28 @@ impl StreamRegistry {
         }
     }
 
-    pub fn remove(&self, stream_id: &str) {
-        let mut guard = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
-        guard.remove(stream_id);
+    /// Remove `stream_id` only if its stored generation matches `generation`.
+    pub fn remove(&self, stream_id: &str, generation: u64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let matches = guard
+            .streams
+            .get(stream_id)
+            .is_some_and(|entry| entry.generation == generation);
+        if matches {
+            guard.streams.remove(stream_id);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn cancel_all(&self) {
-        let mut guard = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
-        for (_, tok) in guard.drain() {
-            tok.cancel();
+        let drained: Vec<RegisteredStream> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.streams.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in drained {
+            entry.token.cancel();
         }
     }
 }
@@ -400,7 +441,7 @@ pub fn llm_stream_chat_impl(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let cancel = CancellationToken::new();
-    registry.register(stream_id.clone(), cancel.clone());
+    let generation = registry.register(stream_id.clone(), cancel.clone());
 
     let registry_clone = registry.clone();
     let stream_id_clone = stream_id.clone();
@@ -431,7 +472,7 @@ pub fn llm_stream_chat_impl(
                 message: err.to_string(),
             });
         }
-        registry_clone.remove(&stream_id_clone);
+        registry_clone.remove(&stream_id_clone, generation);
     });
 
     Ok(stream_id)
@@ -1067,5 +1108,128 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_openai_sse_ignores_null_error_and_serializes_object_error() {
+        // 1. `"error": null` in normal gateway chunks must not abort the stream.
+        let null_err_chunks = vec![
+            "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n"
+                .to_string(),
+            "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\n"
+                .to_string(),
+            "data: [DONE]\n\n".to_string(),
+        ];
+        let (port_ok, handle_ok) = spawn_sse_server(null_err_chunks, false).await;
+        let client = reqwest::Client::new();
+        let provider_ok = make_provider(
+            LlmProviderKind::OpenaiCompatible,
+            format!("http://127.0.0.1:{port_ok}/v1"),
+            "gpt-4o",
+        );
+        let req = LlmChatRequest {
+            provider_id: provider_ok.id.clone(),
+            stream_id: None,
+            system: None,
+            messages: vec![LlmMessage {
+                role: LlmMessageRole::User,
+                content: "Hi".to_string(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+                is_error: None,
+            }],
+            tools: vec![],
+            max_tokens: None,
+            temperature: None,
+        };
+
+        let mut events_ok = Vec::new();
+        openai::stream_chat(
+            &client,
+            &provider_ok,
+            Some("sk-test"),
+            &req,
+            CancellationToken::new(),
+            |ev| events_ok.push(ev),
+        )
+        .await
+        .unwrap();
+        handle_ok.abort();
+
+        assert_eq!(
+            events_ok,
+            vec![
+                LlmStreamEvent::TextDelta {
+                    text: "Hello ".to_string()
+                },
+                LlmStreamEvent::TextDelta {
+                    text: "there".to_string()
+                },
+                LlmStreamEvent::Done {
+                    stop_reason: "stop".to_string()
+                },
+            ]
+        );
+
+        // 2. Object error without `.message` is serialized instead of replaced with a generic string.
+        let obj_err_chunks = vec![
+            "data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"type\":\"tokens\"}}\n\n"
+                .to_string(),
+        ];
+        let (port_err, handle_err) = spawn_sse_server(obj_err_chunks, false).await;
+        let provider_err = make_provider(
+            LlmProviderKind::OpenaiCompatible,
+            format!("http://127.0.0.1:{port_err}/v1"),
+            "gpt-4o",
+        );
+        let mut events_err = Vec::new();
+        openai::stream_chat(
+            &client,
+            &provider_err,
+            Some("sk-test"),
+            &req,
+            CancellationToken::new(),
+            |ev| events_err.push(ev),
+        )
+        .await
+        .unwrap();
+        handle_err.abort();
+
+        assert_eq!(events_err.len(), 1);
+        match &events_err[0] {
+            LlmStreamEvent::Error { message } => {
+                assert!(
+                    message.contains("rate_limit_exceeded"),
+                    "expected serialized error object, got: {message}"
+                );
+            }
+            other => panic!("expected Error event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_stream_registry_duplicate_id_cancels_prior_and_guards_removal() {
+        let registry = StreamRegistry::default();
+        let token1 = CancellationToken::new();
+        let token2 = CancellationToken::new();
+
+        let gen1 = registry.register("dup-stream".to_string(), token1.clone());
+        assert!(!token1.is_cancelled());
+
+        // Re-registering the same custom stream_id cancels the superseded stream immediately.
+        let gen2 = registry.register("dup-stream".to_string(), token2.clone());
+        assert_ne!(gen1, gen2);
+        assert!(token1.is_cancelled());
+        assert!(!token2.is_cancelled());
+
+        // Exiting first stream with stale generation MUST NOT remove the active second stream.
+        assert!(!registry.remove("dup-stream", gen1));
+        assert!(llm_abort_stream_impl(&registry, "dup-stream"));
+        assert!(token2.is_cancelled());
+
+        // Matching generation removes cleanly.
+        assert!(registry.remove("dup-stream", gen2));
+        assert!(!llm_abort_stream_impl(&registry, "dup-stream"));
     }
 }

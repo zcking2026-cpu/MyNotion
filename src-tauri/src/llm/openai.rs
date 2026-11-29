@@ -1,6 +1,7 @@
 use crate::index::LlmProviderRecord;
 use crate::llm::types::{
-    extract_http_error_message, LlmChatRequest, LlmError, LlmMessageRole, LlmStreamEvent,
+    extract_http_error_message, extract_stream_error_message, LlmChatRequest, LlmError,
+    LlmMessageRole, LlmStreamEvent,
 };
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -272,13 +273,8 @@ where
         let payload: Value = serde_json::from_str(data)
             .map_err(|err| LlmError::StreamParse(format!("invalid OpenAI SSE JSON: {err}")))?;
 
-        if let Some(err_val) = payload.get("error") {
-            let message = err_val
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| err_val.as_str())
-                .unwrap_or("upstream stream error")
-                .to_string();
+        if let Some(err_val) = payload.get("error").filter(|v| !v.is_null()) {
+            let message = extract_stream_error_message(err_val);
             emit(LlmStreamEvent::Error { message });
             return Ok(());
         }

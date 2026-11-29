@@ -178,7 +178,24 @@ export function LlmSettings() {
     void loadProviders();
   }, [loadProviders]);
 
+  useEffect(() => {
+    if (
+      form.editingId &&
+      !providers.some((provider) => provider.id === form.editingId)
+    ) {
+      setForm(emptyForm(providers.length === 0));
+      setFormOpen(false);
+    }
+  }, [form.editingId, providers]);
+
   const showForm = formOpen || (!isLoadingProviders && providers.length === 0);
+
+  const closeForm = (nextIsDefault = false) => {
+    setFormOpen(false);
+    setForm(emptyForm(nextIsDefault));
+    setLocalError(null);
+    clearProviderError();
+  };
 
   const applyPreset = (preset: ProviderPreset) => {
     setLocalError(null);
@@ -262,7 +279,7 @@ export function LlmSettings() {
         clear_api_key: form.clearStoredKey,
         is_default: form.isDefault || providers.length === 0,
       });
-      setFormOpen(false);
+      closeForm(false);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
     }
@@ -437,10 +454,16 @@ export function LlmSettings() {
                         type="button"
                         aria-label={`Delete ${provider.name}`}
                         onClick={() => {
-                          if (formOpen && form.editingId === provider.id) {
-                            setFormOpen(false);
-                          }
-                          void deleteProvider(provider.id);
+                          const wasEditingDeleted =
+                            form.editingId === provider.id;
+                          const willBeEmpty = providers.length <= 1;
+                          void deleteProvider(provider.id)
+                            .then(() => {
+                              if (wasEditingDeleted) {
+                                closeForm(willBeEmpty);
+                              }
+                            })
+                            .catch(() => {});
                         }}
                         className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-[var(--mn-muted)] hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
                       >
@@ -491,7 +514,7 @@ export function LlmSettings() {
             {providers.length > 0 && (
               <button
                 type="button"
-                onClick={() => setFormOpen(false)}
+                onClick={() => closeForm(false)}
                 className="text-xs text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
               >
                 Cancel
@@ -664,7 +687,7 @@ export function LlmSettings() {
               {providers.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setFormOpen(false)}
+                  onClick={() => closeForm(false)}
                   className="rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs hover:bg-[var(--mn-hover)]"
                 >
                   Cancel
