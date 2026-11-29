@@ -1,0 +1,455 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as tauriApi from "../../tauri";
+import { runAgentTurn } from "../agentLoop";
+import type { ToolDefinition, VaultToolDefinition, VaultToolResult } from "../types";
+
+const SEARCH_TOOL_DEF: VaultToolDefinition = {
+  name: "search_notes",
+  description: "Search notes in the vault",
+  parameters: {
+    type: "object",
+    properties: { query: { type: "string" } },
+  },
+  mutating: false,
+  default_policy: "always_allow",
+};
+
+const EDIT_TOOL_DEF: VaultToolDefinition = {
+  name: "edit_note",
+  description: "Edit a note in the vault",
+  parameters: {
+    type: "object",
+    properties: {
+      rel_path: { type: "string" },
+      old_text: { type: "string" },
+      new_text: { type: "string" },
+    },
+    required: ["rel_path"],
+  },
+  mutating: true,
+  default_policy: "ask",
+};
+
+describe("agentLoop state machine", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("test_readonly_tool_auto_executes_and_loops_to_final_answer", async () => {
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([SEARCH_TOOL_DEF]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("always_allow");
+
+    const execSpy = vi
+      .spyOn(tauriApi, "executeVaultTool")
+      .mockResolvedValue({
+        tool_name: "search_notes",
+        mutating: false,
+        preview_only: false,
+        applied: false,
+        summary: "Found 1 matching note(s)",
+        data: { hits: [{ rel_path: "rust.md", title: "Rust Guide" }], count: 1 },
+        diffs: [],
+        snapshot_id: null,
+        affected_paths: [],
+      });
+
+    let turnCount = 0;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        turnCount += 1;
+        if (turnCount === 1) {
+          queueMicrotask(() => {
+            onEvent({ type: "tool_call_start", id: "call-1", name: "search_notes" });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "call-1",
+              args_delta: '{"query":"rust"}',
+            });
+            onEvent({ type: "tool_call_end", id: "call-1" });
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          });
+          return "stream-turn-1";
+        }
+        expect(req.messages.some((m) => m.role === "tool" && m.tool_call_id === "call-1")).toBe(
+          true,
+        );
+        queueMicrotask(() => {
+          onEvent({
+            type: "text_delta",
+            text: "Found your note at [[rust.md]].",
+          });
+          onEvent({ type: "done", stop_reason: "stop" });
+        });
+        return "stream-turn-2";
+      });
+
+    const requestApproval = vi.fn();
+    const completedMessages: string[] = [];
+    const persistedToolResults: string[] = [];
+
+    const outcome = await runAgentTurn({
+      sessionId: "sess-1",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "Find my rust notes" }],
+      requestApproval,
+      onAssistantMessageComplete: (msg) => {
+        if (msg.text) {
+          completedMessages.push(msg.text);
+        }
+      },
+      onToolResult: (_msg, tc) => {
+        persistedToolResults.push(`${tc.name}:${tc.status}`);
+      },
+    });
+
+    expect(outcome.status).toBe("completed");
+    expect(outcome.toolTurns).toBe(1);
+    expect(requestApproval).not.toHaveBeenCalled();
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    expect(execSpy).toHaveBeenCalledWith("search_notes", { query: "rust" }, false);
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(persistedToolResults).toEqual(["search_notes:applied"]);
+    expect(completedMessages.at(-1)).toBe("Found your note at [[rust.md]].");
+  });
+
+  it("test_mutating_tool_pauses_for_approval_and_handles_reject_and_approve", async () => {
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([EDIT_TOOL_DEF]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("ask");
+    const setPolicySpy = vi.spyOn(tauriApi, "setToolApprovalPolicy").mockResolvedValue();
+
+    const previewResult: VaultToolResult = {
+      tool_name: "edit_note",
+      mutating: true,
+      preview_only: true,
+      applied: false,
+      summary: "Preview edit to 'notes/target.md'",
+      data: { rel_path: "notes/target.md" },
+      diffs: [
+        {
+          rel_path: "notes/target.md",
+          previous_rel_path: null,
+          kind: "edit",
+          unified_diff:
+            "--- a/notes/target.md\n+++ b/notes/target.md\n@@ -1,1 +1,1 @@\n-old line\n+new line\n",
+          additions: 1,
+          deletions: 1,
+        },
+      ],
+      snapshot_id: null,
+      affected_paths: ["notes/target.md"],
+    };
+
+    const appliedResult: VaultToolResult = {
+      ...previewResult,
+      preview_only: false,
+      applied: true,
+      summary: "Updated 'notes/target.md'",
+      snapshot_id: "snap-edit-42",
+    };
+
+    const execSpy = vi
+      .spyOn(tauriApi, "executeVaultTool")
+      .mockImplementation(async (_name, _args, previewOnly) =>
+        previewOnly ? previewResult : appliedResult,
+      );
+
+    // Part 1: Rejection path — feeds rejection back to LLM without writing disk
+    let rejectTurn = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      rejectTurn += 1;
+      if (rejectTurn === 1) {
+        queueMicrotask(() => {
+          onEvent({ type: "tool_call_start", id: "call-edit-1", name: "edit_note" });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "call-edit-1",
+            args_delta: JSON.stringify({
+              rel_path: "notes/target.md",
+              old_text: "old line",
+              new_text: "new line",
+            }),
+          });
+          onEvent({ type: "tool_call_end", id: "call-edit-1" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "s-rej-1";
+      }
+      const toolMsg = req.messages.find(
+        (m) => m.role === "tool" && m.tool_call_id === "call-edit-1",
+      );
+      expect(toolMsg?.is_error).toBe(true);
+      expect(toolMsg?.content).toContain("Do not modify this note");
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Okay, I cancelled the edit." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "s-rej-2";
+    });
+
+    const statusesOnReject: string[] = [];
+    let releaseApproval: ((d: { action: "reject"; reason: string }) => void) | null = null;
+    const rejectResult = await (async () => {
+      const turnPromise = runAgentTurn({
+        sessionId: "sess-rej",
+        providerId: "prov-1",
+        history: [{ role: "user", content: "Update target.md" }],
+        onStatusChange: (s) => statusesOnReject.push(s),
+        requestApproval: (req) => {
+          expect(req.diffs).toHaveLength(1);
+          expect(req.diffs[0].unified_diff).toContain("-old line");
+          expect(req.diffs[0].unified_diff).toContain("+new line");
+          return new Promise((resolve) => {
+            releaseApproval = resolve;
+          });
+        },
+      });
+
+      await vi.waitFor(() => {
+        expect(statusesOnReject).toContain("awaiting_approval");
+        expect(releaseApproval).not.toBeNull();
+      });
+      releaseApproval!({ action: "reject", reason: "Do not modify this note" });
+      return turnPromise;
+    })();
+
+    expect(rejectResult.status).toBe("completed");
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    expect(execSpy).toHaveBeenCalledWith("edit_note", expect.any(Object), true);
+
+    // Part 2: Approval path (Always Allow) — writes disk, sets policy, attaches snapshotId
+    execSpy.mockClear();
+    let approveTurn = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      approveTurn += 1;
+      if (approveTurn === 1) {
+        queueMicrotask(() => {
+          onEvent({ type: "tool_call_start", id: "call-edit-2", name: "edit_note" });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "call-edit-2",
+            args_delta: JSON.stringify({
+              rel_path: "notes/target.md",
+              old_text: "old line",
+              new_text: "new line",
+            }),
+          });
+          onEvent({ type: "tool_call_end", id: "call-edit-2" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "s-app-1";
+      }
+      const toolMsg = req.messages.find(
+        (m) => m.role === "tool" && m.tool_call_id === "call-edit-2",
+      );
+      expect(toolMsg?.is_error).toBe(false);
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Updated [[notes/target.md]]." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "s-app-2";
+    });
+
+    const recordedSnapshots: Array<string | null | undefined> = [];
+    const syncSpy = vi.fn().mockResolvedValue(undefined);
+    const approveResult = await runAgentTurn({
+      sessionId: "sess-app",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "Update target.md" }],
+      requestApproval: async () => ({ action: "always_allow" }),
+      syncAfterMutation: syncSpy,
+      onToolResult: (_msg, tc) => {
+        recordedSnapshots.push(tc.snapshotId);
+      },
+    });
+
+    expect(approveResult.status).toBe("completed");
+    expect(setPolicySpy).toHaveBeenCalledWith("edit_note", "always_allow");
+    expect(execSpy).toHaveBeenCalledTimes(2);
+    expect(execSpy.mock.calls[0]?.[2]).toBe(true);
+    expect(execSpy.mock.calls[1]?.[2]).toBe(false);
+    expect(recordedSnapshots).toEqual(["snap-edit-42"]);
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("test_agent_enforces_15_step_cap_and_supports_abort", async () => {
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([SEARCH_TOOL_DEF]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("always_allow");
+
+    const execSpy = vi
+      .spyOn(tauriApi, "executeVaultTool")
+      .mockResolvedValue({
+        tool_name: "search_notes",
+        mutating: false,
+        preview_only: false,
+        applied: false,
+        summary: "Found 0 matching note(s)",
+        data: { hits: [], count: 0 },
+        diffs: [],
+        snapshot_id: null,
+        affected_paths: [],
+      });
+
+    let endlessCount = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      endlessCount += 1;
+      const callId = `loop-${endlessCount}`;
+      queueMicrotask(() => {
+        onEvent({ type: "tool_call_start", id: callId, name: "search_notes" });
+        onEvent({
+          type: "tool_call_args_delta",
+          id: callId,
+          args_delta: '{"query":"loop"}',
+        });
+        onEvent({ type: "tool_call_end", id: callId });
+        onEvent({ type: "done", stop_reason: "tool_calls" });
+      });
+      return `stream-loop-${endlessCount}`;
+    });
+
+    const notices: string[] = [];
+    const capOutcome = await runAgentTurn({
+      sessionId: "sess-cap",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "Search endlessly" }],
+      requestApproval: vi.fn(),
+      onAssistantMessageComplete: (msg) => {
+        if (msg.notice) {
+          notices.push(msg.notice);
+        }
+      },
+    });
+
+    expect(capOutcome.status).toBe("step_cap");
+    expect(capOutcome.toolTurns).toBe(15);
+    expect(execSpy).toHaveBeenCalledTimes(15);
+    expect(capOutcome.notice).toMatch(/15/);
+    expect(notices.some((n) => /15/.test(n))).toBe(true);
+
+    // Part 2: abort() halts an active hung stream immediately
+    const abortSpy = vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Partial streaming output..." });
+        // Intentionally never emits "done" to verify abort() halts immediately
+      });
+      return "hung-stream-1";
+    });
+
+    const controller = new AbortController();
+    const partials: string[] = [];
+    const turnPromise = runAgentTurn({
+      sessionId: "sess-abort",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "Stream forever" }],
+      signal: controller.signal,
+      requestApproval: vi.fn(),
+      onAssistantMessageUpdate: (msg) => {
+        partials.push(msg.text);
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(partials).toContain("Partial streaming output...");
+    });
+
+    controller.abort();
+    const abortOutcome = await turnPromise;
+
+    expect(abortOutcome.status).toBe("aborted");
+    expect(abortSpy).toHaveBeenCalledWith("hung-stream-1");
+  });
+
+  it("supports pluggable externalTools and executeExternalTool with ask/disabled policies", async () => {
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockImplementation(async (toolId) => {
+      if (toolId === "mcp__gh__blocked") {
+        return "disabled";
+      }
+      return "ask";
+    });
+
+    const mcpTools: ToolDefinition[] = [
+      {
+        name: "mcp__gh__create_issue",
+        description: "Create a GitHub issue",
+        parameters: {
+          type: "object",
+          properties: { title: { type: "string" } },
+          required: ["title"],
+        },
+        mutating: true,
+        default_policy: "ask",
+        source: "mcp",
+        serverId: "gh",
+        serverName: "GitHub",
+      },
+      {
+        name: "mcp__gh__blocked",
+        description: "Blocked MCP tool",
+        parameters: { type: "object", properties: {} },
+        source: "mcp",
+      },
+    ];
+
+    let step = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      step += 1;
+      if (step === 1) {
+        queueMicrotask(() => {
+          onEvent({ type: "tool_call_start", id: "mcp-1", name: "mcp__gh__blocked" });
+          onEvent({ type: "tool_call_args_delta", id: "mcp-1", args_delta: "{}" });
+          onEvent({ type: "tool_call_end", id: "mcp-1" });
+          onEvent({ type: "tool_call_start", id: "mcp-2", name: "mcp__gh__create_issue" });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "mcp-2",
+            args_delta: '{"title":"Bug"}',
+          });
+          onEvent({ type: "tool_call_end", id: "mcp-2" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "mcp-s1";
+      }
+      const blockedToolMsg = req.messages.find((m) => m.tool_call_id === "mcp-1");
+      const okToolMsg = req.messages.find((m) => m.tool_call_id === "mcp-2");
+      expect(blockedToolMsg?.is_error).toBe(true);
+      expect(blockedToolMsg?.content.toLowerCase()).toContain("disabled");
+      expect(okToolMsg?.is_error).toBe(false);
+      expect(okToolMsg?.content).toContain("issue #99");
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Created issue #99." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "mcp-s2";
+    });
+
+    const executeExternalTool = vi.fn().mockResolvedValue({
+      content: "Created issue #99",
+      isError: false,
+    });
+    const requestApproval = vi.fn().mockResolvedValue({ action: "approve" });
+
+    const res = await runAgentTurn({
+      sessionId: "sess-mcp",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "File bug" }],
+      externalTools: mcpTools,
+      executeExternalTool,
+      requestApproval,
+    });
+
+    expect(res.status).toBe("completed");
+    expect(requestApproval).toHaveBeenCalledTimes(1);
+    expect(requestApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolName: "mcp__gh__create_issue",
+        source: "mcp",
+        args: { title: "Bug" },
+      }),
+    );
+    expect(executeExternalTool).toHaveBeenCalledWith("mcp__gh__create_issue", {
+      title: "Bug",
+    });
+  });
+});

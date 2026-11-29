@@ -79,9 +79,9 @@ pub mod commands {
     };
     use crate::app_paths::{sha256_hex, AppPaths};
     use crate::index::{
-        ApprovalPolicy, BacklinkHit, DatabaseQuery, DatabaseRow, DatabaseViewSchema,
-        LlmProviderRecord, RecentVault, SearchHit, SearchQuery, TaskFilter, TaskItem,
-        ToolApprovalRecord, VaultDb,
+        ApprovalPolicy, BacklinkHit, ChatMessageRecord, ChatSessionRecord, DatabaseQuery,
+        DatabaseRow, DatabaseViewSchema, LlmProviderRecord, RecentVault, SearchHit, SearchQuery,
+        TaskFilter, TaskItem, ToolApprovalRecord, VaultDb,
     };
     use crate::llm::{
         delete_llm_provider_impl, list_llm_providers_impl, llm_abort_stream_impl,
@@ -520,6 +520,99 @@ pub mod commands {
             .map_err(|err| err.to_string())
     }
 
+    /// List persisted AI chat sessions for the active Vault (newest updated first).
+    #[tauri::command]
+    pub fn chat_list_sessions(
+        state: State<'_, AppState>,
+    ) -> Result<Vec<ChatSessionRecord>, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.chat_list_sessions().map_err(|err| err.to_string())
+    }
+
+    /// Create a new persisted AI chat session in the active Vault's SQLite DB.
+    #[tauri::command]
+    pub fn chat_create_session(
+        title: Option<String>,
+        provider_id: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<ChatSessionRecord, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.chat_create_session(title.as_deref(), provider_id.as_deref())
+            .map_err(|err| err.to_string())
+    }
+
+    /// Rename a persisted AI chat session in the active Vault.
+    #[tauri::command]
+    pub fn chat_rename_session(
+        session_id: String,
+        title: String,
+        state: State<'_, AppState>,
+    ) -> Result<ChatSessionRecord, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.chat_rename_session(&session_id, &title)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Update the selected model provider ID on a persisted AI chat session.
+    #[tauri::command]
+    pub fn chat_update_session_provider(
+        session_id: String,
+        provider_id: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<ChatSessionRecord, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.chat_update_session_provider(&session_id, provider_id.as_deref())
+            .map_err(|err| err.to_string())
+    }
+
+    /// Delete a persisted AI chat session and all its messages in the active Vault.
+    #[tauri::command]
+    pub fn chat_delete_session(
+        session_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<(), String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.chat_delete_session(&session_id)
+            .map_err(|err| err.to_string())
+    }
+
+    /// List all persisted messages for a chat session in sequential order.
+    #[tauri::command]
+    pub fn chat_list_messages(
+        session_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<ChatMessageRecord>, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.chat_list_messages(&session_id)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Append a message to a persisted AI chat session in the active Vault.
+    #[tauri::command]
+    pub fn chat_append_message(
+        session_id: String,
+        role: String,
+        content_json: String,
+        id: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<ChatMessageRecord, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.chat_append_message(&session_id, id.as_deref(), &role, &content_json)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Update the serialized JSON payload of an existing persisted chat message.
+    #[tauri::command]
+    pub fn chat_update_message(
+        message_id: String,
+        content_json: String,
+        state: State<'_, AppState>,
+    ) -> Result<ChatMessageRecord, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.chat_update_message(&message_id, &content_json)
+            .map_err(|err| err.to_string())
+    }
+
     fn active_fs(state: &AppState) -> Result<VaultFs, VaultError> {
         let guard = state
             .active_vault
@@ -709,7 +802,9 @@ pub mod commands {
 }
 
 pub use commands::{
-    app_health, apply_move_note, create_folder, create_note_file, create_starter_vault,
+    app_health, apply_move_note, chat_append_message, chat_create_session, chat_delete_session,
+    chat_list_messages, chat_list_sessions, chat_rename_session, chat_update_message,
+    chat_update_session_provider, create_folder, create_note_file, create_starter_vault,
     delete_llm_provider, delete_vault_entry, execute_vault_tool, extract_tasks,
     fetch_bookmark_metadata, get_backlinks, get_fold_state, get_folder_view_schema,
     get_global_setting, get_recent_vaults, get_tool_approval_policy, list_llm_providers,
@@ -764,6 +859,14 @@ pub fn run() {
             commands::get_tool_approval_policy,
             commands::set_tool_approval_policy,
             commands::list_tool_approval_policies,
+            commands::chat_list_sessions,
+            commands::chat_create_session,
+            commands::chat_rename_session,
+            commands::chat_update_session_provider,
+            commands::chat_delete_session,
+            commands::chat_list_messages,
+            commands::chat_append_message,
+            commands::chat_update_message,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MyNotion application");

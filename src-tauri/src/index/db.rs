@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use uuid::Uuid;
 
 const UI_SCOPE_FOLD_STATE: &str = "fold_state";
 
@@ -251,6 +252,25 @@ pub struct ToolApprovalRecord {
     pub tool_id: String,
     pub policy: ApprovalPolicy,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSessionRecord {
+    pub id: String,
+    pub title: String,
+    pub provider_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessageRecord {
+    pub id: String,
+    pub session_id: String,
+    pub seq: i64,
+    pub role: String,
+    pub content_json: String,
+    pub created_at: i64,
 }
 
 fn now_ms() -> i64 {
@@ -1440,6 +1460,322 @@ impl VaultDb {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    fn next_session_timestamp(conn: &Connection) -> Result<i64, IndexError> {
+        let max_existing: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(updated_at), 0) FROM chat_sessions",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(now_ms().max(max_existing.saturating_add(1)))
+    }
+
+    /// List persisted AI chat sessions for the active Vault ordered by most recently updated first.
+    pub fn chat_list_sessions(&self) -> Result<Vec<ChatSessionRecord>, IndexError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, provider_id, created_at, updated_at
+             FROM chat_sessions
+             ORDER BY updated_at DESC, created_at DESC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ChatSessionRecord {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    provider_id: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Create a new AI chat session in the active Vault's AppData SQLite DB.
+    pub fn chat_create_session(
+        &self,
+        title: Option<&str>,
+        provider_id: Option<&str>,
+    ) -> Result<ChatSessionRecord, IndexError> {
+        let clean_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("New Chat")
+            .to_string();
+        let clean_provider = provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let id = Uuid::new_v4().to_string();
+
+        let conn = self.lock_conn();
+        let ts = Self::next_session_timestamp(&conn)?;
+        conn.execute(
+            "INSERT INTO chat_sessions (id, title, provider_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, clean_title, clean_provider, ts, ts],
+        )?;
+
+        Ok(ChatSessionRecord {
+            id,
+            title: clean_title,
+            provider_id: clean_provider,
+            created_at: ts,
+            updated_at: ts,
+        })
+    }
+
+    /// Rename an existing AI chat session in the active Vault.
+    pub fn chat_rename_session(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<ChatSessionRecord, IndexError> {
+        let clean_id = session_id.trim();
+        let clean_title = title.trim();
+        if clean_id.is_empty() {
+            return Err(IndexError::Vault(VaultError::InvalidPath(
+                "session_id must not be empty".to_string(),
+            )));
+        }
+        if clean_title.is_empty() {
+            return Err(IndexError::Vault(VaultError::InvalidPath(
+                "session title must not be empty".to_string(),
+            )));
+        }
+
+        let conn = self.lock_conn();
+        let ts = Self::next_session_timestamp(&conn)?;
+        let changed = conn.execute(
+            "UPDATE chat_sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![clean_title, ts, clean_id],
+        )?;
+        if changed == 0 {
+            return Err(IndexError::Vault(VaultError::NotFound(format!(
+                "chat session '{clean_id}' not found"
+            ))));
+        }
+
+        conn.query_row(
+            "SELECT id, title, provider_id, created_at, updated_at
+             FROM chat_sessions
+             WHERE id = ?1",
+            params![clean_id],
+            |row| {
+                Ok(ChatSessionRecord {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    provider_id: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .map_err(IndexError::from)
+    }
+
+    /// Update the active model provider ID associated with an AI chat session.
+    pub fn chat_update_session_provider(
+        &self,
+        session_id: &str,
+        provider_id: Option<&str>,
+    ) -> Result<ChatSessionRecord, IndexError> {
+        let clean_id = session_id.trim();
+        if clean_id.is_empty() {
+            return Err(IndexError::Vault(VaultError::InvalidPath(
+                "session_id must not be empty".to_string(),
+            )));
+        }
+        let clean_provider = provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let conn = self.lock_conn();
+        let ts = Self::next_session_timestamp(&conn)?;
+        let changed = conn.execute(
+            "UPDATE chat_sessions SET provider_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![clean_provider, ts, clean_id],
+        )?;
+        if changed == 0 {
+            return Err(IndexError::Vault(VaultError::NotFound(format!(
+                "chat session '{clean_id}' not found"
+            ))));
+        }
+
+        conn.query_row(
+            "SELECT id, title, provider_id, created_at, updated_at
+             FROM chat_sessions
+             WHERE id = ?1",
+            params![clean_id],
+            |row| {
+                Ok(ChatSessionRecord {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    provider_id: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        )
+        .map_err(IndexError::from)
+    }
+
+    /// Delete an AI chat session (cascading to all its messages).
+    pub fn chat_delete_session(&self, session_id: &str) -> Result<(), IndexError> {
+        let clean_id = session_id.trim();
+        if clean_id.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM chat_sessions WHERE id = ?1", params![clean_id])?;
+        Ok(())
+    }
+
+    /// List all persisted messages for a chat session in sequential order.
+    pub fn chat_list_messages(&self, session_id: &str) -> Result<Vec<ChatMessageRecord>, IndexError> {
+        let clean_id = session_id.trim();
+        if clean_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, seq, role, content_json, created_at
+             FROM chat_messages
+             WHERE session_id = ?1
+             ORDER BY seq ASC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![clean_id], |row| {
+                Ok(ChatMessageRecord {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    seq: row.get(2)?,
+                    role: row.get(3)?,
+                    content_json: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Append a message to an AI chat session, assigning the next `seq` and updating session `updated_at`.
+    pub fn chat_append_message(
+        &self,
+        session_id: &str,
+        id: Option<&str>,
+        role: &str,
+        content_json: &str,
+    ) -> Result<ChatMessageRecord, IndexError> {
+        let clean_session = session_id.trim();
+        let clean_role = role.trim();
+        if clean_session.is_empty() {
+            return Err(IndexError::Vault(VaultError::InvalidPath(
+                "session_id must not be empty".to_string(),
+            )));
+        }
+        if !matches!(clean_role, "user" | "assistant" | "tool" | "system") {
+            return Err(IndexError::Vault(VaultError::InvalidPath(format!(
+                "invalid chat message role '{clean_role}'"
+            ))));
+        }
+        serde_json::from_str::<serde_json::Value>(content_json)?;
+
+        let msg_id = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let mut conn = self.lock_conn();
+        let ts = Self::next_session_timestamp(&conn)?;
+        let tx = conn.transaction()?;
+
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM chat_sessions WHERE id = ?1",
+                params![clean_session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(IndexError::Vault(VaultError::NotFound(format!(
+                "chat session '{clean_session}' not found"
+            ))));
+        }
+
+        let seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE session_id = ?1",
+            params![clean_session],
+            |row| row.get(0),
+        )?;
+
+        tx.execute(
+            "INSERT INTO chat_messages (id, session_id, seq, role, content_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![msg_id, clean_session, seq, clean_role, content_json, ts],
+        )?;
+        tx.execute(
+            "UPDATE chat_sessions SET updated_at = ?1 WHERE id = ?2",
+            params![ts, clean_session],
+        )?;
+        tx.commit()?;
+
+        Ok(ChatMessageRecord {
+            id: msg_id,
+            session_id: clean_session.to_string(),
+            seq,
+            role: clean_role.to_string(),
+            content_json: content_json.to_string(),
+            created_at: ts,
+        })
+    }
+
+    /// Update the serialized JSON payload of an existing persisted chat message.
+    pub fn chat_update_message(
+        &self,
+        message_id: &str,
+        content_json: &str,
+    ) -> Result<ChatMessageRecord, IndexError> {
+        let clean_id = message_id.trim();
+        if clean_id.is_empty() {
+            return Err(IndexError::Vault(VaultError::InvalidPath(
+                "message_id must not be empty".to_string(),
+            )));
+        }
+        serde_json::from_str::<serde_json::Value>(content_json)?;
+
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE chat_messages SET content_json = ?1 WHERE id = ?2",
+            params![content_json, clean_id],
+        )?;
+        if changed == 0 {
+            return Err(IndexError::Vault(VaultError::NotFound(format!(
+                "chat message '{clean_id}' not found"
+            ))));
+        }
+
+        conn.query_row(
+            "SELECT id, session_id, seq, role, content_json, created_at
+             FROM chat_messages
+             WHERE id = ?1",
+            params![clean_id],
+            |row| {
+                Ok(ChatMessageRecord {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    seq: row.get(2)?,
+                    role: row.get(3)?,
+                    content_json: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            },
+        )
+        .map_err(IndexError::from)
+    }
 }
 
 fn build_fts_query(raw: &str) -> Option<String> {
@@ -2088,5 +2424,77 @@ Quick scratchpad referencing [[notes/rust-async|Async Guide]].
             .unwrap();
         assert_eq!(points_42.len(), 1);
         assert_eq!(points_42[0].rel_path, "work/a.md");
+    }
+
+    #[test]
+    fn test_chat_sessions_and_messages_persistence_and_cascade_delete() {
+        let tmp = tempdir().unwrap();
+        let vault_a = VaultDb::open(&tmp.path().join("vault_a").join("index.sqlite")).unwrap();
+        let vault_b = VaultDb::open(&tmp.path().join("vault_b").join("index.sqlite")).unwrap();
+
+        let session = vault_a
+            .chat_create_session(Some("Architecture Review"), Some("prov-openai"))
+            .unwrap();
+        assert_eq!(session.title, "Architecture Review");
+        assert_eq!(session.provider_id.as_deref(), Some("prov-openai"));
+
+        let default_session = vault_a.chat_create_session(None, None).unwrap();
+        assert_eq!(default_session.title, "New Chat");
+        assert!(default_session.provider_id.is_none());
+
+        let m1 = vault_a
+            .chat_append_message(
+                &session.id,
+                None,
+                "user",
+                r#"{"text":"Summarize [[rust.md]]"}"#,
+            )
+            .unwrap();
+        let m2 = vault_a
+            .chat_append_message(
+                &session.id,
+                Some("msg-custom-2"),
+                "assistant",
+                r#"{"text":"Summary of [[rust.md]]","toolCalls":[]}"#,
+            )
+            .unwrap();
+        assert_eq!(m1.seq, 1);
+        assert_eq!(m2.seq, 2);
+        assert_eq!(m2.id, "msg-custom-2");
+
+        let renamed = vault_a
+            .chat_rename_session(&session.id, "Rust Notes Review")
+            .unwrap();
+        assert_eq!(renamed.title, "Rust Notes Review");
+
+        let updated_provider = vault_a
+            .chat_update_session_provider(&session.id, Some("prov-anthropic"))
+            .unwrap();
+        assert_eq!(updated_provider.provider_id.as_deref(), Some("prov-anthropic"));
+
+        let updated_msg = vault_a
+            .chat_update_message(
+                &m2.id,
+                r#"{"text":"Updated summary","snapshotReverted":true}"#,
+            )
+            .unwrap();
+        assert!(updated_msg.content_json.contains("snapshotReverted"));
+
+        let msgs = vault_a.chat_list_messages(&session.id).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[1].role, "assistant");
+
+        let sessions_a = vault_a.chat_list_sessions().unwrap();
+        assert_eq!(sessions_a.len(), 2);
+        assert_eq!(sessions_a[0].id, session.id);
+
+        // Vault B isolation: Vault B must see zero sessions from Vault A
+        assert!(vault_b.chat_list_sessions().unwrap().is_empty());
+
+        // Deleting session cascades and deletes its messages
+        vault_a.chat_delete_session(&session.id).unwrap();
+        assert_eq!(vault_a.chat_list_sessions().unwrap().len(), 1);
+        assert!(vault_a.chat_list_messages(&session.id).unwrap().is_empty());
     }
 }

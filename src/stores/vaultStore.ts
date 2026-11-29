@@ -64,6 +64,28 @@ export interface MoveEntryResult {
   error?: string;
 }
 
+export interface AffectedTabStatus {
+  tabId: string;
+  relPath: string;
+  title: string;
+  isDirty: boolean;
+  hasConflict: boolean;
+  deletedOnDisk: boolean;
+}
+
+export interface PrepareTabsResult {
+  ok: boolean;
+  error?: string;
+  flushedTabIds: string[];
+  blockedTabs: AffectedTabStatus[];
+}
+
+export interface SyncAfterAiMutationOptions {
+  affectedPaths: string[];
+  movedFromTo?: { fromRel: string; toRel: string } | null;
+  deletedPaths?: string[];
+}
+
 export interface VaultState {
   vaultPath: string | null;
   vaultHash: string | null;
@@ -117,6 +139,13 @@ export interface VaultState {
   syncFolderViewMode: (folderRel: string, mode: "table" | "kanban") => void;
   openFolderView: (folderRel: string, mode?: FolderViewMode) => void;
   closeFolderView: () => void;
+
+  inspectAffectedOpenTabs: (paths: string[]) => AffectedTabStatus[];
+  prepareTabsForAiMutation: (
+    paths: string[],
+    options?: { flushAllDirty?: boolean },
+  ) => Promise<PrepareTabsResult>;
+  syncAfterAiMutation: (options: SyncAfterAiMutationOptions) => Promise<void>;
 
   resetStore: () => void;
 }
@@ -1471,6 +1500,176 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     closeFolderView: () => {
       set({ activeFolderView: null });
+    },
+
+    inspectAffectedOpenTabs: (paths: string[]) => {
+      const normalized = new Set(
+        paths
+          .map((p) => normalizeVaultPath(p).toLowerCase())
+          .filter(Boolean),
+      );
+      if (normalized.size === 0) {
+        return [];
+      }
+      return get()
+        .openTabs.filter((tab) => normalized.has(tab.relPath.toLowerCase()))
+        .map((tab) => ({
+          tabId: tab.id,
+          relPath: tab.relPath,
+          title: tab.title,
+          isDirty: tab.isDirty,
+          hasConflict: tab.conflict !== null,
+          deletedOnDisk: tab.deletedOnDisk,
+        }));
+    },
+
+    prepareTabsForAiMutation: async (
+      paths: string[],
+      options?: { flushAllDirty?: boolean },
+    ) => {
+      const affected = get().inspectAffectedOpenTabs(paths);
+      const blockedTabs = affected.filter((t) => t.hasConflict || t.deletedOnDisk);
+      if (blockedTabs.length > 0) {
+        const names = blockedTabs.map((t) => t.relPath).join(", ");
+        return {
+          ok: false,
+          error: `Open tab(s) [${names}] have unresolved disk conflicts or unsaved deletions. Resolve them in the editor before applying AI changes.`,
+          flushedTabIds: [],
+          blockedTabs,
+        };
+      }
+
+      const targetTabIds = new Set(affected.filter((t) => t.isDirty).map((t) => t.tabId));
+      if (options?.flushAllDirty) {
+        for (const tab of get().openTabs) {
+          if (tab.isDirty && !isAutoSaveBlocked(tab)) {
+            targetTabIds.add(tab.id);
+          }
+        }
+      }
+
+      const flushedTabIds: string[] = [];
+      for (const tabId of targetTabIds) {
+        const ok = await saveSingleTab(tabId);
+        if (!ok) {
+          const failedTab = get().openTabs.find((t) => t.id === tabId);
+          return {
+            ok: false,
+            error: `Failed to flush unsaved changes in '${failedTab?.relPath ?? tabId}' before AI operation.`,
+            flushedTabIds,
+            blockedTabs: [],
+          };
+        }
+        flushedTabIds.push(tabId);
+      }
+
+      return { ok: true, flushedTabIds, blockedTabs: [] };
+    },
+
+    syncAfterAiMutation: async (options: SyncAfterAiMutationOptions) => {
+      const { affectedPaths, movedFromTo, deletedPaths = [] } = options;
+
+      // 1. Remap moved/renamed open tab if applicable
+      if (movedFromTo) {
+        const fromLower = normalizeVaultPath(movedFromTo.fromRel).toLowerCase();
+        const toClean = normalizeVaultPath(movedFromTo.toRel);
+        const matchingMoveTab = get().openTabs.find(
+          (t) => t.relPath.toLowerCase() === fromLower,
+        );
+        if (matchingMoveTab) {
+          clearTimerForTab(matchingMoveTab.id);
+          try {
+            const fresh = await readNoteFile(toClean);
+            const finalRel = normalizeVaultPath(fresh.rel_path || toClean);
+            const chrome = extractNoteChrome(finalRel, fresh.content);
+            set((state) => {
+              const nextTabs = state.openTabs.map((t) =>
+                t.id === matchingMoveTab.id
+                  ? {
+                      ...t,
+                      relPath: finalRel,
+                      title: chrome.title,
+                      icon: chrome.icon,
+                      cover: chrome.cover,
+                      fullWidth: chrome.fullWidth,
+                      content: fresh.content,
+                      savedContent: fresh.content,
+                      diskHash: fresh.hash,
+                      diskMtimeMs: fresh.mtime_ms,
+                      isDirty: false,
+                      isSaving: false,
+                      saveError: null,
+                      conflict: null,
+                      deletedOnDisk: false,
+                    }
+                  : t,
+              );
+              const nextFavorites = state.favorites.map((fav) =>
+                fav.toLowerCase() === fromLower ? finalRel : fav,
+              );
+              return {
+                openTabs: nextTabs,
+                favorites: nextFavorites,
+                lastFsSyncAt: Date.now(),
+              };
+            });
+          } catch {
+            // Fall through to normal path check if destination cannot be read
+          }
+        }
+      }
+
+      // 2. Close clean deleted tabs or flag dirty deleted tabs
+      const deletedLowerSet = new Set(
+        deletedPaths.map((p) => normalizeVaultPath(p).toLowerCase()).filter(Boolean),
+      );
+      for (const delLower of deletedLowerSet) {
+        const tab = get().openTabs.find((t) => t.relPath.toLowerCase() === delLower);
+        if (!tab) {
+          continue;
+        }
+        clearTimerForTab(tab.id);
+        if (!tab.isDirty) {
+          await get().closeTab(tab.id);
+        } else {
+          set((state) => ({
+            openTabs: state.openTabs.map((t) =>
+              t.id === tab.id ? { ...t, deletedOnDisk: true } : t,
+            ),
+          }));
+        }
+      }
+
+      // 3. Reload clean open tabs for all other affected paths (or handle removed files on revert)
+      const movedTargetLower = movedFromTo
+        ? normalizeVaultPath(movedFromTo.toRel).toLowerCase()
+        : null;
+      const uniqueAffected = Array.from(
+        new Set(affectedPaths.map((p) => normalizeVaultPath(p)).filter(Boolean)),
+      );
+      for (const relPath of uniqueAffected) {
+        const lower = relPath.toLowerCase();
+        if (deletedLowerSet.has(lower) || lower === movedTargetLower) {
+          continue;
+        }
+        const tab = get().openTabs.find((t) => t.relPath.toLowerCase() === lower);
+        if (!tab) {
+          continue;
+        }
+        if (tab.isDirty || tab.conflict || tab.deletedOnDisk) {
+          continue;
+        }
+        try {
+          await get().reloadTabFromDisk(tab.id);
+        } catch {
+          // If file was removed (e.g. reverting create_note), close the clean open tab
+          await get().closeTab(tab.id);
+        }
+      }
+
+      if (get().vaultPath) {
+        await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+      }
     },
 
     resetStore: () => {

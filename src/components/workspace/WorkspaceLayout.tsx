@@ -5,6 +5,13 @@ import {
   Trash2,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
+import type { ExternalToolExecutionOutput } from "../../lib/ai/agentLoop";
+import type {
+  McpPromptItem,
+  McpResourceItem,
+  ToolDefinition,
+} from "../../lib/ai/types";
+import { AgentPanel } from "../ai/AgentPanel";
 import { InlineAiPopover } from "../ai/InlineAiPopover";
 import {
   EmbeddedDatabaseView,
@@ -25,6 +32,7 @@ import {
   listenVaultFsEvents,
   registerWindowCloseFlush,
 } from "../../lib/tauri";
+import { useAiStore } from "../../stores/aiStore";
 import {
   getTabEditor,
   registerTabEditor,
@@ -49,6 +57,17 @@ export interface WorkspaceLayoutProps {
   renderRightAiPanel?: () => ReactNode;
   renderMcpSettingsTab?: () => ReactNode;
   onOpenSettings?: () => void;
+  externalTools?: ToolDefinition[];
+  executeExternalTool?: (
+    name: string,
+    args: Record<string, unknown>,
+  ) => Promise<ExternalToolExecutionOutput>;
+  mcpResources?: McpResourceItem[];
+  mcpPrompts?: McpPromptItem[];
+  onReadMcpResource?: (resource: McpResourceItem) => Promise<string>;
+  onRunMcpPrompt?: (
+    prompt: McpPromptItem,
+  ) => Promise<string | void> | string | void;
 }
 
 interface InlineAiSession {
@@ -66,12 +85,19 @@ export function WorkspaceLayout({
   renderRightAiPanel,
   renderMcpSettingsTab,
   onOpenSettings,
+  externalTools,
+  executeExternalTool,
+  mcpResources,
+  mcpPrompts,
+  onReadMcpResource,
+  onRunMcpPrompt,
 }: WorkspaceLayoutProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("llm");
   const [inlineAiSession, setInlineAiSession] =
     useState<InlineAiSession | null>(null);
   const vaultPath = useVaultStore((s) => s.vaultPath);
+  const vaultHash = useVaultStore((s) => s.vaultHash);
   const openTabs = useVaultStore((s) => s.openTabs);
   const activeTabId = useVaultStore((s) => s.activeTabId);
   const splitTabId = useVaultStore((s) => s.splitTabId);
@@ -101,6 +127,12 @@ export function WorkspaceLayout({
   const setHeadingsForTab = useEditorStore((s) => s.setHeadingsForTab);
   const statusToast = useEditorStore((s) => s.statusToast);
   const clearToast = useEditorStore((s) => s.clearToast);
+  const syncVaultContext = useAiStore((s) => s.syncVaultContext);
+
+  const aiVaultKey = vaultHash ?? vaultPath ?? null;
+  useEffect(() => {
+    void syncVaultContext(aiVaultKey);
+  }, [aiVaultKey, syncVaultContext]);
 
   // Subscribe to Rust filesystem watcher events
   useEffect(() => {
@@ -341,7 +373,7 @@ export function WorkspaceLayout({
       {sidebarOpen && <Sidebar onOpenSettings={() => handleOpenSettings("llm")} />}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TabBar hasAiPanel={Boolean(renderRightAiPanel)} />
+        <TabBar hasAiPanel={true} />
 
         {statusToast && (
           <div
@@ -421,12 +453,25 @@ export function WorkspaceLayout({
 
           <OutlineBacklinksDrawer />
 
-          {rightAiPanelOpen && renderRightAiPanel && (
+          {rightAiPanelOpen && (
             <aside
               aria-label="AI Assistant Panel"
               className="flex w-96 shrink-0 flex-col border-l border-[var(--mn-border)] bg-[var(--mn-surface)]"
             >
-              {renderRightAiPanel()}
+              {renderRightAiPanel ? (
+                renderRightAiPanel()
+              ) : (
+                <AgentPanel
+                  onOpenNoteCitation={(relPath) => void openNoteTab(relPath)}
+                  onOpenSettings={() => handleOpenSettings("llm")}
+                  externalTools={externalTools}
+                  executeExternalTool={executeExternalTool}
+                  mcpResources={mcpResources}
+                  mcpPrompts={mcpPrompts}
+                  onReadMcpResource={onReadMcpResource}
+                  onRunMcpPrompt={onRunMcpPrompt}
+                />
+              )}
             </aside>
           )}
         </div>

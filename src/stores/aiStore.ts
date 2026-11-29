@@ -1,17 +1,79 @@
 import { create } from "zustand";
 import {
+  type ApprovalDecision,
+  buildLlmHistoryFromMessages,
+  type ExternalToolExecutionOutput,
+  type PendingApprovalRequest,
+  runAgentTurn,
+} from "../lib/ai/agentLoop";
+import type {
+  AgentChatMessage,
+  ChatContextAttachment,
+  McpResourceItem,
+  ToolDefinition,
+  ToolInvocationRecord,
+  VaultToolResult,
+} from "../lib/ai/types";
+import {
+  chatAppendMessage,
+  chatCreateSession,
+  chatDeleteSession,
+  chatListMessages,
+  chatListSessions,
+  type ChatMessageRecord,
+  chatRenameSession,
+  type ChatSessionRecord,
+  chatUpdateMessage,
+  chatUpdateSessionProvider,
   deleteLlmProvider,
   getGlobalSetting,
   listLlmProviders,
   type LlmConnectionTestResult,
   type LlmProviderConfig,
   llmTestConnection,
+  readNoteFile,
+  revertAiSnapshot,
   type SaveLlmProviderInput,
   saveLlmProvider,
+  searchNotes,
   setGlobalSetting,
 } from "../lib/tauri";
+import { normalizeVaultPath, useVaultStore } from "./vaultStore";
 
 const ACTIVE_PROVIDER_SETTING_KEY = "ai.active_provider_id";
+
+export type AgentExecutionStatus =
+  | "idle"
+  | "streaming"
+  | "executing_tool"
+  | "awaiting_approval";
+
+export interface PendingToolApprovalState extends PendingApprovalRequest {
+  sessionId: string;
+  messageId: string;
+}
+
+export interface SendAgentPromptOptions {
+  text: string;
+  attachments?: ChatContextAttachment[];
+  includeCurrentNote?: boolean;
+  externalTools?: ToolDefinition[];
+  executeExternalTool?: (
+    name: string,
+    args: Record<string, unknown>,
+  ) => Promise<ExternalToolExecutionOutput>;
+  onReadMcpResource?: (resource: McpResourceItem) => Promise<string>;
+}
+
+let activeAbortController: AbortController | null = null;
+let pendingApprovalResolver: ((decision: ApprovalDecision) => void) | null = null;
+let vaultSyncGeneration = 0;
+let localMsgSeq = 0;
+
+function nextLocalId(prefix: string): string {
+  localMsgSeq += 1;
+  return `${prefix}-${Date.now()}-${localMsgSeq}`;
+}
 
 function pickActiveProviderId(
   providers: LlmProviderConfig[],
@@ -27,6 +89,240 @@ function pickActiveProviderId(
   return def ? def.id : providers[0].id;
 }
 
+function deriveSessionTitleFromPrompt(text: string): string {
+  const singleLine = text.replace(/\s+/g, " ").trim();
+  if (!singleLine) {
+    return "New Chat";
+  }
+  if (singleLine.length <= 48) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, 45).trimEnd()}...`;
+}
+
+export function serializeAgentMessageContent(msg: AgentChatMessage): string {
+  return JSON.stringify({
+    text: msg.text,
+    ...(msg.llmContent ? { llmContent: msg.llmContent } : {}),
+    ...(msg.reasoning ? { reasoning: msg.reasoning } : {}),
+    ...(msg.toolCalls && msg.toolCalls.length > 0 ? { toolCalls: msg.toolCalls } : {}),
+    ...(msg.toolCallId ? { toolCallId: msg.toolCallId } : {}),
+    ...(msg.toolName ? { toolName: msg.toolName } : {}),
+    ...(msg.isError ? { isError: msg.isError } : {}),
+    ...(msg.attachments && msg.attachments.length > 0
+      ? { attachments: msg.attachments }
+      : {}),
+    ...(msg.includeCurrentNote !== undefined
+      ? { includeCurrentNote: msg.includeCurrentNote }
+      : {}),
+    ...(msg.currentNotePath ? { currentNotePath: msg.currentNotePath } : {}),
+    ...(msg.notice ? { notice: msg.notice } : {}),
+  });
+}
+
+export function deserializeAgentMessageRecord(
+  record: ChatMessageRecord,
+): AgentChatMessage {
+  let parsed: Record<string, unknown> = {};
+  try {
+    const raw = JSON.parse(record.content_json) as unknown;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>;
+    }
+  } catch {
+    parsed = { text: record.content_json };
+  }
+
+  const role =
+    record.role === "user" ||
+    record.role === "assistant" ||
+    record.role === "tool" ||
+    record.role === "system"
+      ? record.role
+      : "assistant";
+
+  return {
+    id: record.id,
+    sessionId: record.session_id,
+    seq: record.seq,
+    role,
+    text: typeof parsed.text === "string" ? parsed.text : "",
+    llmContent:
+      typeof parsed.llmContent === "string" ? parsed.llmContent : undefined,
+    reasoning:
+      typeof parsed.reasoning === "string" ? parsed.reasoning : undefined,
+    toolCalls: Array.isArray(parsed.toolCalls)
+      ? (parsed.toolCalls as ToolInvocationRecord[])
+      : undefined,
+    toolCallId:
+      typeof parsed.toolCallId === "string" ? parsed.toolCallId : undefined,
+    toolName: typeof parsed.toolName === "string" ? parsed.toolName : undefined,
+    isError: typeof parsed.isError === "boolean" ? parsed.isError : undefined,
+    attachments: Array.isArray(parsed.attachments)
+      ? (parsed.attachments as ChatContextAttachment[])
+      : undefined,
+    includeCurrentNote:
+      typeof parsed.includeCurrentNote === "boolean"
+        ? parsed.includeCurrentNote
+        : undefined,
+    currentNotePath:
+      typeof parsed.currentNotePath === "string" ? parsed.currentNotePath : null,
+    notice: typeof parsed.notice === "string" ? parsed.notice : null,
+    createdAt: record.created_at,
+  };
+}
+
+async function resolveContextTextBlocks(
+  options: SendAgentPromptOptions,
+): Promise<{ llmContent: string; currentNotePath: string | null }> {
+  const vaultState = useVaultStore.getState();
+  const activeTabId =
+    vaultState.focusedPane === "split" && vaultState.splitTabId
+      ? vaultState.splitTabId
+      : vaultState.activeTabId;
+  const activeTab =
+    vaultState.openTabs.find((t) => t.id === activeTabId) ?? null;
+
+  const contextSections: string[] = [];
+  const attachedPathsSeen = new Set<string>();
+
+  if (options.includeCurrentNote && activeTab) {
+    const cleanRel = normalizeVaultPath(activeTab.relPath);
+    attachedPathsSeen.add(cleanRel.toLowerCase());
+    contextSections.push(
+      `[Current Open Note: ${cleanRel}]\n\`\`\`markdown\n${activeTab.content}\n\`\`\``,
+    );
+  }
+
+  for (const att of options.attachments ?? []) {
+    if (att.kind === "note") {
+      const cleanRel = normalizeVaultPath(att.relPath);
+      if (attachedPathsSeen.has(cleanRel.toLowerCase())) {
+        continue;
+      }
+      attachedPathsSeen.add(cleanRel.toLowerCase());
+      const openTab = vaultState.openTabs.find(
+        (t) => t.relPath.toLowerCase() === cleanRel.toLowerCase(),
+      );
+      if (openTab) {
+        contextSections.push(
+          `[Attached Note: ${cleanRel}]\n\`\`\`markdown\n${openTab.content}\n\`\`\``,
+        );
+      } else {
+        try {
+          const note = await readNoteFile(cleanRel);
+          contextSections.push(
+            `[Attached Note: ${cleanRel}]\n\`\`\`markdown\n${note.content}\n\`\`\``,
+          );
+        } catch (err) {
+          contextSections.push(
+            `[Attached Note: ${cleanRel}] (failed to read: ${err instanceof Error ? err.message : String(err)})`,
+          );
+        }
+      }
+    } else if (att.kind === "folder") {
+      const folderRel = normalizeVaultPath(att.relPath);
+      try {
+        const hits = await searchNotes({
+          folder_rel: folderRel || null,
+          limit: 50,
+        });
+        const listLines =
+          hits.length > 0
+            ? hits.map((h) => `- ${h.rel_path} (${h.title})`).join("\n")
+            : "(no indexed notes found in folder)";
+        contextSections.push(
+          `[Attached Folder: ${folderRel || "/"}]\n${listLines}`,
+        );
+      } catch {
+        contextSections.push(`[Attached Folder: ${folderRel || "/"}]`);
+      }
+    } else if (att.kind === "mcp_resource") {
+      if (options.onReadMcpResource) {
+        try {
+          const resourceText = await options.onReadMcpResource({
+            serverId: att.serverId,
+            serverName: att.serverName,
+            uri: att.uri,
+            name: att.name,
+            mimeType: att.mimeType,
+          });
+          contextSections.push(
+            `[Attached MCP Resource (${att.serverName}): ${att.name} (${att.uri})]\n${resourceText}`,
+          );
+        } catch (err) {
+          contextSections.push(
+            `[Attached MCP Resource (${att.serverName}): ${att.uri}] (error reading resource: ${err instanceof Error ? err.message : String(err)})`,
+          );
+        }
+      } else {
+        contextSections.push(
+          `[Attached MCP Resource (${att.serverName}): ${att.name} (${att.uri})]`,
+        );
+      }
+    }
+  }
+
+  const trimmedText = options.text.trim();
+  const llmContent =
+    contextSections.length > 0
+      ? `${trimmedText}\n\n---\nContext:\n${contextSections.join("\n\n")}`
+      : trimmedText;
+
+  return {
+    llmContent,
+    currentNotePath:
+      options.includeCurrentNote && activeTab ? activeTab.relPath : null,
+  };
+}
+
+function buildSyncOptionsAfterTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  result: VaultToolResult,
+) {
+  if (toolName === "move_or_rename_note") {
+    const firstDiff = result.diffs[0];
+    const dataObj =
+      result.data && typeof result.data === "object"
+        ? (result.data as Record<string, unknown>)
+        : {};
+    const fromRel =
+      firstDiff?.previous_rel_path ??
+      (typeof dataObj.from_rel === "string"
+        ? dataObj.from_rel
+        : typeof args.from_rel === "string"
+          ? args.from_rel
+          : "");
+    const toRel =
+      firstDiff?.rel_path ??
+      (typeof dataObj.to_rel === "string"
+        ? dataObj.to_rel
+        : typeof args.to_rel === "string"
+          ? args.to_rel
+          : "");
+    return {
+      affectedPaths: result.affected_paths,
+      movedFromTo: fromRel && toRel ? { fromRel, toRel } : null,
+      deletedPaths: [] as string[],
+    };
+  }
+
+  if (toolName === "delete_note") {
+    return {
+      affectedPaths: result.affected_paths,
+      movedFromTo: null,
+      deletedPaths: result.affected_paths,
+    };
+  }
+
+  return {
+    affectedPaths: result.affected_paths,
+    movedFromTo: null,
+    deletedPaths: [] as string[],
+  };
+}
+
 export interface AiState {
   providers: LlmProviderConfig[];
   activeProviderId: string | null;
@@ -36,6 +332,18 @@ export interface AiState {
   providerError: string | null;
   testResultsByProvider: Record<string, LlmConnectionTestResult>;
 
+  activeVaultKey: string | null;
+  sessions: ChatSessionRecord[];
+  activeSessionId: string | null;
+  messagesBySession: Record<string, AgentChatMessage[]>;
+  isLoadingSessions: boolean;
+  isLoadingMessages: boolean;
+  chatError: string | null;
+  agentStatus: AgentExecutionStatus;
+  activeRunSessionId: string | null;
+  pendingApproval: PendingToolApprovalState | null;
+  activeTurnNotice: string | null;
+
   loadProviders: () => Promise<void>;
   saveProvider: (input: SaveLlmProviderInput) => Promise<LlmProviderConfig>;
   deleteProvider: (id: string) => Promise<void>;
@@ -43,8 +351,42 @@ export interface AiState {
   setDefaultProvider: (id: string) => Promise<void>;
   testProviderConnection: (id: string) => Promise<LlmConnectionTestResult>;
   clearProviderError: () => void;
+
+  syncVaultContext: (vaultKey: string | null) => Promise<void>;
+  loadSessions: () => Promise<void>;
+  selectSession: (sessionId: string) => Promise<void>;
+  createSession: (title?: string) => Promise<ChatSessionRecord>;
+  renameSession: (sessionId: string, title: string) => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  sendPrompt: (options: SendAgentPromptOptions) => Promise<void>;
+  stopAgentTurn: () => void;
+  resolvePendingApproval: (
+    decision: Exclude<ApprovalDecision, { action: "abort" }>,
+  ) => void;
+  undoToolSnapshot: (
+    sessionId: string,
+    messageId: string,
+    toolCallId: string,
+    snapshotId: string,
+  ) => Promise<void>;
+  clearChatError: () => void;
+
   resetStore: () => void;
 }
+
+const initialChatState = {
+  activeVaultKey: null as string | null,
+  sessions: [] as ChatSessionRecord[],
+  activeSessionId: null as string | null,
+  messagesBySession: {} as Record<string, AgentChatMessage[]>,
+  isLoadingSessions: false,
+  isLoadingMessages: false,
+  chatError: null as string | null,
+  agentStatus: "idle" as AgentExecutionStatus,
+  activeRunSessionId: null as string | null,
+  pendingApproval: null as PendingToolApprovalState | null,
+  activeTurnNotice: null as string | null,
+};
 
 export const useAiStore = create<AiState>((set, get) => ({
   providers: [],
@@ -54,6 +396,7 @@ export const useAiStore = create<AiState>((set, get) => ({
   testingProviderId: null,
   providerError: null,
   testResultsByProvider: {},
+  ...initialChatState,
 
   loadProviders: async () => {
     set({ isLoadingProviders: true, providerError: null });
@@ -143,6 +486,19 @@ export const useAiStore = create<AiState>((set, get) => ({
     } catch {
       // Ignore persistence error outside Tauri
     }
+    const activeSessionId = get().activeSessionId;
+    if (activeSessionId && get().activeVaultKey) {
+      try {
+        const updated = await chatUpdateSessionProvider(activeSessionId, id);
+        set((state) => ({
+          sessions: state.sessions.map((s) =>
+            s.id === updated.id ? updated : s,
+          ),
+        }));
+      } catch {
+        // Non-fatal if session isn't persisted yet
+      }
+    }
   },
 
   setDefaultProvider: async (id: string) => {
@@ -196,7 +552,522 @@ export const useAiStore = create<AiState>((set, get) => ({
 
   clearProviderError: () => set({ providerError: null }),
 
-  resetStore: () =>
+  syncVaultContext: async (vaultKey: string | null) => {
+    vaultSyncGeneration += 1;
+    const myGen = vaultSyncGeneration;
+    get().stopAgentTurn();
+
+    if (!vaultKey) {
+      set({ ...initialChatState });
+      return;
+    }
+
+    set({
+      ...initialChatState,
+      activeVaultKey: vaultKey,
+      isLoadingSessions: true,
+    });
+
+    try {
+      const sessions = await chatListSessions();
+      if (vaultSyncGeneration !== myGen) {
+        return;
+      }
+      const firstSession = sessions[0] ?? null;
+      set({
+        sessions,
+        activeSessionId: firstSession ? firstSession.id : null,
+        isLoadingSessions: false,
+      });
+      if (firstSession) {
+        await get().selectSession(firstSession.id);
+      }
+    } catch (err) {
+      if (vaultSyncGeneration !== myGen) {
+        return;
+      }
+      set({
+        isLoadingSessions: false,
+        chatError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  loadSessions: async () => {
+    if (!get().activeVaultKey) {
+      return;
+    }
+    const myGen = vaultSyncGeneration;
+    set({ isLoadingSessions: true, chatError: null });
+    try {
+      const sessions = await chatListSessions();
+      if (vaultSyncGeneration !== myGen) {
+        return;
+      }
+      set({ sessions, isLoadingSessions: false });
+    } catch (err) {
+      if (vaultSyncGeneration !== myGen) {
+        return;
+      }
+      set({
+        isLoadingSessions: false,
+        chatError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  selectSession: async (sessionId: string) => {
+    const myGen = vaultSyncGeneration;
+    const targetSession = get().sessions.find((s) => s.id === sessionId);
+    set({
+      activeSessionId: sessionId,
+      isLoadingMessages: true,
+      chatError: null,
+      activeTurnNotice: null,
+    });
+    if (
+      targetSession?.provider_id &&
+      get().providers.some((p) => p.id === targetSession.provider_id)
+    ) {
+      set({ activeProviderId: targetSession.provider_id });
+    }
+
+    try {
+      const records = await chatListMessages(sessionId);
+      if (vaultSyncGeneration !== myGen) {
+        return;
+      }
+      const messages = records.map(deserializeAgentMessageRecord);
+      set((state) => ({
+        isLoadingMessages: false,
+        messagesBySession: {
+          ...state.messagesBySession,
+          [sessionId]: messages,
+        },
+      }));
+    } catch (err) {
+      if (vaultSyncGeneration !== myGen) {
+        return;
+      }
+      set({
+        isLoadingMessages: false,
+        chatError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  createSession: async (title?: string) => {
+    const activeProviderId = get().activeProviderId;
+    const created = await chatCreateSession(title ?? null, activeProviderId);
+    set((state) => ({
+      sessions: [created, ...state.sessions],
+      activeSessionId: created.id,
+      messagesBySession: {
+        ...state.messagesBySession,
+        [created.id]: [],
+      },
+      chatError: null,
+      activeTurnNotice: null,
+    }));
+    return created;
+  },
+
+  renameSession: async (sessionId: string, title: string) => {
+    const updated = await chatRenameSession(sessionId, title);
+    set((state) => ({
+      sessions: state.sessions
+        .map((s) => (s.id === sessionId ? updated : s))
+        .sort((a, b) => b.updated_at - a.updated_at),
+    }));
+  },
+
+  deleteSession: async (sessionId: string) => {
+    if (get().activeRunSessionId === sessionId) {
+      get().stopAgentTurn();
+    }
+    await chatDeleteSession(sessionId);
+
+    let nextActiveId: string | null = get().activeSessionId;
+    set((state) => {
+      const remaining = state.sessions.filter((s) => s.id !== sessionId);
+      const nextMsgs = { ...state.messagesBySession };
+      delete nextMsgs[sessionId];
+      if (state.activeSessionId === sessionId) {
+        nextActiveId = remaining[0]?.id ?? null;
+      }
+      return {
+        sessions: remaining,
+        activeSessionId: nextActiveId,
+        messagesBySession: nextMsgs,
+        activeTurnNotice: null,
+      };
+    });
+
+    if (nextActiveId && !get().messagesBySession[nextActiveId]) {
+      await get().selectSession(nextActiveId);
+    }
+  },
+
+  sendPrompt: async (options: SendAgentPromptOptions) => {
+    const cleanText = options.text.trim();
+    if (!cleanText) {
+      return;
+    }
+    if (get().agentStatus !== "idle") {
+      return;
+    }
+
+    const providerId =
+      get().activeProviderId ??
+      get().providers.find((p) => p.is_default)?.id ??
+      get().providers[0]?.id ??
+      null;
+    if (!providerId) {
+      set({
+        chatError:
+          "No AI model configured. Open Settings -> AI Models to add a provider.",
+      });
+      return;
+    }
+
+    set({ chatError: null, activeTurnNotice: null });
+
+    let sessionId = get().activeSessionId;
+    if (!sessionId) {
+      const created = await get().createSession(
+        deriveSessionTitleFromPrompt(cleanText),
+      );
+      sessionId = created.id;
+    } else {
+      const currentSession = get().sessions.find((s) => s.id === sessionId);
+      const existingMsgs = get().messagesBySession[sessionId] ?? [];
+      if (
+        currentSession &&
+        currentSession.title === "New Chat" &&
+        existingMsgs.length === 0
+      ) {
+        void get()
+          .renameSession(sessionId, deriveSessionTitleFromPrompt(cleanText))
+          .catch(() => {});
+      }
+    }
+
+    const { llmContent, currentNotePath } = await resolveContextTextBlocks(options);
+    const priorMessages = get().messagesBySession[sessionId] ?? [];
+
+    const userMsg: AgentChatMessage = {
+      id: nextLocalId("msg-user"),
+      sessionId,
+      seq: priorMessages.length + 1,
+      role: "user",
+      text: cleanText,
+      llmContent,
+      attachments: options.attachments ?? [],
+      includeCurrentNote: Boolean(options.includeCurrentNote),
+      currentNotePath,
+      createdAt: Date.now(),
+    };
+
+    try {
+      const persisted = await chatAppendMessage(
+        sessionId,
+        "user",
+        serializeAgentMessageContent(userMsg),
+        userMsg.id,
+      );
+      userMsg.id = persisted.id;
+      userMsg.seq = persisted.seq;
+      userMsg.createdAt = persisted.created_at;
+    } catch (err) {
+      set({
+        chatError: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    const nextMessagesWithUser = [...priorMessages, userMsg];
+    set((state) => ({
+      messagesBySession: {
+        ...state.messagesBySession,
+        [sessionId!]: nextMessagesWithUser,
+      },
+      sessions: state.sessions
+        .map((s) =>
+          s.id === sessionId ? { ...s, updated_at: userMsg.createdAt } : s,
+        )
+        .sort((a, b) => b.updated_at - a.updated_at),
+    }));
+
+    const controller = new AbortController();
+    activeAbortController = controller;
+    set({
+      agentStatus: "streaming",
+      activeRunSessionId: sessionId,
+    });
+
+    const llmHistory = buildLlmHistoryFromMessages(nextMessagesWithUser);
+
+    const upsertAssistantInStore = (msg: AgentChatMessage) => {
+      set((state) => {
+        const list = state.messagesBySession[sessionId!] ?? [];
+        const exists = list.some((m) => m.id === msg.id);
+        const updatedList = exists
+          ? list.map((m) => (m.id === msg.id ? msg : m))
+          : [...list, msg];
+        return {
+          messagesBySession: {
+            ...state.messagesBySession,
+            [sessionId!]: updatedList,
+          },
+        };
+      });
+    };
+
+    try {
+      const outcome = await runAgentTurn({
+        sessionId,
+        providerId,
+        history: llmHistory,
+        signal: controller.signal,
+        externalTools: options.externalTools,
+        executeExternalTool: options.executeExternalTool,
+        onStatusChange: (status) => {
+          set({
+            agentStatus: status,
+            pendingApproval: status === "awaiting_approval" ? get().pendingApproval : null,
+          });
+        },
+        onAssistantMessageStart: (msg) => {
+          upsertAssistantInStore(msg);
+        },
+        onAssistantMessageUpdate: (msg) => {
+          upsertAssistantInStore(msg);
+        },
+        onAssistantMessageComplete: async (msg) => {
+          upsertAssistantInStore(msg);
+          const hasPersistable =
+            msg.text.trim().length > 0 ||
+            (msg.toolCalls && msg.toolCalls.length > 0) ||
+            Boolean(msg.notice);
+          if (!hasPersistable) {
+            return;
+          }
+          try {
+            const saved = await chatAppendMessage(
+              sessionId!,
+              "assistant",
+              serializeAgentMessageContent(msg),
+              msg.id,
+            );
+            upsertAssistantInStore({
+              ...msg,
+              id: saved.id,
+              seq: saved.seq,
+              createdAt: saved.created_at,
+            });
+          } catch {
+            // Keep in-memory message if persistence fails
+          }
+        },
+        onToolResult: async (_assistantMsg, toolCall) => {
+          if (toolCall.resultText === undefined) {
+            return;
+          }
+          const toolMsg: AgentChatMessage = {
+            id: nextLocalId("msg-tool"),
+            sessionId: sessionId!,
+            seq: 0,
+            role: "tool",
+            text: toolCall.resultText,
+            toolCallId: toolCall.id,
+            toolName: toolCall.name,
+            isError: Boolean(toolCall.isError),
+            createdAt: Date.now(),
+          };
+          try {
+            const saved = await chatAppendMessage(
+              sessionId!,
+              "tool",
+              serializeAgentMessageContent(toolMsg),
+              toolMsg.id,
+            );
+            set((state) => ({
+              messagesBySession: {
+                ...state.messagesBySession,
+                [sessionId!]: [
+                  ...(state.messagesBySession[sessionId!] ?? []),
+                  {
+                    ...toolMsg,
+                    id: saved.id,
+                    seq: saved.seq,
+                    createdAt: saved.created_at,
+                  },
+                ],
+              },
+            }));
+          } catch {
+            // Non-fatal
+          }
+        },
+        prepareAffectedPathsBeforeTool: async (paths, isMutating) => {
+          if (!isMutating && paths.length === 0) {
+            return { ok: true };
+          }
+          const flushAllDirty = paths.length >= 2;
+          return useVaultStore
+            .getState()
+            .prepareTabsForAiMutation(paths, { flushAllDirty });
+        },
+        syncAfterMutation: async ({ toolName, args, result }) => {
+          const syncOpts = buildSyncOptionsAfterTool(toolName, args, result);
+          await useVaultStore.getState().syncAfterAiMutation(syncOpts);
+        },
+        requestApproval: (req) => {
+          const currentMsgs = get().messagesBySession[sessionId!] ?? [];
+          const owningAssistant = [...currentMsgs]
+            .reverse()
+            .find((m) => m.role === "assistant" && m.toolCalls?.some((t) => t.id === req.toolCallId));
+          set({
+            agentStatus: "awaiting_approval",
+            pendingApproval: {
+              ...req,
+              sessionId: sessionId!,
+              messageId: owningAssistant?.id ?? "",
+            },
+          });
+          return new Promise<ApprovalDecision>((resolve) => {
+            pendingApprovalResolver = resolve;
+          });
+        },
+      });
+
+      if (outcome.notice) {
+        set({ activeTurnNotice: outcome.notice });
+      }
+      if (outcome.status === "error" && outcome.error) {
+        set({ chatError: outcome.error });
+      }
+    } finally {
+      if (activeAbortController === controller) {
+        activeAbortController = null;
+      }
+      if (pendingApprovalResolver) {
+        pendingApprovalResolver = null;
+      }
+      set({
+        agentStatus: "idle",
+        activeRunSessionId: null,
+        pendingApproval: null,
+      });
+    }
+  },
+
+  stopAgentTurn: () => {
+    if (pendingApprovalResolver) {
+      const resolve = pendingApprovalResolver;
+      pendingApprovalResolver = null;
+      resolve({ action: "abort" });
+    }
+    if (activeAbortController) {
+      activeAbortController.abort();
+      activeAbortController = null;
+    }
+    set({
+      agentStatus: "idle",
+      activeRunSessionId: null,
+      pendingApproval: null,
+    });
+  },
+
+  resolvePendingApproval: (
+    decision: Exclude<ApprovalDecision, { action: "abort" }>,
+  ) => {
+    const resolver = pendingApprovalResolver;
+    pendingApprovalResolver = null;
+    set({ pendingApproval: null });
+    resolver?.(decision);
+  },
+
+  undoToolSnapshot: async (
+    sessionId: string,
+    messageId: string,
+    toolCallId: string,
+    snapshotId: string,
+  ) => {
+    const list = get().messagesBySession[sessionId] ?? [];
+    const targetMsg = list.find((m) => m.id === messageId);
+    const targetTool = targetMsg?.toolCalls?.find((t) => t.id === toolCallId);
+
+    const revertedPaths = await revertAiSnapshot(snapshotId);
+
+    let movedFromTo: { fromRel: string; toRel: string } | null = null;
+    let deletedPaths: string[] = [];
+    if (targetTool?.name === "move_or_rename_note") {
+      const diff = targetTool.diffs?.[0];
+      const currentDest =
+        diff?.rel_path ??
+        (typeof targetTool.args.to_rel === "string"
+          ? targetTool.args.to_rel
+          : "");
+      const originalSrc =
+        diff?.previous_rel_path ??
+        (typeof targetTool.args.from_rel === "string"
+          ? targetTool.args.from_rel
+          : "");
+      if (currentDest && originalSrc) {
+        movedFromTo = { fromRel: currentDest, toRel: originalSrc };
+      }
+    } else if (targetTool?.name === "create_note") {
+      deletedPaths = revertedPaths;
+    }
+
+    await useVaultStore.getState().syncAfterAiMutation({
+      affectedPaths: revertedPaths,
+      movedFromTo,
+      deletedPaths,
+    });
+
+    if (targetMsg) {
+      const updatedMsg: AgentChatMessage = {
+        ...targetMsg,
+        toolCalls: (targetMsg.toolCalls ?? []).map((tc) =>
+          tc.id === toolCallId
+            ? { ...tc, status: "reverted", reverted: true }
+            : tc,
+        ),
+      };
+      set((state) => ({
+        messagesBySession: {
+          ...state.messagesBySession,
+          [sessionId]: (state.messagesBySession[sessionId] ?? []).map((m) =>
+            m.id === messageId ? updatedMsg : m,
+          ),
+        },
+      }));
+      try {
+        await chatUpdateMessage(
+          messageId,
+          serializeAgentMessageContent(updatedMsg),
+        );
+      } catch {
+        // Non-fatal if message wasn't persisted
+      }
+    }
+  },
+
+  clearChatError: () => set({ chatError: null }),
+
+  resetStore: () => {
+    vaultSyncGeneration += 1;
+    if (pendingApprovalResolver) {
+      const resolve = pendingApprovalResolver;
+      pendingApprovalResolver = null;
+      resolve({ action: "abort" });
+    }
+    if (activeAbortController) {
+      activeAbortController.abort();
+      activeAbortController = null;
+    }
     set({
       providers: [],
       activeProviderId: null,
@@ -205,5 +1076,7 @@ export const useAiStore = create<AiState>((set, get) => ({
       testingProviderId: null,
       providerError: null,
       testResultsByProvider: {},
-    }),
+      ...initialChatState,
+    });
+  },
 }));

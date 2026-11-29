@@ -77,3 +77,110 @@ export interface ParsedUnifiedDiff {
   additions: number;
   deletions: number;
 }
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  mutating?: boolean;
+  default_policy?: ApprovalPolicy;
+  source?: "vault" | "mcp";
+  serverId?: string;
+  serverName?: string;
+}
+
+export interface McpResourceItem {
+  serverId: string;
+  serverName: string;
+  uri: string;
+  name: string;
+  description?: string | null;
+  mimeType?: string | null;
+}
+
+export interface McpPromptArgument {
+  name: string;
+  description?: string | null;
+  required?: boolean;
+}
+
+export interface McpPromptItem {
+  serverId: string;
+  serverName: string;
+  name: string;
+  description?: string | null;
+  arguments?: McpPromptArgument[];
+}
+
+export type ChatContextAttachment =
+  | {
+      kind: "note";
+      id: string;
+      relPath: string;
+      title: string;
+      icon?: string | null;
+    }
+  | {
+      kind: "folder";
+      id: string;
+      relPath: string;
+      name: string;
+    }
+  | {
+      kind: "mcp_resource";
+      id: string;
+      serverId: string;
+      serverName: string;
+      uri: string;
+      name: string;
+      mimeType?: string | null;
+    };
+
+export type ToolInvocationStatus =
+  | "running"
+  | "awaiting_approval"
+  | "applying"
+  | "applied"
+  | "rejected"
+  | "reverted"
+  | "disabled"
+  | "error"
+  | "aborted";
+
+export interface ToolInvocationRecord {
+  id: string;
+  name: string;
+  source: "vault" | "mcp";
+  args: Record<string, unknown>;
+  rawArguments: string;
+  mutating: boolean;
+  status: ToolInvocationStatus;
+  summary?: string;
+  diffs?: FileDiffPreview[];
+  affectedPaths?: string[];
+  snapshotId?: string | null;
+  reverted?: boolean;
+  resultText?: string;
+  isError?: boolean;
+  alwaysAllowed?: boolean;
+  errorMessage?: string;
+}
+
+export interface AgentChatMessage {
+  id: string;
+  sessionId: string;
+  seq: number;
+  role: "user" | "assistant" | "tool" | "system";
+  text: string;
+  llmContent?: string;
+  reasoning?: string;
+  toolCalls?: ToolInvocationRecord[];
+  toolCallId?: string | null;
+  toolName?: string | null;
+  isError?: boolean;
+  attachments?: ChatContextAttachment[];
+  includeCurrentNote?: boolean;
+  currentNotePath?: string | null;
+  notice?: string | null;
+  createdAt: number;
+}

@@ -287,6 +287,23 @@ export type LlmStreamEvent =
   | { type: "done"; stop_reason: string }
   | { type: "error"; message: string };
 
+export interface ChatSessionRecord {
+  id: string;
+  title: string;
+  provider_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  session_id: string;
+  seq: number;
+  role: string;
+  content_json: string;
+  created_at: number;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -714,6 +731,14 @@ export async function revertAiSnapshot(snapshotId: string): Promise<string[]> {
   return invoke<string[]>("revert_ai_snapshot", { snapshotId });
 }
 
+const READONLY_VAULT_TOOLS = new Set([
+  "list_notes",
+  "search_notes",
+  "read_note",
+  "extract_tasks",
+  "get_backlinks",
+]);
+
 /**
  * Get the per-vault approval policy for `toolId` (`ask` | `always_allow` | `disabled`).
  */
@@ -721,7 +746,7 @@ export async function getToolApprovalPolicy(
   toolId: string,
 ): Promise<ApprovalPolicy> {
   if (!isTauriRuntime()) {
-    return "ask";
+    return READONLY_VAULT_TOOLS.has(toolId.trim()) ? "always_allow" : "ask";
   }
   return invoke<ApprovalPolicy>("get_tool_approval_policy", { toolId });
 }
@@ -747,6 +772,156 @@ export async function listToolApprovalPolicies(): Promise<ToolApprovalRecord[]> 
     return [];
   }
   return invoke<ToolApprovalRecord[]>("list_tool_approval_policies");
+}
+
+/**
+ * List persisted AI chat sessions for the active Vault (newest updated first).
+ */
+export async function chatListSessions(): Promise<ChatSessionRecord[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<ChatSessionRecord[]>("chat_list_sessions");
+}
+
+/**
+ * Create a new persisted AI chat session in the active Vault.
+ */
+export async function chatCreateSession(
+  title?: string | null,
+  providerId?: string | null,
+): Promise<ChatSessionRecord> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: `mock-chat-${now}`,
+      title: title?.trim() || "New Chat",
+      provider_id: providerId?.trim() || null,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+  return invoke<ChatSessionRecord>("chat_create_session", {
+    title: title ?? null,
+    providerId: providerId ?? null,
+  });
+}
+
+/**
+ * Rename an existing AI chat session in the active Vault.
+ */
+export async function chatRenameSession(
+  sessionId: string,
+  title: string,
+): Promise<ChatSessionRecord> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: sessionId,
+      title: title.trim() || "New Chat",
+      provider_id: null,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+  return invoke<ChatSessionRecord>("chat_rename_session", { sessionId, title });
+}
+
+/**
+ * Update the model provider associated with an AI chat session.
+ */
+export async function chatUpdateSessionProvider(
+  sessionId: string,
+  providerId?: string | null,
+): Promise<ChatSessionRecord> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: sessionId,
+      title: "New Chat",
+      provider_id: providerId?.trim() || null,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+  return invoke<ChatSessionRecord>("chat_update_session_provider", {
+    sessionId,
+    providerId: providerId ?? null,
+  });
+}
+
+/**
+ * Delete a persisted AI chat session and all its messages in the active Vault.
+ */
+export async function chatDeleteSession(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("chat_delete_session", { sessionId });
+}
+
+/**
+ * List persisted messages for an AI chat session in sequential order.
+ */
+export async function chatListMessages(
+  sessionId: string,
+): Promise<ChatMessageRecord[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<ChatMessageRecord[]>("chat_list_messages", { sessionId });
+}
+
+/**
+ * Append a persisted message to an AI chat session.
+ */
+export async function chatAppendMessage(
+  sessionId: string,
+  role: string,
+  contentJson: string,
+  id?: string | null,
+): Promise<ChatMessageRecord> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: id?.trim() || `mock-msg-${now}`,
+      session_id: sessionId,
+      seq: 1,
+      role,
+      content_json: contentJson,
+      created_at: now,
+    };
+  }
+  return invoke<ChatMessageRecord>("chat_append_message", {
+    sessionId,
+    role,
+    contentJson,
+    id: id ?? null,
+  });
+}
+
+/**
+ * Update the serialized JSON payload of a persisted chat message.
+ */
+export async function chatUpdateMessage(
+  messageId: string,
+  contentJson: string,
+): Promise<ChatMessageRecord> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: messageId,
+      session_id: "",
+      seq: 1,
+      role: "assistant",
+      content_json: contentJson,
+      created_at: now,
+    };
+  }
+  return invoke<ChatMessageRecord>("chat_update_message", {
+    messageId,
+    contentJson,
+  });
 }
 
 export async function pickVaultFolder(options?: {
