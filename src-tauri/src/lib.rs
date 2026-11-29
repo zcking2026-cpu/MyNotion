@@ -1,32 +1,54 @@
 pub mod app_paths;
+pub mod index;
 pub mod vault;
 
 use app_paths::AppPaths;
+use index::{GlobalDb, IndexError, VaultDb};
 use std::sync::{Arc, Mutex};
-use vault::{SelfWriteTracker, VaultFs, VaultWatcher};
+use vault::{SelfWriteTracker, VaultError, VaultFs, VaultWatcher};
 
-/// Active Vault filesystem handle and live file watcher.
+impl From<IndexError> for VaultError {
+    fn from(err: IndexError) -> Self {
+        match err {
+            IndexError::Vault(v) => v,
+            IndexError::Io(io) => VaultError::Io(io),
+            other => VaultError::Database(other.to_string()),
+        }
+    }
+}
+
+/// Active Vault filesystem handle, SQLite FTS5 index, and live file watcher.
 pub struct ActiveVault {
     pub fs: VaultFs,
+    pub db: VaultDb,
     pub watcher: VaultWatcher,
 }
 
 /// Shared application state managed by Tauri.
-/// Subsequent tasks extend this with SQLite index, LLM, and MCP managers.
+/// Subsequent tasks extend this with SecretStore, LLM, and MCP managers.
 pub struct AppState {
     pub app_paths: AppPaths,
+    pub global_db: GlobalDb,
     pub active_vault: Mutex<Option<ActiveVault>>,
     pub self_writes: Arc<SelfWriteTracker>,
 }
 
 impl AppState {
-    /// Construct application state with an explicit `AppPaths` root.
-    pub fn new(app_paths: AppPaths) -> Self {
-        Self {
+    /// Construct application state with an explicit `AppPaths` root, returning any DB setup error.
+    pub fn try_new(app_paths: AppPaths) -> Result<Self, IndexError> {
+        let global_dir = app_paths.ensure_global_dir()?;
+        let global_db = GlobalDb::open(&global_dir.join("global.sqlite"))?;
+        Ok(Self {
             app_paths,
+            global_db,
             active_vault: Mutex::new(None),
             self_writes: Arc::new(SelfWriteTracker::default()),
-        }
+        })
+    }
+
+    /// Construct application state with an explicit `AppPaths` root.
+    pub fn new(app_paths: AppPaths) -> Self {
+        Self::try_new(app_paths).expect("failed to initialize MyNotion global database")
     }
 }
 
@@ -38,12 +60,18 @@ impl Default for AppState {
 
 pub mod commands {
     use crate::app_paths::{sha256_hex, AppPaths};
+    use crate::index::{
+        BacklinkHit, RecentVault, SearchHit, SearchQuery, TaskFilter, TaskItem, VaultDb,
+    };
     use crate::vault::{
+        apply_move_plan, extract_note_meta, fetch_bookmark_metadata as fetch_bookmark_impl,
+        plan_move_or_rename, BookmarkError, BookmarkMetadata, MovePlan, MoveReceipt,
         NoteFileContent, SavedAsset, SelfWriteTracker, VaultError, VaultFs, VaultTreeNode,
-        VaultWatcher, WriteReceipt,
+        VaultWatchEvent, VaultWatcher, WriteReceipt,
     };
     use crate::{ActiveVault, AppState};
     use serde::Serialize;
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use tauri::{AppHandle, Emitter, State};
 
@@ -69,7 +97,7 @@ pub mod commands {
         }
     }
 
-    /// Open an existing directory as the active Vault and start its file watcher.
+    /// Open an existing directory as the active Vault, sync its SQLite index, and start its watcher.
     #[tauri::command]
     pub fn open_vault(
         path: String,
@@ -80,7 +108,7 @@ pub mod commands {
         activate_vault(&state, &app, fs)
     }
 
-    /// Create a new starter Vault with 3 sample Markdown notes and open it.
+    /// Create a new starter Vault with 3 sample Markdown notes, index it, and open it.
     #[tauri::command]
     pub fn create_starter_vault(
         path: String,
@@ -106,18 +134,23 @@ pub mod commands {
         active_fs(&state)?.read_note(&rel_path)
     }
 
-    /// Atomically write a Markdown note while suppressing self-write watcher echoes.
+    /// Atomically write a Markdown note while suppressing self-write watcher echoes
+    /// and updating the SQLite + FTS5 index.
     #[tauri::command]
     pub fn write_note_file(
         rel_path: String,
         content: String,
         state: State<'_, AppState>,
     ) -> Result<WriteReceipt, VaultError> {
-        let fs = active_fs(&state)?;
-        write_note_with_tracking(&fs, &state.self_writes, &rel_path, &content)
+        let (fs, db) = active_fs_and_db(&state)?;
+        let receipt = write_note_with_tracking(&fs, &state.self_writes, &rel_path, &content)?;
+        let meta = extract_note_meta(&receipt.rel_path, &content);
+        db.index_note(&meta, &receipt.hash, receipt.mtime_ms)?;
+        Ok(receipt)
     }
 
-    /// Create a new note inside `dir_rel` with a collision-safe filename from `title`.
+    /// Create a new note inside `dir_rel` with a collision-safe filename from `title`
+    /// and index it immediately.
     #[tauri::command]
     pub fn create_note_file(
         dir_rel: String,
@@ -125,13 +158,15 @@ pub mod commands {
         initial_content: Option<String>,
         state: State<'_, AppState>,
     ) -> Result<NoteFileContent, VaultError> {
-        let fs = active_fs(&state)?;
+        let (fs, db) = active_fs_and_db(&state)?;
         let rel_path = fs.allocate_unique_note_path(&dir_rel, &title)?;
         let content = match initial_content {
             Some(raw) => raw,
             None => build_default_note_content(&title),
         };
         let receipt = write_note_with_tracking(&fs, &state.self_writes, &rel_path, &content)?;
+        let meta = extract_note_meta(&receipt.rel_path, &content);
+        db.index_note(&meta, &receipt.hash, receipt.mtime_ms)?;
         Ok(NoteFileContent {
             rel_path: receipt.rel_path,
             content,
@@ -149,13 +184,18 @@ pub mod commands {
         active_fs(&state)?.create_folder(&rel_path)
     }
 
-    /// Soft-delete a Vault note or folder into the operating system's Trash / Recycle Bin.
+    /// Soft-delete a Vault note or folder into the operating system's Trash / Recycle Bin
+    /// and purge matching entries from the Vault index.
     #[tauri::command]
     pub fn delete_vault_entry(
         rel_path: String,
         state: State<'_, AppState>,
     ) -> Result<(), VaultError> {
-        active_fs(&state)?.delete_to_trash(&rel_path)
+        let (fs, db) = active_fs_and_db(&state)?;
+        let (_, norm) = fs.resolve_safe(&rel_path)?;
+        fs.delete_to_trash(&norm)?;
+        db.remove_path_or_prefix(&norm)?;
+        Ok(())
     }
 
     /// Save binary image/media bytes into Vault-root `assets/` and return Markdown-relative path.
@@ -169,6 +209,106 @@ pub mod commands {
         active_fs(&state)?.save_asset(&note_rel_path, &bytes, &ext)
     }
 
+    /// Full-text search across notes with optional Frontmatter, tag, and folder filters.
+    #[tauri::command]
+    pub fn search_notes(
+        query: SearchQuery,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<SearchHit>, VaultError> {
+        Ok(active_db(&state)?.search_notes(query)?)
+    }
+
+    /// Return incoming `[[wikilinks]]` referencing `target_rel_path`.
+    #[tauri::command]
+    pub fn get_backlinks(
+        target_rel_path: String,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<BacklinkHit>, VaultError> {
+        Ok(active_db(&state)?.get_backlinks(&target_rel_path)?)
+    }
+
+    /// Extract `- [ ]` / `- [x]` tasks across the active Vault.
+    #[tauri::command]
+    pub fn extract_tasks(
+        filter: Option<TaskFilter>,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<TaskItem>, VaultError> {
+        Ok(active_db(&state)?.extract_tasks(filter.unwrap_or_default())?)
+    }
+
+    /// Preview a transactional note move/rename with updated asset paths and incoming wikilink diffs.
+    #[tauri::command]
+    pub fn plan_move_note(
+        from_rel: String,
+        to_rel: String,
+        state: State<'_, AppState>,
+    ) -> Result<MovePlan, VaultError> {
+        let (fs, db) = active_fs_and_db(&state)?;
+        plan_move_or_rename(&fs, &db, &from_rel, &to_rel)
+    }
+
+    /// Atomically apply a previewed note move/rename, suppressing self-write echoes and syncing SQLite.
+    #[tauri::command]
+    pub fn apply_move_note(
+        plan: MovePlan,
+        state: State<'_, AppState>,
+    ) -> Result<MoveReceipt, VaultError> {
+        let (fs, db) = active_fs_and_db(&state)?;
+        apply_move_with_tracking_and_index(&fs, &db, &state.self_writes, &plan)
+    }
+
+    /// Fetch webpage OpenGraph/HTML metadata with strict SSRF checks and offline fallback.
+    #[tauri::command]
+    pub async fn fetch_bookmark_metadata(url: String) -> Result<BookmarkMetadata, BookmarkError> {
+        fetch_bookmark_impl(&url).await
+    }
+
+    /// List recently opened Vaults from AppData `global.sqlite`.
+    #[tauri::command]
+    pub fn get_recent_vaults(state: State<'_, AppState>) -> Result<Vec<RecentVault>, VaultError> {
+        Ok(state.global_db.get_recent_vaults()?)
+    }
+
+    /// Read a global UI/app setting from `global.sqlite`.
+    #[tauri::command]
+    pub fn get_global_setting(
+        key: String,
+        state: State<'_, AppState>,
+    ) -> Result<Option<String>, VaultError> {
+        Ok(state.global_db.get_setting(&key)?)
+    }
+
+    /// Persist a global UI/app setting in `global.sqlite`.
+    #[tauri::command]
+    pub fn set_global_setting(
+        key: String,
+        value: String,
+        state: State<'_, AppState>,
+    ) -> Result<(), VaultError> {
+        state.global_db.set_setting(&key, &value)?;
+        Ok(())
+    }
+
+    /// Get persisted outline heading fold IDs for a note in the active Vault.
+    #[tauri::command]
+    pub fn get_fold_state(
+        rel_path: String,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<String>, VaultError> {
+        Ok(active_db(&state)?.get_fold_state(&rel_path)?)
+    }
+
+    /// Persist outline heading fold IDs for a note in the active Vault.
+    #[tauri::command]
+    pub fn set_fold_state(
+        rel_path: String,
+        collapsed_ids: Vec<String>,
+        state: State<'_, AppState>,
+    ) -> Result<(), VaultError> {
+        active_db(&state)?.set_fold_state(&rel_path, &collapsed_ids)?;
+        Ok(())
+    }
+
     fn active_fs(state: &AppState) -> Result<VaultFs, VaultError> {
         let guard = state
             .active_vault
@@ -177,6 +317,28 @@ pub mod commands {
         guard
             .as_ref()
             .map(|active| active.fs.clone())
+            .ok_or(VaultError::NoActiveVault)
+    }
+
+    fn active_db(state: &AppState) -> Result<VaultDb, VaultError> {
+        let guard = state
+            .active_vault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .map(|active| active.db.clone())
+            .ok_or(VaultError::NoActiveVault)
+    }
+
+    fn active_fs_and_db(state: &AppState) -> Result<(VaultFs, VaultDb), VaultError> {
+        let guard = state
+            .active_vault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .map(|active| (active.fs.clone(), active.db.clone()))
             .ok_or(VaultError::NoActiveVault)
     }
 
@@ -189,30 +351,57 @@ pub mod commands {
             .active_vault
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Drop any previous watcher before creating/starting the new Vault watcher.
+        // Drop any previous watcher before switching vaults.
         *guard = None;
+        state.self_writes.clear();
 
         state.app_paths.ensure_global_dir()?;
         let app_data_dir = state.app_paths.ensure_vault_dir(fs.root())?;
         let vault_hash = AppPaths::vault_hash(fs.root());
 
+        let db = VaultDb::open(&app_data_dir.join("index.sqlite"))?;
+        db.reindex_all(&fs)?;
+
+        let root_path_str = fs.root().to_string_lossy().to_string();
+        state
+            .global_db
+            .touch_recent_vault(&root_path_str, &vault_hash)?;
+
         let emit_handle = app.clone();
+        let watcher_fs = fs.clone();
+        let watcher_db = db.clone();
         let watcher = VaultWatcher::start(
             fs.root().to_path_buf(),
             state.self_writes.clone(),
             Box::new(move |event| {
+                sync_vault_db_on_watch_event(&watcher_fs, &watcher_db, &event);
                 let _ = emit_handle.emit("vault:fs-event", event);
             }),
         )?;
 
         let info = VaultInfo {
-            root_path: fs.root().to_string_lossy().to_string(),
+            root_path: root_path_str,
             vault_hash,
             app_data_dir: app_data_dir.to_string_lossy().to_string(),
         };
 
-        *guard = Some(ActiveVault { fs, watcher });
+        *guard = Some(ActiveVault { fs, db, watcher });
         Ok(info)
+    }
+
+    pub fn sync_vault_db_on_watch_event(fs: &VaultFs, db: &VaultDb, event: &VaultWatchEvent) {
+        match event {
+            VaultWatchEvent::Created { rel_path, .. }
+            | VaultWatchEvent::Modified { rel_path, .. } => {
+                if let Ok(note) = fs.read_note(rel_path) {
+                    let meta = extract_note_meta(&note.rel_path, &note.content);
+                    let _ = db.index_note(&meta, &note.hash, note.mtime_ms);
+                }
+            }
+            VaultWatchEvent::Removed { rel_path } => {
+                let _ = db.remove_note(rel_path);
+            }
+        }
     }
 
     /// Record self-write hash BEFORE writing to disk so watcher threads never race ahead.
@@ -228,6 +417,33 @@ pub mod commands {
             self_writes.record(&norm, &expected_hash);
         }
         fs.write_note_atomic(rel_path, content)
+    }
+
+    /// Record all moved/updated self-write hashes before applying move plan, then update `VaultDb`.
+    pub fn apply_move_with_tracking_and_index(
+        fs: &VaultFs,
+        db: &VaultDb,
+        self_writes: &SelfWriteTracker,
+        plan: &MovePlan,
+    ) -> Result<MoveReceipt, VaultError> {
+        let mut content_by_rel: HashMap<String, String> =
+            HashMap::with_capacity(plan.affected_files.len());
+        for patch in &plan.affected_files {
+            let expected_hash = sha256_hex(patch.updated_content.as_bytes());
+            self_writes.record(&patch.rel_path, &expected_hash);
+            content_by_rel.insert(patch.rel_path.clone(), patch.updated_content.clone());
+        }
+
+        let receipt = apply_move_plan(fs, plan)?;
+        db.remove_note(&receipt.from_rel)?;
+        for written in &receipt.updated_files {
+            if let Some(content) = content_by_rel.get(&written.rel_path) {
+                let meta = extract_note_meta(&written.rel_path, content);
+                db.index_note(&meta, &written.hash, written.mtime_ms)?;
+            }
+        }
+
+        Ok(receipt)
     }
 
     fn build_default_note_content(title: &str) -> String {
@@ -249,9 +465,11 @@ pub mod commands {
 }
 
 pub use commands::{
-    app_health, create_folder, create_note_file, create_starter_vault, delete_vault_entry,
-    list_vault_tree, open_vault, read_note_file, save_vault_asset, write_note_file, AppHealthInfo,
-    VaultInfo,
+    app_health, apply_move_note, create_folder, create_note_file, create_starter_vault,
+    delete_vault_entry, extract_tasks, fetch_bookmark_metadata, get_backlinks, get_fold_state,
+    get_global_setting, get_recent_vaults, list_vault_tree, open_vault, plan_move_note,
+    read_note_file, save_vault_asset, search_notes, set_fold_state, set_global_setting,
+    write_note_file, AppHealthInfo, VaultInfo,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -271,6 +489,17 @@ pub fn run() {
             commands::create_folder,
             commands::delete_vault_entry,
             commands::save_vault_asset,
+            commands::search_notes,
+            commands::get_backlinks,
+            commands::extract_tasks,
+            commands::plan_move_note,
+            commands::apply_move_note,
+            commands::fetch_bookmark_metadata,
+            commands::get_recent_vaults,
+            commands::get_global_setting,
+            commands::set_global_setting,
+            commands::get_fold_state,
+            commands::set_fold_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyNotion application");
@@ -279,6 +508,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault::mover::plan_move_or_rename;
+    use crate::vault::VaultWatchEvent;
 
     #[test]
     fn test_app_health_reports_version() {
@@ -303,5 +534,59 @@ mod tests {
             commands::write_note_with_tracking(&fs, &tracker, "dir\\tracked.md", content).unwrap();
         assert_eq!(receipt.rel_path, "dir/tracked.md");
         assert!(tracker.is_suppressed("dir/tracked.md", &receipt.hash));
+    }
+
+    #[test]
+    fn test_apply_move_and_watcher_keep_vault_db_and_appdata_isolation_consistent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let app_dir = tmp.path().join("appdata");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        let state = AppState::new(AppPaths::new(app_dir.clone()));
+        let fs = VaultFs::open(vault_dir.clone()).unwrap();
+        let vault_data_dir = state.app_paths.ensure_vault_dir(fs.root()).unwrap();
+        let db = VaultDb::open(&vault_data_dir.join("index.sqlite")).unwrap();
+
+        fs.write_note_atomic("sub/alpha.md", "![Pic](../assets/a.png)\n")
+            .unwrap();
+        fs.write_note_atomic("home.md", "Link [[sub/alpha]]\n")
+            .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let plan = plan_move_or_rename(&fs, &db, "sub/alpha.md", "alpha.md").unwrap();
+        let receipt =
+            commands::apply_move_with_tracking_and_index(&fs, &db, &state.self_writes, &plan)
+                .unwrap();
+
+        assert_eq!(receipt.to_rel, "alpha.md");
+        assert!(state
+            .self_writes
+            .is_suppressed("alpha.md", &receipt.updated_files[0].hash));
+        assert_eq!(db.get_backlinks("alpha.md").unwrap().len(), 1);
+        assert!(db.get_backlinks("sub/alpha.md").unwrap().is_empty());
+
+        // Watcher event sync
+        fs.write_note_atomic("external.md", "# External\n[[alpha]]\n")
+            .unwrap();
+        let ext = fs.read_note("external.md").unwrap();
+        commands::sync_vault_db_on_watch_event(
+            &fs,
+            &db,
+            &VaultWatchEvent::Created {
+                rel_path: "external.md".to_string(),
+                hash: ext.hash,
+            },
+        );
+        assert_eq!(db.get_backlinks("alpha.md").unwrap().len(), 2);
+
+        // Vault remains pure: no sqlite files inside vault_dir
+        let has_sqlite_in_vault = std::fs::read_dir(&vault_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains("sqlite"));
+        assert!(!has_sqlite_in_vault);
+        assert!(app_dir.join("global").join("global.sqlite").is_file());
+        assert!(vault_data_dir.join("index.sqlite").is_file());
     }
 }

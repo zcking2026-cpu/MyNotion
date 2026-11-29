@@ -29,6 +29,10 @@ pub enum VaultError {
     NotFound(String),
     #[error("entry already exists: {0}")]
     AlreadyExists(String),
+    #[error("concurrent modification conflict: {0}")]
+    Conflict(String),
+    #[error("database error: {0}")]
+    Database(String),
     #[error("no vault is currently open")]
     NoActiveVault,
     #[error("file watcher error: {0}")]

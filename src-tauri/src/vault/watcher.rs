@@ -50,6 +50,12 @@ impl SelfWriteTracker {
             .is_some_and(|(recorded_hash, _)| recorded_hash == hash)
     }
 
+    /// Clear all recorded entries (e.g. when switching active vaults).
+    pub fn clear(&self) {
+        let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        map.clear();
+    }
+
     fn prune_expired(map: &mut HashMap<String, (String, Instant)>) {
         map.retain(|_, (_, recorded_at)| recorded_at.elapsed() <= SELF_WRITE_TTL);
     }
