@@ -218,6 +218,41 @@ pub struct ReindexSummary {
     pub unchanged: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    #[default]
+    Ask,
+    AlwaysAllow,
+    Disabled,
+}
+
+impl ApprovalPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AlwaysAllow => "always_allow",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "ask" => Some(Self::Ask),
+            "always_allow" => Some(Self::AlwaysAllow),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolApprovalRecord {
+    pub tool_id: String,
+    pub policy: ApprovalPolicy,
+    pub updated_at: i64,
+}
+
 fn now_ms() -> i64 {
     i64::try_from(
         SystemTime::now()
@@ -1336,6 +1371,72 @@ impl VaultDb {
             params![UI_SCOPE_FOLD_STATE, norm, value_json, ts],
         )?;
         Ok(())
+    }
+
+    /// Read the per-vault approval policy for `tool_id` (`ask` by default when unset).
+    pub fn get_tool_approval_policy(&self, tool_id: &str) -> Result<ApprovalPolicy, IndexError> {
+        let clean = tool_id.trim();
+        if clean.is_empty() {
+            return Ok(ApprovalPolicy::Ask);
+        }
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT policy FROM tool_approvals WHERE tool_id = ?1",
+                params![clean],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .as_deref()
+            .and_then(ApprovalPolicy::parse)
+            .unwrap_or(ApprovalPolicy::Ask))
+    }
+
+    /// Persist a per-vault approval policy for `tool_id` in AppData `index.sqlite`.
+    pub fn set_tool_approval_policy(
+        &self,
+        tool_id: &str,
+        policy: ApprovalPolicy,
+    ) -> Result<(), IndexError> {
+        let clean = tool_id.trim();
+        if clean.is_empty() {
+            return Err(IndexError::Vault(VaultError::InvalidPath(
+                "tool_id must not be empty".to_string(),
+            )));
+        }
+        let ts = now_ms();
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO tool_approvals (tool_id, policy, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(tool_id) DO UPDATE SET
+               policy = excluded.policy,
+               updated_at = excluded.updated_at",
+            params![clean, policy.as_str(), ts],
+        )?;
+        Ok(())
+    }
+
+    /// List all explicitly configured tool approval policies for the active Vault.
+    pub fn list_tool_approval_policies(&self) -> Result<Vec<ToolApprovalRecord>, IndexError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT tool_id, policy, updated_at
+             FROM tool_approvals
+             ORDER BY tool_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let raw_policy: String = row.get(1)?;
+                Ok(ToolApprovalRecord {
+                    tool_id: row.get(0)?,
+                    policy: ApprovalPolicy::parse(&raw_policy).unwrap_or(ApprovalPolicy::Ask),
+                    updated_at: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 }
 

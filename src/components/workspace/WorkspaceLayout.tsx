@@ -5,11 +5,19 @@ import {
   Trash2,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { InlineAiPopover } from "../ai/InlineAiPopover";
 import {
   EmbeddedDatabaseView,
   FolderDatabaseView,
 } from "../database/DatabaseView";
-import { NotionEditor } from "../editor/NotionEditor";
+import {
+  type InlineAiTrigger,
+  NotionEditor,
+} from "../editor/NotionEditor";
+import {
+  applyInlineAiToEditor,
+  extractInlineAiContext,
+} from "../editor/inlineAiApply";
 import { splitWikilinkTarget } from "../editor/extensions/WikilinkNode";
 import { resolveWikilinkNote } from "../editor/extensions/WikilinkNode";
 import {
@@ -18,6 +26,7 @@ import {
   registerWindowCloseFlush,
 } from "../../lib/tauri";
 import {
+  getTabEditor,
   registerTabEditor,
   useEditorStore,
 } from "../../stores/editorStore";
@@ -42,6 +51,15 @@ export interface WorkspaceLayoutProps {
   onOpenSettings?: () => void;
 }
 
+interface InlineAiSession {
+  tabId: string;
+  pane: "primary" | "split";
+  notePath: string;
+  noteContext: string;
+  trigger: InlineAiTrigger;
+  anchorRect: { left: number; top: number; bottom: number } | null;
+}
+
 export function WorkspaceLayout({
   renderFolderDatabaseView,
   renderDatabaseBlock,
@@ -51,6 +69,8 @@ export function WorkspaceLayout({
 }: WorkspaceLayoutProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("llm");
+  const [inlineAiSession, setInlineAiSession] =
+    useState<InlineAiSession | null>(null);
   const vaultPath = useVaultStore((s) => s.vaultPath);
   const openTabs = useVaultStore((s) => s.openTabs);
   const activeTabId = useVaultStore((s) => s.activeTabId);
@@ -188,6 +208,40 @@ export function WorkspaceLayout({
     [createNote, notesCatalog, openNoteTab],
   );
 
+  const handleTriggerInlineAi = useCallback(
+    (tab: OpenNoteTab, pane: "primary" | "split", trigger: InlineAiTrigger) => {
+      const editor = getTabEditor(tab.id, pane);
+      const { anchorRect, noteContext } = extractInlineAiContext(
+        editor,
+        trigger,
+        tab.content,
+      );
+
+      setInlineAiSession({
+        tabId: tab.id,
+        pane,
+        notePath: tab.relPath,
+        noteContext,
+        trigger,
+        anchorRect,
+      });
+    },
+    [],
+  );
+
+  // Close active Inline AI popover if its tab closes or vault switches.
+  useEffect(() => {
+    if (!inlineAiSession) {
+      return;
+    }
+    const tabStillVisible =
+      inlineAiSession.tabId === activeTabId ||
+      inlineAiSession.tabId === splitTabId;
+    if (!tabStillVisible || !vaultPath) {
+      setInlineAiSession(null);
+    }
+  }, [activeTabId, inlineAiSession, splitTabId, vaultPath]);
+
   const primaryTab = openTabs.find((t) => t.id === activeTabId) ?? null;
   const splitTab = openTabs.find((t) => t.id === splitTabId) ?? null;
 
@@ -261,6 +315,9 @@ export function WorkspaceLayout({
             notesCatalog={notesCatalog}
             onContentChange={(nextRaw) => markTabDirty(tab.id, nextRaw)}
             onOpenWikilink={(target) => handleOpenWikilink(target, pane)}
+            onTriggerInlineAi={(trigger) =>
+              handleTriggerInlineAi(tab, pane, trigger)
+            }
             onHeadingsChange={(headings) => setHeadingsForTab(tab.id, headings)}
             renderDatabaseBlock={
               renderDatabaseBlock ??
@@ -374,6 +431,44 @@ export function WorkspaceLayout({
           )}
         </div>
       </div>
+
+      {inlineAiSession && (
+        <InlineAiPopover
+          trigger={inlineAiSession.trigger}
+          notePath={inlineAiSession.notePath}
+          noteContext={inlineAiSession.noteContext}
+          anchorRect={inlineAiSession.anchorRect}
+          onAccept={(text, mode) => {
+            const editor = getTabEditor(
+              inlineAiSession.tabId,
+              inlineAiSession.pane,
+            );
+            if (editor && !editor.isDestroyed) {
+              applyInlineAiToEditor(
+                editor,
+                inlineAiSession.trigger,
+                text,
+                mode,
+              );
+            }
+            setInlineAiSession(null);
+          }}
+          onClose={() => {
+            const editor = getTabEditor(
+              inlineAiSession.tabId,
+              inlineAiSession.pane,
+            );
+            setInlineAiSession(null);
+            if (editor && !editor.isDestroyed) {
+              editor.view.focus();
+            }
+          }}
+          onOpenSettings={() => {
+            setInlineAiSession(null);
+            handleOpenSettings("llm");
+          }}
+        />
+      )}
 
       <CommandPalette onOpenSettings={() => handleOpenSettings("llm")} />
       <SettingsModal

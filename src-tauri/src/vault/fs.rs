@@ -225,9 +225,18 @@ impl VaultFs {
         rel_path: &str,
         content: &str,
     ) -> Result<WriteReceipt, VaultError> {
+        self.write_note_bytes_atomic(rel_path, content.as_bytes())
+    }
+
+    /// Atomically write raw bytes to a Vault-relative path via a same-directory temp file and rename.
+    pub fn write_note_bytes_atomic(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<WriteReceipt, VaultError> {
         let (abs, norm) = self.resolve_non_empty(rel_path)?;
-        let mtime_ms = write_bytes_atomic(&abs, content.as_bytes())?;
-        let hash = sha256_hex(content.as_bytes());
+        let mtime_ms = write_bytes_atomic(&abs, bytes)?;
+        let hash = sha256_hex(bytes);
         Ok(WriteReceipt {
             rel_path: norm,
             hash,

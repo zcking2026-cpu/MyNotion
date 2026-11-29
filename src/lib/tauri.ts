@@ -2,6 +2,21 @@ import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import type {
+  ApprovalPolicy,
+  ToolApprovalRecord,
+  VaultToolDefinition,
+  VaultToolResult,
+} from "./ai/types";
+
+export type {
+  ApprovalPolicy,
+  DiffChangeKind,
+  FileDiffPreview,
+  ToolApprovalRecord,
+  VaultToolDefinition,
+  VaultToolResult,
+} from "./ai/types";
 
 export interface AppHealthInfo {
   version: string;
@@ -659,6 +674,79 @@ export async function llmAbortStream(streamId: string): Promise<boolean> {
     return false;
   }
   return invoke<boolean>("llm_abort_stream", { streamId });
+}
+
+/**
+ * Fetch metadata and JSON schemas for all 10 built-in Vault AI tools.
+ */
+export async function listVaultToolDefinitions(): Promise<VaultToolDefinition[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<VaultToolDefinition[]>("list_vault_tool_definitions");
+}
+
+/**
+ * Execute (or preview without touching disk when `previewOnly` is true) a built-in Vault AI tool.
+ */
+export async function executeVaultTool(
+  name: string,
+  args: Record<string, unknown>,
+  previewOnly = false,
+): Promise<VaultToolResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Vault AI tools require the Tauri desktop runtime.");
+  }
+  return invoke<VaultToolResult>("execute_vault_tool", {
+    name,
+    args,
+    previewOnly,
+  });
+}
+
+/**
+ * Revert a previously applied AI tool mutation by `snapshotId`.
+ */
+export async function revertAiSnapshot(snapshotId: string): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<string[]>("revert_ai_snapshot", { snapshotId });
+}
+
+/**
+ * Get the per-vault approval policy for `toolId` (`ask` | `always_allow` | `disabled`).
+ */
+export async function getToolApprovalPolicy(
+  toolId: string,
+): Promise<ApprovalPolicy> {
+  if (!isTauriRuntime()) {
+    return "ask";
+  }
+  return invoke<ApprovalPolicy>("get_tool_approval_policy", { toolId });
+}
+
+/**
+ * Persist a per-vault approval policy for `toolId`.
+ */
+export async function setToolApprovalPolicy(
+  toolId: string,
+  policy: ApprovalPolicy,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("set_tool_approval_policy", { toolId, policy });
+}
+
+/**
+ * List all configured tool approval policies for the active Vault.
+ */
+export async function listToolApprovalPolicies(): Promise<ToolApprovalRecord[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<ToolApprovalRecord[]>("list_tool_approval_policies");
 }
 
 export async function pickVaultFolder(options?: {

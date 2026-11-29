@@ -1,13 +1,15 @@
+import type { Editor } from "@tiptap/core";
 import { EditorState } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
 import "katex/dist/katex.min.css";
 import { FileText, Upload } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   parseMarkdownToTiptap,
   serializeTiptapToMarkdown,
 } from "../../lib/markdown";
 import { getFoldState, saveVaultAsset, setFoldState } from "../../lib/tauri";
+import { InlineAiPopover } from "../ai/InlineAiPopover";
 import { BubbleMenuBar } from "./BubbleMenuBar";
 import { DragHandleMenu } from "./DragHandleMenu";
 import {
@@ -19,11 +21,15 @@ import type {
   WikilinkSuggestionState,
 } from "./extensions/WikilinkNode";
 import {
+  applyInlineAiToEditor,
+  extractInlineAiContext,
+} from "./inlineAiApply";
+import {
   createSlashCommandExtension,
   SlashMenu,
   type SlashMenuState,
 } from "./SlashMenu";
-import type { NotionEditorProps } from "./types";
+import type { InlineAiTrigger, NotionEditorProps } from "./types";
 
 export type {
   InlineAiTrigger,
@@ -165,11 +171,35 @@ export function NotionEditor({
 
   const [imageModalOpen, setImageModalOpen] = useState(false);
   const [imageUrlDraft, setImageUrlDraft] = useState("");
+  const [standaloneInlineAi, setStandaloneInlineAi] = useState<{
+    trigger: InlineAiTrigger;
+    anchorRect: { left: number; top: number; bottom: number } | null;
+    noteContext: string;
+  } | null>(null);
+  const editorInstanceRef = useRef<Editor | null>(null);
 
   slashStateRef.current = slashState;
   slashIndexRef.current = slashIndex;
   wikilinkStateRef.current = wikilinkState;
   wikilinkIndexRef.current = wikilinkIndex;
+
+  const handleInlineAiTrigger = useCallback((ctx: InlineAiTrigger) => {
+    if (onTriggerInlineAiRef.current) {
+      onTriggerInlineAiRef.current(ctx);
+      return;
+    }
+    const { anchorRect, noteContext } = extractInlineAiContext(
+      editorInstanceRef.current,
+      ctx,
+    );
+    setStandaloneInlineAi({
+      trigger: ctx,
+      anchorRect,
+      noteContext,
+    });
+  }, []);
+  const handleInlineAiTriggerRef = useRef(handleInlineAiTrigger);
+  handleInlineAiTriggerRef.current = handleInlineAiTrigger;
 
   const initialDoc = useMemo(
     () => parseMarkdownToTiptap(initialRaw).doc,
@@ -211,7 +241,7 @@ export function NotionEditor({
         }
         return false;
       },
-      onTriggerInlineAi: () => onTriggerInlineAiRef.current,
+      onTriggerInlineAi: () => handleInlineAiTriggerRef.current,
       onRequestImageInsert: () => setImageModalOpen(true),
     });
 
@@ -269,9 +299,11 @@ export function NotionEditor({
     editable: !readOnly,
     immediatelyRender: true,
     onCreate: ({ editor: created }) => {
+      editorInstanceRef.current = created;
       onEditorReadyRef.current?.(created);
     },
     onDestroy: () => {
+      editorInstanceRef.current = null;
       onEditorReadyRef.current?.(null);
     },
     onUpdate: ({ editor: updated, transaction }) => {
@@ -327,6 +359,7 @@ export function NotionEditor({
       setWikilinkIndex(0);
       setImageModalOpen(false);
       setImageUrlDraft("");
+      setStandaloneInlineAi(null);
     }
 
     isExternalSyncRef.current = true;
@@ -429,13 +462,13 @@ export function NotionEditor({
         editor={editor}
         notePath={notePath}
         containerRef={containerRef}
-        onTriggerInlineAi={onTriggerInlineAi}
+        onTriggerInlineAi={handleInlineAiTrigger}
       />
 
       <BubbleMenuBar
         editor={editor}
         notePath={notePath}
-        onTriggerInlineAi={onTriggerInlineAi}
+        onTriggerInlineAi={handleInlineAiTrigger}
       />
 
       <EditorContent
@@ -454,6 +487,30 @@ export function NotionEditor({
         selectedIndex={wikilinkIndex}
         onSelectIndex={setWikilinkIndex}
       />
+
+      {standaloneInlineAi && editor && (
+        <InlineAiPopover
+          trigger={standaloneInlineAi.trigger}
+          notePath={notePath}
+          noteContext={standaloneInlineAi.noteContext}
+          anchorRect={standaloneInlineAi.anchorRect}
+          onAccept={(text, mode) => {
+            applyInlineAiToEditor(
+              editor,
+              standaloneInlineAi.trigger,
+              text,
+              mode,
+            );
+            setStandaloneInlineAi(null);
+          }}
+          onClose={() => {
+            setStandaloneInlineAi(null);
+            if (!editor.isDestroyed) {
+              editor.view.focus();
+            }
+          }}
+        />
+      )}
 
       {imageModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20">

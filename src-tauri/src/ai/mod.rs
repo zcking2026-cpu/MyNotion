@@ -1,0 +1,10 @@
+pub mod snapshots;
+pub mod vault_tools;
+
+pub use snapshots::{
+    revert_ai_snapshot_with_deps, AiSnapshot, RevertAction, SnapshotStore,
+};
+pub use vault_tools::{
+    execute_vault_tool_with_deps, list_vault_tool_definitions, vault_tool_llm_definitions,
+    DiffChangeKind, FileDiffPreview, VaultToolDefinition, VaultToolResult,
+};

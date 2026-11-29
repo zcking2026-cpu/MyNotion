@@ -1,9 +1,11 @@
+pub mod ai;
 pub mod app_paths;
 pub mod index;
 pub mod llm;
 pub mod secrets;
 pub mod vault;
 
+use ai::SnapshotStore;
 use app_paths::AppPaths;
 use index::{GlobalDb, IndexError, VaultDb};
 use llm::StreamRegistry;
@@ -30,12 +32,13 @@ pub struct ActiveVault {
 }
 
 /// Shared application state managed by Tauri.
-/// Subsequent tasks extend this with AI and MCP managers.
+/// Subsequent tasks extend this with MCP managers.
 pub struct AppState {
     pub app_paths: AppPaths,
     pub global_db: GlobalDb,
     pub secrets: SecretStore,
     pub llm_streams: StreamRegistry,
+    pub ai_snapshots: SnapshotStore,
     pub active_vault: Mutex<Option<ActiveVault>>,
     pub self_writes: Arc<SelfWriteTracker>,
 }
@@ -51,6 +54,7 @@ impl AppState {
             global_db,
             secrets,
             llm_streams: StreamRegistry::default(),
+            ai_snapshots: SnapshotStore::default(),
             active_vault: Mutex::new(None),
             self_writes: Arc::new(SelfWriteTracker::default()),
         })
@@ -69,10 +73,15 @@ impl Default for AppState {
 }
 
 pub mod commands {
+    use crate::ai::{
+        execute_vault_tool_with_deps, list_vault_tool_definitions as list_vault_tools_impl,
+        revert_ai_snapshot_with_deps, VaultToolDefinition, VaultToolResult,
+    };
     use crate::app_paths::{sha256_hex, AppPaths};
     use crate::index::{
-        BacklinkHit, DatabaseQuery, DatabaseRow, DatabaseViewSchema, LlmProviderRecord,
-        RecentVault, SearchHit, SearchQuery, TaskFilter, TaskItem, VaultDb,
+        ApprovalPolicy, BacklinkHit, DatabaseQuery, DatabaseRow, DatabaseViewSchema,
+        LlmProviderRecord, RecentVault, SearchHit, SearchQuery, TaskFilter, TaskItem,
+        ToolApprovalRecord, VaultDb,
     };
     use crate::llm::{
         delete_llm_provider_impl, list_llm_providers_impl, llm_abort_stream_impl,
@@ -442,6 +451,75 @@ pub mod commands {
         Ok(llm_abort_stream_impl(&state.llm_streams, &stream_id))
     }
 
+    /// Return metadata and JSON schemas for all 10 built-in Vault AI tools.
+    #[tauri::command]
+    pub fn list_vault_tool_definitions() -> Vec<VaultToolDefinition> {
+        list_vault_tools_impl()
+    }
+
+    /// Execute (or dry-run preview) a built-in Vault AI tool against the active Vault.
+    #[tauri::command]
+    pub fn execute_vault_tool(
+        name: String,
+        args: serde_json::Value,
+        preview_only: bool,
+        state: State<'_, AppState>,
+    ) -> Result<VaultToolResult, String> {
+        let (fs, db) = active_fs_and_db(&state).map_err(|err| err.to_string())?;
+        execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &state.self_writes,
+            &state.ai_snapshots,
+            &name,
+            args,
+            preview_only,
+        )
+    }
+
+    /// Revert a previously applied AI tool mutation by `snapshot_id` inside the active Vault.
+    #[tauri::command]
+    pub fn revert_ai_snapshot(
+        snapshot_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<String>, String> {
+        let (fs, db) = active_fs_and_db(&state).map_err(|err| err.to_string())?;
+        revert_ai_snapshot_with_deps(&fs, &db, &state.self_writes, &state.ai_snapshots, &snapshot_id)
+    }
+
+    /// Get the per-vault approval policy for `tool_id` (`ask` by default).
+    #[tauri::command]
+    pub fn get_tool_approval_policy(
+        tool_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<ApprovalPolicy, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.get_tool_approval_policy(&tool_id)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Set the per-vault approval policy for `tool_id` in the active Vault's SQLite DB.
+    #[tauri::command]
+    pub fn set_tool_approval_policy(
+        tool_id: String,
+        policy: ApprovalPolicy,
+        state: State<'_, AppState>,
+    ) -> Result<(), String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.set_tool_approval_policy(&tool_id, policy)
+            .map_err(|err| err.to_string())
+    }
+
+    /// List all explicitly configured tool approval policies for the active Vault.
+    #[tauri::command]
+    pub fn list_tool_approval_policies(
+        state: State<'_, AppState>,
+    ) -> Result<Vec<ToolApprovalRecord>, String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        db.list_tool_approval_policies()
+            .map_err(|err| err.to_string())
+    }
+
     fn active_fs(state: &AppState) -> Result<VaultFs, VaultError> {
         let guard = state
             .active_vault
@@ -537,6 +615,21 @@ pub mod commands {
         }
     }
 
+    /// Record self-write hash BEFORE writing raw bytes to disk so watcher threads never race ahead.
+    pub fn write_note_bytes_with_tracking(
+        fs: &VaultFs,
+        self_writes: &SelfWriteTracker,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<WriteReceipt, VaultError> {
+        let (_, norm) = fs.resolve_safe(rel_path)?;
+        if !norm.is_empty() {
+            let expected_hash = sha256_hex(bytes);
+            self_writes.record(&norm, &expected_hash);
+        }
+        fs.write_note_bytes_atomic(rel_path, bytes)
+    }
+
     /// Record self-write hash BEFORE writing to disk so watcher threads never race ahead.
     pub fn write_note_with_tracking(
         fs: &VaultFs,
@@ -544,12 +637,7 @@ pub mod commands {
         rel_path: &str,
         content: &str,
     ) -> Result<WriteReceipt, VaultError> {
-        let (_, norm) = fs.resolve_safe(rel_path)?;
-        if !norm.is_empty() {
-            let expected_hash = sha256_hex(content.as_bytes());
-            self_writes.record(&norm, &expected_hash);
-        }
-        fs.write_note_atomic(rel_path, content)
+        write_note_bytes_with_tracking(fs, self_writes, rel_path, content.as_bytes())
     }
 
     /// Patch YAML Frontmatter atomically with self-write tracking and immediate SQLite re-index.
@@ -602,7 +690,7 @@ pub mod commands {
         Ok(receipt)
     }
 
-    fn build_default_note_content(title: &str) -> String {
+    pub fn build_default_note_content(title: &str) -> String {
         let trimmed = title.trim();
         let display_title = if trimmed.is_empty() {
             "Untitled"
@@ -622,12 +710,14 @@ pub mod commands {
 
 pub use commands::{
     app_health, apply_move_note, create_folder, create_note_file, create_starter_vault,
-    delete_llm_provider, delete_vault_entry, extract_tasks, fetch_bookmark_metadata,
-    get_backlinks, get_fold_state, get_folder_view_schema, get_global_setting, get_recent_vaults,
-    list_llm_providers, list_vault_tree, llm_abort_stream, llm_stream_chat, llm_test_connection,
-    open_vault, patch_note_frontmatter, plan_move_note, query_database_notes, read_note_file,
-    save_folder_view_schema, save_llm_provider, save_vault_asset, search_notes, set_fold_state,
-    set_global_setting, write_note_file, AppHealthInfo, VaultInfo,
+    delete_llm_provider, delete_vault_entry, execute_vault_tool, extract_tasks,
+    fetch_bookmark_metadata, get_backlinks, get_fold_state, get_folder_view_schema,
+    get_global_setting, get_recent_vaults, get_tool_approval_policy, list_llm_providers,
+    list_tool_approval_policies, list_vault_tool_definitions, list_vault_tree, llm_abort_stream,
+    llm_stream_chat, llm_test_connection, open_vault, patch_note_frontmatter, plan_move_note,
+    query_database_notes, read_note_file, revert_ai_snapshot, save_folder_view_schema,
+    save_llm_provider, save_vault_asset, search_notes, set_fold_state, set_global_setting,
+    set_tool_approval_policy, write_note_file, AppHealthInfo, VaultInfo,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -668,6 +758,12 @@ pub fn run() {
             commands::llm_test_connection,
             commands::llm_stream_chat,
             commands::llm_abort_stream,
+            commands::list_vault_tool_definitions,
+            commands::execute_vault_tool,
+            commands::revert_ai_snapshot,
+            commands::get_tool_approval_policy,
+            commands::set_tool_approval_policy,
+            commands::list_tool_approval_policies,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MyNotion application");
