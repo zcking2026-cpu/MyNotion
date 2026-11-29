@@ -10,7 +10,11 @@ import { type ReactNode, useCallback, useEffect } from "react";
 import { NotionEditor } from "../editor/NotionEditor";
 import { splitWikilinkTarget } from "../editor/extensions/WikilinkNode";
 import { resolveWikilinkNote } from "../editor/extensions/WikilinkNode";
-import { listenVaultFsEvents } from "../../lib/tauri";
+import {
+  isTauriRuntime,
+  listenVaultFsEvents,
+  registerWindowCloseFlush,
+} from "../../lib/tauri";
 import {
   registerTabEditor,
   useEditorStore,
@@ -59,6 +63,7 @@ export function WorkspaceLayout({
   const resolveConflictKeepMine = useVaultStore(
     (s) => s.resolveConflictKeepMine,
   );
+  const restoreDeletedTab = useVaultStore((s) => s.restoreDeletedTab);
   const handleExternalFsEvent = useVaultStore((s) => s.handleExternalFsEvent);
   const closeFolderView = useVaultStore((s) => s.closeFolderView);
 
@@ -115,13 +120,37 @@ export function WorkspaceLayout({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [flushSave, toggleCommandPalette, toggleSplitPane]);
 
-  // Flush dirty non-conflicted tabs on window unload
+  // Flush dirty non-conflicted tabs on Tauri window close & browser beforeunload
   useEffect(() => {
-    const onBeforeUnload = () => {
-      void flushSave();
+    let unlistenWindowClose: (() => void) | null = null;
+    let active = true;
+
+    void registerWindowCloseFlush(() => flushSave()).then((fn) => {
+      if (active) {
+        unlistenWindowClose = fn;
+      } else {
+        fn();
+      }
+    });
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasDirty = useVaultStore
+        .getState()
+        .openTabs.some((t) => t.isDirty);
+      if (hasDirty) {
+        void flushSave();
+        if (!isTauriRuntime()) {
+          e.preventDefault();
+          e.returnValue = "";
+        }
+      }
     };
     window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      active = false;
+      unlistenWindowClose?.();
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
   }, [flushSave]);
 
   const handleOpenWikilink = useCallback(
@@ -186,7 +215,7 @@ export function WorkspaceLayout({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => void flushSave(tab.id)}
+                onClick={() => void restoreDeletedTab(tab.id)}
                 className="rounded bg-red-700 px-2.5 py-1 font-medium text-white hover:bg-red-800"
               >
                 Save to Restore

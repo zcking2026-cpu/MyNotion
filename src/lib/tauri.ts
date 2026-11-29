@@ -1,5 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 export interface AppHealthInfo {
@@ -386,8 +387,112 @@ export async function listenVaultFsEvents(
   return unlisten;
 }
 
+export async function registerWindowCloseFlush(
+  onFlushBeforeClose: () => Promise<boolean>,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const win = getCurrentWindow();
+  let closing = false;
+  const unlisten = await win.onCloseRequested(async (event) => {
+    if (closing) {
+      return;
+    }
+    event.preventDefault();
+    closing = true;
+    try {
+      await onFlushBeforeClose();
+    } finally {
+      await win.destroy();
+    }
+  });
+  return unlisten;
+}
+
+const SAFE_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|webp|gif);(?:charset=[a-z0-9-]+;)?base64,[a-z0-9+/=\s]+$/i;
+
 /**
- * Resolve a cover or image source (remote URL, data URI, or vault-relative path) for rendering.
+ * Resolve a safe vault-relative POSIX path relative to `noteRelPath`.
+ * Returns `null` if the path attempts to escape the Vault root or contains invalid characters.
+ */
+export function resolveSafeVaultRelativePath(
+  noteRelPath: string,
+  relSrc: string,
+): string | null {
+  const trimmed = relSrc.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\") ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    trimmed.includes(":")
+  ) {
+    return null;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return null;
+  }
+
+  const noteParts = noteRelPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter(Boolean)
+    .slice(0, -1);
+  const relParts = trimmed.replace(/\\/g, "/").split("/");
+  const combined = [...noteParts];
+
+  for (const part of relParts) {
+    if (!part || part === ".") {
+      continue;
+    }
+    if (part === "..") {
+      if (combined.length === 0) {
+        return null;
+      }
+      combined.pop();
+    } else {
+      combined.push(part);
+    }
+  }
+
+  if (combined.length === 0) {
+    return null;
+  }
+  return combined.join("/");
+}
+
+/**
+ * Validate whether an image/cover reference is safe (`https:`, `http:`, safe raster `data:image/*`,
+ * or a non-escaping vault-relative path). Rejects `javascript:`, `file:`, `asset:`, `data:image/svg+xml`, etc.
+ */
+export function isSafeAssetReference(
+  src: string,
+  noteRelPath = "untitled.md",
+): boolean {
+  const trimmed = src.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed) || trimmed.startsWith("//")) {
+    return false;
+  }
+  if (/^data:/i.test(trimmed)) {
+    return SAFE_DATA_IMAGE_RE.test(trimmed);
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "http:" || parsed.protocol === "https:";
+    } catch {
+      return false;
+    }
+  }
+  return resolveSafeVaultRelativePath(noteRelPath, trimmed) !== null;
+}
+
+/**
+ * Resolve a cover or image source (safe remote HTTP(S) URL, raster data URI, or vault-relative path).
+ * Returns `""` if the source uses a disallowed scheme or escapes the vault.
  */
 export function resolveVaultAssetSrc(
   vaultPath: string | null,
@@ -395,30 +500,33 @@ export function resolveVaultAssetSrc(
   src: string,
 ): string {
   const trimmed = src.trim();
-  if (!trimmed) {
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed) || trimmed.startsWith("//")) {
     return "";
   }
-  if (/^(?:https?:|data:|blob:|asset:)/i.test(trimmed)) {
-    return trimmed;
+  if (/^data:/i.test(trimmed)) {
+    return SAFE_DATA_IMAGE_RE.test(trimmed) ? trimmed : "";
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.href;
+      }
+    } catch {
+      return "";
+    }
+    return "";
+  }
+
+  const resolvedRel = resolveSafeVaultRelativePath(noteRelPath, trimmed);
+  if (!resolvedRel) {
+    return "";
   }
   if (!vaultPath || !isTauriRuntime()) {
-    return trimmed;
+    return resolvedRel;
   }
   const normVault = vaultPath.replace(/[\\/]+$/, "");
-  const noteParts = noteRelPath.replace(/\\/g, "/").split("/").slice(0, -1);
-  const relParts = trimmed.replace(/\\/g, "/").split("/");
-  const combined = [...noteParts];
-  for (const part of relParts) {
-    if (!part || part === ".") {
-      continue;
-    }
-    if (part === "..") {
-      combined.pop();
-    } else {
-      combined.push(part);
-    }
-  }
   const sep = normVault.includes("\\") ? "\\" : "/";
-  const absPath = `${normVault}${sep}${combined.join(sep)}`;
+  const absPath = `${normVault}${sep}${resolvedRel.split("/").join(sep)}`;
   return convertFileSrc(absPath);
 }

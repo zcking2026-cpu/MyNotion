@@ -162,9 +162,13 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     if (toRel === fromRel) {
       return;
     }
-    const result = await renameOrMoveEntry(fromRel, toRel);
-    if (!result.moved && result.error) {
-      showToast(result.error, "warning");
+    try {
+      const result = await renameOrMoveEntry(fromRel, toRel);
+      if (!result.moved && result.error) {
+        showToast(result.error, "warning");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "error");
     }
   };
 
@@ -185,7 +189,9 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
       return;
     }
 
-    const dirtyAffected = openTabs.some((t) => t.isDirty && !t.conflict);
+    const dirtyAffected = openTabs.some(
+      (t) => t.isDirty && !t.conflict && !t.deletedOnDisk,
+    );
     if (dirtyAffected) {
       showToast("Saving unsaved edits before moving note...", "info");
     }
@@ -211,14 +217,20 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
       return (
         <div key={node.rel_path}>
           <div
+            data-folder-rel={node.rel_path}
+            data-drag-over={dragOverDir === node.rel_path ? "true" : "false"}
             onDragOver={(e) => {
               if (e.dataTransfer.types.includes("text/mynotion-relpath")) {
                 e.preventDefault();
+                e.stopPropagation();
                 setDragOverDir(node.rel_path);
               }
             }}
-            onDragLeave={() => {
-              if (dragOverDir === node.rel_path) {
+            onDragLeave={(e) => {
+              if (
+                dragOverDir === node.rel_path &&
+                !e.currentTarget.contains(e.relatedTarget as Node | null)
+              ) {
                 setDragOverDir(null);
               }
             }}
@@ -673,8 +685,11 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
             setDragOverDir("");
           }
         }}
-        onDragLeave={() => {
-          if (dragOverDir === "") {
+        onDragLeave={(e) => {
+          if (
+            dragOverDir === "" &&
+            !e.currentTarget.contains(e.relatedTarget as Node | null)
+          ) {
             setDragOverDir(null);
           }
         }}

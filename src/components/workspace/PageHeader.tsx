@@ -12,7 +12,11 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { parseFrontmatter, patchFrontmatter } from "../../lib/markdown";
-import { resolveVaultAssetSrc, saveVaultAsset } from "../../lib/tauri";
+import {
+  isSafeAssetReference,
+  resolveVaultAssetSrc,
+  saveVaultAsset,
+} from "../../lib/tauri";
 import { useEditorStore } from "../../stores/editorStore";
 import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
 
@@ -72,22 +76,115 @@ const COVER_GRADIENTS: { id: string; label: string; css: string }[] = [
   },
 ];
 
-function resolveCoverStyle(
+const ALLOWED_GRADIENT_FUNCS = new Set([
+  "linear-gradient",
+  "radial-gradient",
+  "rgb",
+  "rgba",
+  "hsl",
+  "hsla",
+]);
+
+/**
+ * Strictly validate a CSS cover gradient against injection (`url(...)`, `;`, `expression(...)`,
+ * trailing declarations after closing paren, etc.). Returns normalized gradient CSS or `null`.
+ */
+export function sanitizeCoverGradient(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const preset = COVER_GRADIENTS.find((g) => g.id === trimmed);
+  if (preset) {
+    return preset.css;
+  }
+  if (!/^(?:linear|radial)-gradient\(/i.test(trimmed)) {
+    return null;
+  }
+  // Reject dangerous chars, CSS escapes, quotes, semicolons, comments, or at-rules
+  if (/[;{}'"\\@]|\/\*/.test(trimmed)) {
+    return null;
+  }
+  if (!/^[a-zA-Z0-9\s,#%().+-]+$/.test(trimmed)) {
+    return null;
+  }
+  // Ensure every CSS function invocation is in the strict allowlist
+  const funcMatches = trimmed.matchAll(/([a-zA-Z-]+)\s*\(/g);
+  for (const match of funcMatches) {
+    if (!ALLOWED_GRADIENT_FUNCS.has(match[1].toLowerCase())) {
+      return null;
+    }
+  }
+  // Verify balanced parentheses where depth reaches 0 ONLY at the final character
+  let depth = 0;
+  const openIdx = trimmed.indexOf("(");
+  for (let i = openIdx; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) {
+        return null;
+      }
+      if (depth === 0 && i !== trimmed.length - 1) {
+        return null;
+      }
+    }
+  }
+  return depth === 0 ? trimmed : null;
+}
+
+export function validateCoverInput(
+  raw: string,
+  noteRelPath: string,
+): { valid: boolean; value?: string; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { valid: false, error: "Enter an image URL, vault path, or gradient." };
+  }
+  if (COVER_GRADIENTS.some((g) => g.id === trimmed)) {
+    return { valid: true, value: trimmed };
+  }
+  if (/^(?:linear|radial)-gradient\(/i.test(trimmed)) {
+    const safeGrad = sanitizeCoverGradient(trimmed);
+    return safeGrad
+      ? { valid: true, value: safeGrad }
+      : { valid: false, error: "Unsafe or malformed CSS gradient." };
+  }
+  if (isSafeAssetReference(trimmed, noteRelPath)) {
+    return { valid: true, value: trimmed };
+  }
+  return {
+    valid: false,
+    error: "Only https://, http://, raster data:image/*, or vault-relative paths are allowed.",
+  };
+}
+
+export function resolveCoverStyle(
   cover: string,
   vaultPath: string | null,
   noteRelPath: string,
-): { kind: "gradient"; css: string } | { kind: "image"; src: string } {
-  const gradientPreset = COVER_GRADIENTS.find((g) => g.id === cover);
-  if (gradientPreset) {
-    return { kind: "gradient", css: gradientPreset.css };
+):
+  | { kind: "gradient"; css: string }
+  | { kind: "image"; src: string }
+  | { kind: "invalid" } {
+  const trimmed = cover.trim();
+  if (!trimmed) {
+    return { kind: "invalid" };
   }
-  if (/^(?:linear|radial)-gradient\(/i.test(cover)) {
-    return { kind: "gradient", css: cover };
+  const safeGradient = sanitizeCoverGradient(trimmed);
+  if (safeGradient) {
+    return { kind: "gradient", css: safeGradient };
   }
-  return {
-    kind: "image",
-    src: resolveVaultAssetSrc(vaultPath, noteRelPath, cover),
-  };
+  if (/^(?:gradient:|(?:linear|radial)-gradient\()/i.test(trimmed)) {
+    return { kind: "invalid" };
+  }
+  const resolvedSrc = resolveVaultAssetSrc(vaultPath, noteRelPath, trimmed);
+  if (!resolvedSrc) {
+    return { kind: "invalid" };
+  }
+  return { kind: "image", src: resolvedSrc };
 }
 
 function computeBodyStats(body: string): { words: number; chars: number } {
@@ -121,6 +218,7 @@ export function PageHeader({ tab }: PageHeaderProps) {
   const [customEmoji, setCustomEmoji] = useState("");
   const [coverMenuOpen, setCoverMenuOpen] = useState(false);
   const [coverUrlDraft, setCoverUrlDraft] = useState("");
+  const [coverError, setCoverError] = useState<string | null>(null);
   const [coverImgFailed, setCoverImgFailed] = useState(false);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const lastTabIdRef = useRef(tab.id);
@@ -292,9 +390,11 @@ export function PageHeader({ tab }: PageHeaderProps) {
               className="h-full w-full"
               style={{ background: coverRender.css }}
             />
-          ) : coverImgFailed ? (
+          ) : coverRender.kind === "invalid" || coverImgFailed ? (
             <div className="flex h-full w-full items-center justify-center bg-[var(--mn-surface)] text-xs text-[var(--mn-muted)]">
-              Unable to load cover: {tab.cover}
+              {coverRender.kind === "invalid"
+                ? "Blocked unsafe cover source"
+                : `Unable to load cover: ${tab.cover}`}
             </div>
           ) : (
             <img
@@ -447,29 +547,44 @@ export function PageHeader({ tab }: PageHeaderProps) {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const val = coverUrlDraft.trim();
-                  if (val) {
-                    applyFrontmatterPatch({ cover: val });
-                    setCoverUrlDraft("");
+                  const validation = validateCoverInput(coverUrlDraft, tab.relPath);
+                  if (!validation.valid || !validation.value) {
+                    setCoverError(validation.error ?? "Invalid cover URL.");
+                    return;
                   }
+                  setCoverError(null);
+                  applyFrontmatterPatch({ cover: validation.value });
+                  setCoverUrlDraft("");
                   setCoverMenuOpen(false);
                 }}
-                className="mb-2 flex gap-1.5"
+                className="mb-2 space-y-1.5"
               >
-                <input
-                  type="text"
-                  value={coverUrlDraft}
-                  onChange={(e) => setCoverUrlDraft(e.target.value)}
-                  placeholder="Paste image URL or path..."
-                  aria-label="Cover image URL"
-                  className="min-w-0 flex-1 rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="rounded bg-[var(--mn-accent)] px-2 py-1 text-xs text-[var(--mn-accent-fg)]"
-                >
-                  Apply
-                </button>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={coverUrlDraft}
+                    onChange={(e) => {
+                      setCoverUrlDraft(e.target.value);
+                      if (coverError) {
+                        setCoverError(null);
+                      }
+                    }}
+                    placeholder="Paste https:// URL or vault path..."
+                    aria-label="Cover image URL"
+                    className="min-w-0 flex-1 rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded bg-[var(--mn-accent)] px-2 py-1 text-xs text-[var(--mn-accent-fg)]"
+                  >
+                    Apply
+                  </button>
+                </div>
+                {coverError && (
+                  <p role="alert" className="text-[11px] text-red-600 dark:text-red-400">
+                    {coverError}
+                  </p>
+                )}
               </form>
 
               <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1.5 text-xs hover:bg-[var(--mn-hover)]">

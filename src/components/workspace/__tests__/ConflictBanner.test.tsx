@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
 import { useVaultStore } from "../../../stores/vaultStore";
@@ -6,6 +6,7 @@ import { ConflictBanner } from "../ConflictBanner";
 
 describe("ConflictBanner", () => {
   afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
     useVaultStore.getState().resetStore?.();
   });
