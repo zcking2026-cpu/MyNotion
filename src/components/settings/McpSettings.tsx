@@ -455,6 +455,10 @@ export function McpSettings() {
   const modeRef = useRef<McpEditorMode>(mode);
   modeRef.current = mode;
   const [formDrafts, setFormDrafts] = useState<ServerDraft[]>([]);
+  const [hasUnsavedFormEdits, setHasUnsavedFormEdits] = useState(false);
+  const hasUnsavedFormEditsRef = useRef(false);
+  hasUnsavedFormEditsRef.current = hasUnsavedFormEdits;
+  const lastHydratedConfigRef = useRef<string | null>(null);
   const [rawJsonDraft, setRawJsonDraft] = useState(configJson);
   const [editingServerId, setEditingServerId] = useState<string | null>(null);
   const [editorDraft, setEditorDraft] = useState<ServerDraft | null>(null);
@@ -475,28 +479,37 @@ export function McpSettings() {
   }, [loadAll]);
 
   useEffect(() => {
-    const parsed = parseRawConfigJson(configJson);
-    if (parsed.ok && parsed.drafts.length > 0) {
-      setFormDrafts(parsed.drafts);
-      if (modeRef.current !== "json") {
+    const configChanged = lastHydratedConfigRef.current !== configJson;
+    if (configChanged) {
+      lastHydratedConfigRef.current = configJson;
+      const parsed = parseRawConfigJson(configJson);
+      if (parsed.ok && parsed.drafts.length > 0) {
+        setFormDrafts(parsed.drafts);
+        setRawJsonDraft(configJson);
+      } else if (servers.length > 0) {
+        setFormDrafts(servers.map(serverStatusToDraft));
+        setRawJsonDraft(buildConfigJsonFromServers(servers));
+      } else {
+        setFormDrafts([]);
         setRawJsonDraft(configJson);
       }
-    } else if (servers.length > 0) {
+      setHasUnsavedFormEdits(false);
+      return;
+    }
+
+    // `servers` changed without `configJson` changing (e.g., connect/disconnect/vault override).
+    // Only backfill empty initial drafts if user does NOT have unsaved form edits.
+    if (
+      !hasUnsavedFormEditsRef.current &&
+      formDrafts.length === 0 &&
+      servers.length > 0
+    ) {
       setFormDrafts(servers.map(serverStatusToDraft));
       if (modeRef.current !== "json") {
         setRawJsonDraft(buildConfigJsonFromServers(servers));
       }
-    } else {
-      setFormDrafts([]);
-      if (modeRef.current !== "json") {
-        setRawJsonDraft(configJson);
-      }
     }
-  }, [configJson, servers]);
-
-  useEffect(() => {
-    setRawJsonDraft(configJson);
-  }, [configJson]);
+  }, [configJson, formDrafts.length, servers]);
 
   const statusById = useMemo(() => {
     const map = new Map<string, McpServerStatusInfo>();
@@ -536,6 +549,7 @@ export function McpSettings() {
       return;
     }
     setFormDrafts(parsed.drafts);
+    setHasUnsavedFormEdits(rawJsonDraft !== configJson);
     setEditingServerId(null);
     setAddingNew(false);
     setEditorDraft(null);
@@ -552,12 +566,31 @@ export function McpSettings() {
     }
     try {
       await saveConfigJson(rawJsonDraft);
+      setHasUnsavedFormEdits(false);
       setEditingServerId(null);
       setAddingNew(false);
       setEditorDraft(null);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleSaveFormDrafts = async () => {
+    setLocalError(null);
+    clearError();
+    const serialized = serializeServerDraftsToJson(formDrafts);
+    try {
+      await saveConfigJson(serialized);
+      setHasUnsavedFormEdits(false);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const runStoreAction = (promise: Promise<unknown>) => {
+    void promise.catch(() => {
+      // Errors are surfaced via useMcpStore `error` state.
+    });
   };
 
   const openAddServerForm = () => {
@@ -619,6 +652,7 @@ export function McpSettings() {
     const serialized = serializeServerDraftsToJson(nextDrafts);
     try {
       await saveConfigJson(serialized);
+      setHasUnsavedFormEdits(false);
       closeInlineEditor();
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
@@ -632,6 +666,7 @@ export function McpSettings() {
     const serialized = serializeServerDraftsToJson(nextDrafts);
     try {
       await saveConfigJson(serialized);
+      setHasUnsavedFormEdits(false);
       if (editingServerId === serverId) {
         closeInlineEditor();
       }
@@ -1128,6 +1163,22 @@ export function McpSettings() {
         </div>
       ) : (
         <div className="space-y-3">
+          {hasUnsavedFormEdits && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50/70 px-3 py-2 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+              <span>
+                You have unsaved MCP configuration changes from the JSON editor.
+              </span>
+              <button
+                type="button"
+                disabled={isSavingConfig}
+                onClick={() => void handleSaveFormDrafts()}
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] hover:opacity-90 disabled:opacity-50"
+              >
+                <Save className="h-3 w-3" />
+                <span>Save Configuration</span>
+              </button>
+            </div>
+          )}
           {addingNew && editorDraft && renderInlineServerForm(editorDraft)}
 
           {isLoading && formDrafts.length === 0 ? (
@@ -1290,7 +1341,9 @@ export function McpSettings() {
                             <button
                               type="button"
                               disabled={isBusy}
-                              onClick={() => void disconnectServer(draft.id)}
+                              onClick={() =>
+                                runStoreAction(disconnectServer(draft.id))
+                              }
                               className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--mn-hover)] disabled:opacity-50"
                             >
                               {busyAction === "disconnecting" ? (
@@ -1304,7 +1357,9 @@ export function McpSettings() {
                             <button
                               type="button"
                               disabled={!draft.enabled || isBusy}
-                              onClick={() => void connectServer(draft.id)}
+                              onClick={() =>
+                                runStoreAction(connectServer(draft.id))
+                              }
                               className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--mn-hover)] disabled:opacity-50"
                             >
                               {busyAction === "connecting" ? (
@@ -1321,7 +1376,9 @@ export function McpSettings() {
                               <button
                                 type="button"
                                 disabled={isBusy}
-                                onClick={() => void oauthLogin(draft.id)}
+                                onClick={() =>
+                                  runStoreAction(oauthLogin(draft.id))
+                                }
                                 className="inline-flex items-center gap-1 rounded-md bg-purple-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-purple-700 disabled:opacity-50"
                               >
                                 {busyAction === "oauth_login" ? (
@@ -1336,7 +1393,9 @@ export function McpSettings() {
                                 <button
                                   type="button"
                                   disabled={isBusy}
-                                  onClick={() => void oauthLogin(draft.id)}
+                                  onClick={() =>
+                                    runStoreAction(oauthLogin(draft.id))
+                                  }
                                   className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--mn-hover)] disabled:opacity-50"
                                 >
                                   <span>Re-authorize</span>
@@ -1344,7 +1403,9 @@ export function McpSettings() {
                                 <button
                                   type="button"
                                   disabled={isBusy}
-                                  onClick={() => void oauthLogout(draft.id)}
+                                  onClick={() =>
+                                    runStoreAction(oauthLogout(draft.id))
+                                  }
                                   className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
                                 >
                                   <span>Sign Out</span>
@@ -1390,9 +1451,11 @@ export function McpSettings() {
                                   checked={effectiveEnabled}
                                   disabled={isBusy}
                                   onChange={(e) =>
-                                    void setVaultOverride(
-                                      draft.id,
-                                      e.target.checked,
+                                    runStoreAction(
+                                      setVaultOverride(
+                                        draft.id,
+                                        e.target.checked,
+                                      ),
                                     )
                                   }
                                 />
@@ -1404,7 +1467,9 @@ export function McpSettings() {
                                     type="button"
                                     disabled={isBusy}
                                     onClick={() =>
-                                      void setVaultOverride(draft.id, null)
+                                      runStoreAction(
+                                        setVaultOverride(draft.id, null),
+                                      )
                                     }
                                     className="rounded border border-[var(--mn-border)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                                   >
@@ -1486,10 +1551,12 @@ export function McpSettings() {
                                             value={policy}
                                             disabled={!activeVaultKey}
                                             onChange={(e) =>
-                                              void setToolPolicy(
-                                                tool.namespaced_name,
-                                                e.target
-                                                  .value as ApprovalPolicy,
+                                              runStoreAction(
+                                                setToolPolicy(
+                                                  tool.namespaced_name,
+                                                  e.target
+                                                    .value as ApprovalPolicy,
+                                                ),
                                               )
                                             }
                                             className="rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 text-[11px] focus:border-blue-500 focus:outline-none disabled:opacity-50"

@@ -630,24 +630,20 @@ async function executeToolInvocation(options: {
       return;
     }
 
-    if (executeExternalTool) {
-      const extOut = normalizeExternalOutput(
-        await executeExternalTool(rec.name, args),
-      );
-      rec.status = extOut.isError ? "error" : "applied";
-      rec.isError = extOut.isError;
-      rec.summary = extOut.summary;
-      rec.resultText = extOut.content;
-      if (extOut.isError) {
-        rec.errorMessage = extOut.content;
-      }
-      return;
-    }
-
+    // Prefer direct MCP tool dispatch via the captured (serverId, originalName)
+    // whenever the tool definition is MCP-backed (explicit serverId + originalName),
+    // or when no custom external executor was provided.
     const parsedMcp = rec.name.match(/^mcp__(.+?)__(.+)$/);
-    const serverId = extDef?.serverId ?? parsedMcp?.[1];
-    const toolName = extDef?.originalName ?? parsedMcp?.[2];
-    if (serverId && toolName && mcpCallToolFn) {
+    const hasExactMcpTarget = Boolean(extDef?.serverId && extDef?.originalName);
+    const shouldUseDirectMcp =
+      Boolean(mcpCallToolFn) &&
+      (hasExactMcpTarget
+        ? Boolean(extDef?.mcpManaged || !executeExternalTool)
+        : Boolean(parsedMcp && !executeExternalTool));
+
+    if (shouldUseDirectMcp && mcpCallToolFn) {
+      const serverId = extDef?.serverId ?? parsedMcp![1];
+      const toolName = extDef?.originalName ?? parsedMcp![2];
       const mcpRes = await mcpCallToolFn(serverId, toolName, args);
       const textContent =
         mcpRes.text ||
@@ -662,6 +658,20 @@ async function executeToolInvocation(options: {
       rec.resultText = textContent;
       if (mcpRes.is_error) {
         rec.errorMessage = textContent;
+      }
+      return;
+    }
+
+    if (executeExternalTool) {
+      const extOut = normalizeExternalOutput(
+        await executeExternalTool(rec.name, args),
+      );
+      rec.status = extOut.isError ? "error" : "applied";
+      rec.isError = extOut.isError;
+      rec.summary = extOut.summary;
+      rec.resultText = extOut.content;
+      if (extOut.isError) {
+        rec.errorMessage = extOut.content;
       }
       return;
     }

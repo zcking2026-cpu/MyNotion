@@ -148,6 +148,20 @@ export function PromptArgumentModal({
     setValidationError(null);
   }, [prompt]);
 
+  useEffect(() => {
+    if (!prompt) {
+      return;
+    }
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [onCancel, prompt]);
+
   if (!prompt) {
     return null;
   }
@@ -172,6 +186,13 @@ export function PromptArgumentModal({
       role="dialog"
       aria-modal="true"
       aria-label="MCP prompt arguments"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          onCancel();
+        }
+      }}
       className="absolute bottom-full left-0 right-0 z-40 mb-1.5 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] p-3 text-xs shadow-2xl"
     >
       <div className="mb-2 flex items-start justify-between gap-2">
@@ -256,7 +277,6 @@ export function PromptArgumentModal({
         <div className="flex items-center justify-end gap-1.5 pt-1">
           <button
             type="button"
-            disabled={isSubmitting}
             onClick={onCancel}
             className="rounded-lg border border-[var(--mn-border)] px-2.5 py-1 text-[11px] hover:bg-[var(--mn-hover)]"
           >

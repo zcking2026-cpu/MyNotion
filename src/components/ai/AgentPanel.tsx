@@ -345,6 +345,7 @@ export function AgentPanel({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const promptHydrationGenRef = useRef(0);
 
   const vaultKey = vaultHash ?? vaultPath ?? null;
 
@@ -355,6 +356,10 @@ export function AgentPanel({
   }, [loadProviders, providers.length]);
 
   useEffect(() => {
+    promptHydrationGenRef.current += 1;
+    setIsHydratingPrompt(false);
+    setPendingPromptState(null);
+    setPromptModalError(null);
     if (vaultKey && useAiStore.getState().activeVaultKey !== vaultKey) {
       void syncVaultContext(vaultKey);
     }
@@ -362,6 +367,12 @@ export function AgentPanel({
       void syncMcpVaultContext(vaultKey);
     }
   }, [syncMcpVaultContext, syncVaultContext, vaultKey]);
+
+  useEffect(() => {
+    return () => {
+      promptHydrationGenRef.current += 1;
+    };
+  }, []);
 
   const mergedExternalTools = useMemo(() => {
     const storeTools = mapMcpToolsToToolDefinitions(
@@ -516,11 +527,14 @@ export function AgentPanel({
     setDismissedSlashKey(null);
 
     if (prompt.arguments && prompt.arguments.length > 0) {
+      promptHydrationGenRef.current += 1;
+      setIsHydratingPrompt(false);
       setPromptModalError(null);
       setPendingPromptState({ prompt, trigger: cleanTrigger });
       return;
     }
 
+    const myGen = ++promptHydrationGenRef.current;
     let inserted = "";
     try {
       if (onRunMcpPrompt) {
@@ -531,12 +545,26 @@ export function AgentPanel({
       } else {
         inserted = await hydrateMcpPrompt(prompt);
       }
+      if (promptHydrationGenRef.current !== myGen) {
+        return;
+      }
       await applyHydratedPromptText(inserted, cleanTrigger, false);
     } catch (err) {
+      if (promptHydrationGenRef.current !== myGen) {
+        return;
+      }
       useAiStore.setState({
         chatError: err instanceof Error ? err.message : String(err),
       });
     }
+  };
+
+  const handleCancelPromptModal = () => {
+    promptHydrationGenRef.current += 1;
+    setIsHydratingPrompt(false);
+    setPendingPromptState(null);
+    setPromptModalError(null);
+    setTimeout(() => textareaRef.current?.focus(), 0);
   };
 
   const handleSubmitPromptArguments = async (
@@ -547,6 +575,7 @@ export function AgentPanel({
       return;
     }
     const { prompt, trigger } = pendingPromptState;
+    const myGen = ++promptHydrationGenRef.current;
     setIsHydratingPrompt(true);
     setPromptModalError(null);
     try {
@@ -559,10 +588,16 @@ export function AgentPanel({
       } else {
         inserted = await hydrateMcpPrompt(prompt, args);
       }
+      if (promptHydrationGenRef.current !== myGen) {
+        return;
+      }
       setPendingPromptState(null);
       setIsHydratingPrompt(false);
       await applyHydratedPromptText(inserted, trigger, sendImmediately);
     } catch (err) {
+      if (promptHydrationGenRef.current !== myGen) {
+        return;
+      }
       setIsHydratingPrompt(false);
       setPromptModalError(err instanceof Error ? err.message : String(err));
     }
@@ -1004,11 +1039,7 @@ export function AgentPanel({
           prompt={pendingPromptState?.prompt ?? null}
           isSubmitting={isHydratingPrompt}
           error={promptModalError}
-          onCancel={() => {
-            setPendingPromptState(null);
-            setPromptModalError(null);
-            setTimeout(() => textareaRef.current?.focus(), 0);
-          }}
+          onCancel={handleCancelPromptModal}
           onSubmit={(args, sendImmediately) =>
             handleSubmitPromptArguments(args, sendImmediately)
           }

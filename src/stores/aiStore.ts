@@ -863,10 +863,6 @@ export const useAiStore = create<AiState>((set, get) => ({
           ...storeMcpTools.filter((t) => !seen.has(t.name)),
         ];
       })();
-      const effectiveExecuteExternalTool =
-        options.executeExternalTool ??
-        ((name: string, args: Record<string, unknown>) =>
-          useMcpStore.getState().executeMcpTool(name, args));
 
       const outcome = await runAgentTurn({
         sessionId,
@@ -874,7 +870,7 @@ export const useAiStore = create<AiState>((set, get) => ({
         history: llmHistory,
         signal: controller.signal,
         externalTools: effectiveExternalTools,
-        executeExternalTool: effectiveExecuteExternalTool,
+        executeExternalTool: options.executeExternalTool,
         onApprovalPolicyChanged: (toolName, policy) => {
           useMcpStore.getState().syncToolPolicyLocal(toolName, policy);
         },

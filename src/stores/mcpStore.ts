@@ -112,6 +112,7 @@ export function mapMcpToolsToToolDefinitions(tools: McpTool[]): ToolDefinition[]
     mutating: true,
     default_policy: "ask",
     source: "mcp",
+    mcpManaged: true,
     serverId: tool.server_id,
     serverName: tool.server_name,
   }));
@@ -266,8 +267,48 @@ const DEFAULT_CONFIG_JSON = '{\n  "mcpServers": {}\n}';
 
 let vaultSyncGeneration = 0;
 let loadGeneration = 0;
+let saveGeneration = 0;
+let storeResetGeneration = 0;
 
-export const useMcpStore = create<McpState>((set, get) => ({
+export const useMcpStore = create<McpState>((set, get) => {
+  const refreshAfterServerConnectionChange = async (
+    serverId: string,
+    updatedFallback: McpServerStatusInfo,
+    includeConfigJson = false,
+  ) => {
+    const myResetGen = storeResetGeneration;
+    const refreshVaultGen = vaultSyncGeneration;
+    const hasVaultNow = Boolean(get().activeVaultKey);
+
+    const [servers, latestJson, allCaps, activeCaps] = await Promise.all([
+      mcpListServers().catch(() =>
+        get().servers.map((s) => (s.id === serverId ? updatedFallback : s)),
+      ),
+      includeConfigJson
+        ? mcpGetConfigJson().catch(() => get().configJson)
+        : Promise.resolve(get().configJson),
+      mcpListCapabilities(false).catch(() => get().allCapabilities),
+      hasVaultNow
+        ? mcpListCapabilities(true).catch(() => EMPTY_MCP_CAPABILITIES)
+        : Promise.resolve(EMPTY_MCP_CAPABILITIES),
+    ]);
+
+    if (
+      storeResetGeneration !== myResetGen ||
+      vaultSyncGeneration !== refreshVaultGen
+    ) {
+      return;
+    }
+
+    set({
+      servers: servers.length > 0 ? servers : [updatedFallback],
+      ...(includeConfigJson ? { configJson: latestJson || get().configJson } : {}),
+      allCapabilities: allCaps,
+      activeCapabilities: hasVaultNow ? activeCaps : EMPTY_MCP_CAPABILITIES,
+    });
+  };
+
+  return {
   servers: [],
   configJson: DEFAULT_CONFIG_JSON,
   allCapabilities: EMPTY_MCP_CAPABILITIES,
@@ -284,6 +325,7 @@ export const useMcpStore = create<McpState>((set, get) => ({
   loadAll: async () => {
     const myLoadGen = ++loadGeneration;
     const myVaultGen = vaultSyncGeneration;
+    const myResetGen = storeResetGeneration;
     const hasVault = Boolean(get().activeVaultKey);
     set({ isLoading: true, error: null });
 
@@ -304,7 +346,11 @@ export const useMcpStore = create<McpState>((set, get) => ({
             : Promise.resolve([]),
         ]);
 
-      if (loadGeneration !== myLoadGen || vaultSyncGeneration !== myVaultGen) {
+      if (storeResetGeneration !== myResetGen || loadGeneration !== myLoadGen) {
+        return;
+      }
+      if (vaultSyncGeneration !== myVaultGen) {
+        set({ isLoading: false });
         return;
       }
 
@@ -328,7 +374,11 @@ export const useMcpStore = create<McpState>((set, get) => ({
         isLoading: false,
       });
     } catch (err) {
-      if (loadGeneration !== myLoadGen || vaultSyncGeneration !== myVaultGen) {
+      if (storeResetGeneration !== myResetGen || loadGeneration !== myLoadGen) {
+        return;
+      }
+      if (vaultSyncGeneration !== myVaultGen) {
+        set({ isLoading: false });
         return;
       }
       set({
@@ -340,6 +390,7 @@ export const useMcpStore = create<McpState>((set, get) => ({
 
   refreshCapabilities: async () => {
     const myVaultGen = vaultSyncGeneration;
+    const myResetGen = storeResetGeneration;
     const hasVault = Boolean(get().activeVaultKey);
     try {
       const [allCaps, activeCaps] = await Promise.all([
@@ -348,7 +399,10 @@ export const useMcpStore = create<McpState>((set, get) => ({
           ? mcpListCapabilities(true)
           : Promise.resolve(EMPTY_MCP_CAPABILITIES),
       ]);
-      if (vaultSyncGeneration !== myVaultGen) {
+      if (
+        storeResetGeneration !== myResetGen ||
+        vaultSyncGeneration !== myVaultGen
+      ) {
         return;
       }
       set({
@@ -362,13 +416,17 @@ export const useMcpStore = create<McpState>((set, get) => ({
 
   refreshToolPolicies: async () => {
     const myVaultGen = vaultSyncGeneration;
+    const myResetGen = storeResetGeneration;
     if (!get().activeVaultKey) {
       set({ toolPolicies: {} });
       return;
     }
     try {
       const records = await listToolApprovalPolicies();
-      if (vaultSyncGeneration !== myVaultGen) {
+      if (
+        storeResetGeneration !== myResetGen ||
+        vaultSyncGeneration !== myVaultGen
+      ) {
         return;
       }
       set({ toolPolicies: policyListToMap(records) });
@@ -380,12 +438,14 @@ export const useMcpStore = create<McpState>((set, get) => ({
   syncVaultContext: async (vaultKey: string | null) => {
     vaultSyncGeneration += 1;
     const myVaultGen = vaultSyncGeneration;
+    const myResetGen = storeResetGeneration;
 
     if (!vaultKey) {
       set({
         activeVaultKey: null,
         toolPolicies: {},
         activeCapabilities: EMPTY_MCP_CAPABILITIES,
+        isLoading: false,
       });
       // Keep global server connections intact; refresh sanitized global statuses safely.
       try {
@@ -393,7 +453,10 @@ export const useMcpStore = create<McpState>((set, get) => ({
           mcpListServers(),
           mcpListCapabilities(false),
         ]);
-        if (vaultSyncGeneration === myVaultGen) {
+        if (
+          storeResetGeneration === myResetGen &&
+          vaultSyncGeneration === myVaultGen
+        ) {
           set({ servers, allCapabilities: allCaps });
         }
       } catch {
@@ -405,12 +468,15 @@ export const useMcpStore = create<McpState>((set, get) => ({
     set({
       activeVaultKey: vaultKey,
       toolPolicies: {},
+      activeCapabilities: EMPTY_MCP_CAPABILITIES,
+      isLoading: false,
       error: null,
     });
 
     try {
-      const [rawServers, overrides, activeCaps, allCaps, policies] =
+      const [rawConfig, rawServers, overrides, activeCaps, allCaps, policies] =
         await Promise.all([
+          mcpGetConfigJson().catch(() => ""),
           mcpListServers(),
           mcpGetVaultOverrides().catch(() => []),
           mcpListCapabilities(true),
@@ -418,7 +484,10 @@ export const useMcpStore = create<McpState>((set, get) => ({
           listToolApprovalPolicies().catch(() => []),
         ]);
 
-      if (vaultSyncGeneration !== myVaultGen) {
+      if (
+        storeResetGeneration !== myResetGen ||
+        vaultSyncGeneration !== myVaultGen
+      ) {
         return;
       }
 
@@ -426,14 +495,22 @@ export const useMcpStore = create<McpState>((set, get) => ({
         ? rawServers
         : mergeServersWithVaultOverrides(rawServers, overrides);
 
+      const shouldUpdateConfig =
+        rawConfig.trim().length > 0 &&
+        !(rawConfig.includes('"mcpServers": {}') && mergedServers.length > 0);
+
       set({
         servers: mergedServers,
+        ...(shouldUpdateConfig ? { configJson: rawConfig } : {}),
         activeCapabilities: activeCaps,
         allCapabilities: allCaps,
         toolPolicies: policyListToMap(policies),
       });
     } catch (err) {
-      if (vaultSyncGeneration !== myVaultGen) {
+      if (
+        storeResetGeneration !== myResetGen ||
+        vaultSyncGeneration !== myVaultGen
+      ) {
         return;
       }
       set({ error: err instanceof Error ? err.message : String(err) });
@@ -441,20 +518,33 @@ export const useMcpStore = create<McpState>((set, get) => ({
   },
 
   saveConfigJson: async (rawJson: string) => {
+    const mySaveGen = ++saveGeneration;
     const myVaultGen = vaultSyncGeneration;
+    const myResetGen = storeResetGeneration;
     set({ isSavingConfig: true, error: null });
     try {
       const updatedServers = await mcpSaveConfigJson(rawJson);
-      const hasVault = Boolean(get().activeVaultKey);
+      const refreshVaultGen = vaultSyncGeneration;
+      const hasVaultNow = Boolean(get().activeVaultKey);
       const [latestJson, allCaps, activeCaps] = await Promise.all([
         mcpGetConfigJson().catch(() => ""),
         mcpListCapabilities(false).catch(() => EMPTY_MCP_CAPABILITIES),
-        hasVault
+        hasVaultNow
           ? mcpListCapabilities(true).catch(() => EMPTY_MCP_CAPABILITIES)
           : Promise.resolve(EMPTY_MCP_CAPABILITIES),
       ]);
 
-      if (vaultSyncGeneration !== myVaultGen) {
+      if (storeResetGeneration !== myResetGen) {
+        return updatedServers;
+      }
+      if (saveGeneration !== mySaveGen) {
+        return updatedServers;
+      }
+      if (
+        vaultSyncGeneration !== myVaultGen ||
+        vaultSyncGeneration !== refreshVaultGen
+      ) {
+        set({ isSavingConfig: false });
         return updatedServers;
       }
 
@@ -468,194 +558,179 @@ export const useMcpStore = create<McpState>((set, get) => ({
         servers: updatedServers,
         configJson: parsedFallback,
         allCapabilities: allCaps,
-        activeCapabilities: hasVault ? activeCaps : EMPTY_MCP_CAPABILITIES,
+        activeCapabilities: hasVaultNow ? activeCaps : EMPTY_MCP_CAPABILITIES,
         isSavingConfig: false,
       });
       return updatedServers;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      set({ isSavingConfig: false, error: message });
+      if (storeResetGeneration === myResetGen && saveGeneration === mySaveGen) {
+        set({ isSavingConfig: false, error: message });
+      }
       throw err;
     }
   },
 
   connectServer: async (serverId: string) => {
+    const myResetGen = storeResetGeneration;
     set((state) => ({
       error: null,
       busyServerIds: { ...state.busyServerIds, [serverId]: "connecting" },
     }));
     try {
       const updated = await mcpConnect(serverId);
-      const hasVault = Boolean(get().activeVaultKey);
-      const [servers, allCaps, activeCaps] = await Promise.all([
-        mcpListServers().catch(() =>
-          get().servers.map((s) => (s.id === serverId ? updated : s)),
-        ),
-        mcpListCapabilities(false).catch(() => get().allCapabilities),
-        hasVault
-          ? mcpListCapabilities(true).catch(() => get().activeCapabilities)
-          : Promise.resolve(EMPTY_MCP_CAPABILITIES),
-      ]);
-      set({
-        servers: servers.length > 0 ? servers : [updated],
-        allCapabilities: allCaps,
-        activeCapabilities: hasVault ? activeCaps : EMPTY_MCP_CAPABILITIES,
-      });
+      await refreshAfterServerConnectionChange(serverId, updated, false);
       return updated;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const refreshVaultGen = vaultSyncGeneration;
+      const hasVaultNow = Boolean(get().activeVaultKey);
       // Refresh server status so `auth_required` / `error` state from Rust renders immediately.
       const [servers, allCaps, activeCaps] = await Promise.all([
         mcpListServers().catch(() => get().servers),
         mcpListCapabilities(false).catch(() => get().allCapabilities),
-        get().activeVaultKey
-          ? mcpListCapabilities(true).catch(() => get().activeCapabilities)
+        hasVaultNow
+          ? mcpListCapabilities(true).catch(() => EMPTY_MCP_CAPABILITIES)
           : Promise.resolve(EMPTY_MCP_CAPABILITIES),
       ]);
-      set({
-        servers,
-        allCapabilities: allCaps,
-        activeCapabilities: get().activeVaultKey
-          ? activeCaps
-          : EMPTY_MCP_CAPABILITIES,
-        error: message,
-      });
+      if (storeResetGeneration === myResetGen) {
+        if (vaultSyncGeneration === refreshVaultGen) {
+          set({
+            servers,
+            allCapabilities: allCaps,
+            activeCapabilities: hasVaultNow
+              ? activeCaps
+              : EMPTY_MCP_CAPABILITIES,
+            error: message,
+          });
+        } else {
+          set({ error: message });
+        }
+      }
       throw err;
     } finally {
-      set((state) => {
-        const nextBusy = { ...state.busyServerIds };
-        delete nextBusy[serverId];
-        return { busyServerIds: nextBusy };
-      });
+      if (storeResetGeneration === myResetGen) {
+        set((state) => {
+          const nextBusy = { ...state.busyServerIds };
+          delete nextBusy[serverId];
+          return { busyServerIds: nextBusy };
+        });
+      }
     }
   },
 
   disconnectServer: async (serverId: string) => {
+    const myResetGen = storeResetGeneration;
     set((state) => ({
       error: null,
       busyServerIds: { ...state.busyServerIds, [serverId]: "disconnecting" },
     }));
     try {
       const updated = await mcpDisconnect(serverId);
-      const hasVault = Boolean(get().activeVaultKey);
-      const [servers, allCaps, activeCaps] = await Promise.all([
-        mcpListServers().catch(() =>
-          get().servers.map((s) => (s.id === serverId ? updated : s)),
-        ),
-        mcpListCapabilities(false).catch(() => EMPTY_MCP_CAPABILITIES),
-        hasVault
-          ? mcpListCapabilities(true).catch(() => EMPTY_MCP_CAPABILITIES)
-          : Promise.resolve(EMPTY_MCP_CAPABILITIES),
-      ]);
-      set({
-        servers: servers.length > 0 ? servers : [updated],
-        allCapabilities: allCaps,
-        activeCapabilities: hasVault ? activeCaps : EMPTY_MCP_CAPABILITIES,
-      });
+      await refreshAfterServerConnectionChange(serverId, updated, false);
       return updated;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      set({ error: message });
+      if (storeResetGeneration === myResetGen) {
+        set({ error: message });
+      }
       throw err;
     } finally {
-      set((state) => {
-        const nextBusy = { ...state.busyServerIds };
-        delete nextBusy[serverId];
-        return { busyServerIds: nextBusy };
-      });
+      if (storeResetGeneration === myResetGen) {
+        set((state) => {
+          const nextBusy = { ...state.busyServerIds };
+          delete nextBusy[serverId];
+          return { busyServerIds: nextBusy };
+        });
+      }
     }
   },
 
   oauthLogin: async (serverId: string) => {
+    const myResetGen = storeResetGeneration;
     set((state) => ({
       error: null,
       busyServerIds: { ...state.busyServerIds, [serverId]: "oauth_login" },
     }));
     try {
       const updated = await mcpOauthLogin(serverId);
-      const hasVault = Boolean(get().activeVaultKey);
-      const [servers, latestJson, allCaps, activeCaps] = await Promise.all([
-        mcpListServers().catch(() =>
-          get().servers.map((s) => (s.id === serverId ? updated : s)),
-        ),
-        mcpGetConfigJson().catch(() => get().configJson),
-        mcpListCapabilities(false).catch(() => get().allCapabilities),
-        hasVault
-          ? mcpListCapabilities(true).catch(() => get().activeCapabilities)
-          : Promise.resolve(EMPTY_MCP_CAPABILITIES),
-      ]);
-      set({
-        servers: servers.length > 0 ? servers : [updated],
-        configJson: latestJson || get().configJson,
-        allCapabilities: allCaps,
-        activeCapabilities: hasVault ? activeCaps : EMPTY_MCP_CAPABILITIES,
-      });
+      await refreshAfterServerConnectionChange(serverId, updated, true);
       return updated;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const refreshVaultGen = vaultSyncGeneration;
       const servers = await mcpListServers().catch(() => get().servers);
-      set({ servers, error: message });
+      if (storeResetGeneration === myResetGen) {
+        if (vaultSyncGeneration === refreshVaultGen) {
+          set({ servers, error: message });
+        } else {
+          set({ error: message });
+        }
+      }
       throw err;
     } finally {
-      set((state) => {
-        const nextBusy = { ...state.busyServerIds };
-        delete nextBusy[serverId];
-        return { busyServerIds: nextBusy };
-      });
+      if (storeResetGeneration === myResetGen) {
+        set((state) => {
+          const nextBusy = { ...state.busyServerIds };
+          delete nextBusy[serverId];
+          return { busyServerIds: nextBusy };
+        });
+      }
     }
   },
 
   oauthLogout: async (serverId: string) => {
+    const myResetGen = storeResetGeneration;
     set((state) => ({
       error: null,
       busyServerIds: { ...state.busyServerIds, [serverId]: "oauth_logout" },
     }));
     try {
       const updated = await mcpOauthLogout(serverId);
-      const hasVault = Boolean(get().activeVaultKey);
-      const [servers, allCaps, activeCaps] = await Promise.all([
-        mcpListServers().catch(() =>
-          get().servers.map((s) => (s.id === serverId ? updated : s)),
-        ),
-        mcpListCapabilities(false).catch(() => EMPTY_MCP_CAPABILITIES),
-        hasVault
-          ? mcpListCapabilities(true).catch(() => EMPTY_MCP_CAPABILITIES)
-          : Promise.resolve(EMPTY_MCP_CAPABILITIES),
-      ]);
-      set({
-        servers: servers.length > 0 ? servers : [updated],
-        allCapabilities: allCaps,
-        activeCapabilities: hasVault ? activeCaps : EMPTY_MCP_CAPABILITIES,
-      });
+      await refreshAfterServerConnectionChange(serverId, updated, false);
       return updated;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      set({ error: message });
+      if (storeResetGeneration === myResetGen) {
+        set({ error: message });
+      }
       throw err;
     } finally {
-      set((state) => {
-        const nextBusy = { ...state.busyServerIds };
-        delete nextBusy[serverId];
-        return { busyServerIds: nextBusy };
-      });
+      if (storeResetGeneration === myResetGen) {
+        set((state) => {
+          const nextBusy = { ...state.busyServerIds };
+          delete nextBusy[serverId];
+          return { busyServerIds: nextBusy };
+        });
+      }
     }
   },
 
   setVaultOverride: async (serverId: string, enabled: boolean | null) => {
     const myVaultGen = vaultSyncGeneration;
+    const myResetGen = storeResetGeneration;
     set((state) => ({
       error: null,
       busyServerIds: { ...state.busyServerIds, [serverId]: "vault_override" },
     }));
     try {
       await mcpSetVaultOverride(serverId, enabled);
+      if (
+        storeResetGeneration !== myResetGen ||
+        vaultSyncGeneration !== myVaultGen
+      ) {
+        return;
+      }
       const [rawServers, overrides, activeCaps, allCaps] = await Promise.all([
         mcpListServers(),
         mcpGetVaultOverrides().catch(() => []),
         mcpListCapabilities(true),
         mcpListCapabilities(false),
       ]);
-      if (vaultSyncGeneration !== myVaultGen) {
+      if (
+        storeResetGeneration !== myResetGen ||
+        vaultSyncGeneration !== myVaultGen
+      ) {
         return;
       }
       const mergedServers =
@@ -676,23 +751,31 @@ export const useMcpStore = create<McpState>((set, get) => ({
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      set({ error: message });
+      if (storeResetGeneration === myResetGen) {
+        set({ error: message });
+      }
       throw err;
     } finally {
-      set((state) => {
-        const nextBusy = { ...state.busyServerIds };
-        delete nextBusy[serverId];
-        return { busyServerIds: nextBusy };
-      });
+      if (storeResetGeneration === myResetGen) {
+        set((state) => {
+          const nextBusy = { ...state.busyServerIds };
+          delete nextBusy[serverId];
+          return { busyServerIds: nextBusy };
+        });
+      }
     }
   },
 
   setToolPolicy: async (toolId: string, policy: ApprovalPolicy) => {
     const myVaultGen = vaultSyncGeneration;
+    const myResetGen = storeResetGeneration;
     set({ error: null });
     try {
       await setToolApprovalPolicy(toolId, policy);
-      if (vaultSyncGeneration !== myVaultGen) {
+      if (
+        storeResetGeneration !== myResetGen ||
+        vaultSyncGeneration !== myVaultGen
+      ) {
         return;
       }
       set((state) => ({
@@ -703,7 +786,9 @@ export const useMcpStore = create<McpState>((set, get) => ({
       }));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      set({ error: message });
+      if (storeResetGeneration === myResetGen) {
+        set({ error: message });
+      }
       throw err;
     }
   },
@@ -779,8 +864,10 @@ export const useMcpStore = create<McpState>((set, get) => ({
   },
 
   resetStore: () => {
+    storeResetGeneration += 1;
     vaultSyncGeneration += 1;
     loadGeneration += 1;
+    saveGeneration += 1;
     set({
       servers: [],
       configJson: DEFAULT_CONFIG_JSON,
@@ -794,4 +881,5 @@ export const useMcpStore = create<McpState>((set, get) => ({
       error: null,
     });
   },
-}));
+  };
+});

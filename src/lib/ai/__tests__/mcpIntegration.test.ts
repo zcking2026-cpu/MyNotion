@@ -519,4 +519,234 @@ describe("Unified MCP Agent Integration (Tools, Resources, Prompts)", () => {
       screen.queryByRole("button", { name: "Approve" }),
     ).toBeNull();
   });
+
+  it("dispatches disambiguated MCP tools via extDef (serverId + originalName) even when custom externalTools exist or store caps shift", async () => {
+    setupCommonAiMocks();
+
+    const disambiguatedCaps: tauriApi.McpCapabilitiesSnapshot = {
+      tools: [
+        {
+          server_id: "my.org/srv",
+          server_name: "Org Server",
+          name: "create-note",
+          namespaced_name: "mcp__my_org_srv__create-note_a1b2c3",
+          description: "Disambiguated MCP tool",
+          input_schema: {
+            type: "object",
+            properties: { title: { type: "string" } },
+          },
+        },
+      ],
+      resources: [],
+      resource_templates: [],
+      prompts: [],
+    };
+    vi.spyOn(tauriApi, "mcpListCapabilities").mockResolvedValue(
+      disambiguatedCaps,
+    );
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("always_allow");
+
+    const customExternalExec = vi
+      .fn()
+      .mockResolvedValue({ content: "custom-ok", isError: false });
+    const mcpCallSpy = vi
+      .spyOn(tauriApi, "mcpCallTool")
+      .mockImplementation(async (serverId, toolName, args) => {
+        // Verify exact un-mangled upstream (serverId, toolName) even if live store changed mid-turn
+        return {
+          content: [
+            {
+              type: "text",
+              text: `called ${serverId}/${toolName}:${String(args?.title ?? "")}`,
+            },
+          ],
+          is_error: false,
+          text: `called ${serverId}/${toolName}:${String(args?.title ?? "")}`,
+        };
+      });
+
+    let turn = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      turn += 1;
+      if (turn === 1) {
+        // Simulate live activeCapabilities shifting mid-turn after tools were sent to LLM
+        useMcpStore.setState({
+          activeCapabilities: {
+            tools: [],
+            resources: [],
+            resource_templates: [],
+            prompts: [],
+          },
+        });
+        queueMicrotask(() => {
+          onEvent({
+            type: "tool_call_start",
+            id: "call-disambig-1",
+            name: "mcp__my_org_srv__create-note_a1b2c3",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "call-disambig-1",
+            args_delta: '{"title":"Spec"}',
+          });
+          onEvent({ type: "tool_call_end", id: "call-disambig-1" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "stream-disambig-1";
+      }
+      const toolMsg = req.messages.find(
+        (m) => m.role === "tool" && m.tool_call_id === "call-disambig-1",
+      );
+      expect(toolMsg?.content).toContain("called my.org/srv/create-note:Spec");
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Disambiguated dispatch succeeded." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "stream-disambig-2";
+    });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+    });
+
+    render(
+      createElement(AgentPanel, {
+        externalTools: [
+          {
+            name: "custom_helper",
+            description: "Custom non-MCP helper",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+        executeExternalTool: customExternalExec,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(useMcpStore.getState().activeCapabilities.tools).toHaveLength(1);
+    });
+
+    const input = screen.getByLabelText("Ask AI agent");
+    fireEvent.change(input, { target: { value: "Run disambiguated tool" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Disambiguated dispatch succeeded."),
+      ).toBeTruthy();
+    });
+    expect(mcpCallSpy).toHaveBeenCalledTimes(1);
+    expect(mcpCallSpy).toHaveBeenCalledWith("my.org/srv", "create-note", {
+      title: "Spec",
+    });
+    expect(customExternalExec).not.toHaveBeenCalled();
+  });
+
+  it("closes PromptArgumentModal on Escape and discards late mcpGetPrompt resolution after mid-flight cancel", async () => {
+    setupCommonAiMocks();
+
+    const promptCaps: tauriApi.McpCapabilitiesSnapshot = {
+      tools: [],
+      resources: [],
+      resource_templates: [],
+      prompts: [
+        {
+          server_id: "gh",
+          server_name: "GitHub",
+          name: "audit-repo",
+          description: "Audit a repository",
+          arguments: [{ name: "repo", description: "owner/name", required: true }],
+        },
+      ],
+    };
+    vi.spyOn(tauriApi, "mcpListCapabilities").mockResolvedValue(promptCaps);
+
+    const pendingPrompts: Array<(res: tauriApi.McpGetPromptResult) => void> = [];
+    vi.spyOn(tauriApi, "mcpGetPrompt").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          pendingPrompts.push(resolve);
+        }),
+    );
+    const streamSpy = vi.spyOn(tauriApi, "llmStreamChat");
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+    });
+
+    render(createElement(AgentPanel));
+
+    await waitFor(() => {
+      expect(useMcpStore.getState().activeCapabilities.prompts).toHaveLength(1);
+    });
+
+    const input = screen.getByLabelText("Ask AI agent") as HTMLTextAreaElement;
+
+    // 1. Escape closes PromptArgumentModal cleanly
+    fireEvent.change(input, { target: { value: "/audit", selectionStart: 6 } });
+    fireEvent.click(await screen.findByRole("option", { name: /audit-repo/i }));
+    const repoInput = await screen.findByLabelText(/repo/i);
+    fireEvent.keyDown(repoInput, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "MCP prompt arguments" }),
+      ).toBeNull();
+    });
+
+    // 2. Re-open, submit Insert & Send, then click X while mcpGetPrompt is in flight
+    fireEvent.change(input, { target: { value: "/audit", selectionStart: 6 } });
+    fireEvent.click(await screen.findByRole("option", { name: /audit-repo/i }));
+    fireEvent.change(await screen.findByLabelText(/repo/i), {
+      target: { value: "owner/repo" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Insert & Send/i }));
+    await waitFor(() => {
+      expect(pendingPrompts.length).toBeGreaterThan(0);
+    });
+
+    // X close button remains enabled during hydration and invalidates the in-flight request
+    const closeBtn = screen.getByRole("button", {
+      name: "Cancel prompt arguments",
+    }) as HTMLButtonElement;
+    expect(closeBtn.disabled).toBe(false);
+    fireEvent.click(closeBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "MCP prompt arguments" }),
+      ).toBeNull();
+    });
+
+    // Resolving the canceled mcpGetPrompt must NOT overwrite draft or send a turn!
+    await act(async () => {
+      for (const resolve of pendingPrompts) {
+        resolve({
+          description: "Audit",
+          messages: [
+            {
+              role: "user",
+              content: { type: "text", text: "Late hydrated prompt" },
+              text: "Late hydrated prompt",
+            },
+          ],
+        });
+      }
+    });
+
+    expect(input.value).toBe("/audit");
+    expect(streamSpy).not.toHaveBeenCalled();
+  });
 });

@@ -86,6 +86,7 @@ export interface ToolDefinition {
   mutating?: boolean;
   default_policy?: ApprovalPolicy;
   source?: "vault" | "mcp";
+  mcpManaged?: boolean;
   serverId?: string;
   serverName?: string;
 }

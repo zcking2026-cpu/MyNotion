@@ -448,4 +448,252 @@ describe("McpSettings & useMcpStore", () => {
     });
     expect(oauthLogoutSpy).toHaveBeenCalledWith("linear");
   });
+
+  it("resets loading/saving flags and activeCapabilities cleanly on mid-flight Vault switch or close", async () => {
+    const staleTool: tauriApi.McpTool = {
+      server_id: "s1",
+      server_name: "S1",
+      name: "vault_a_tool",
+      namespaced_name: "mcp__s1__vault_a_tool",
+      description: "Vault A only tool",
+      input_schema: { type: "object", properties: {} },
+    };
+
+    useMcpStore.setState({
+      activeVaultKey: "hash-a",
+      activeCapabilities: {
+        tools: [staleTool],
+        resources: [],
+        resource_templates: [],
+        prompts: [],
+      },
+    });
+
+    // 1. Mid-flight loadAll + saveConfigJson interrupted by syncVaultContext("hash-b")
+    const pendingLoads: Array<(v: string) => void> = [];
+    vi.spyOn(tauriApi, "mcpGetConfigJson").mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          pendingLoads.push(resolve);
+        }),
+    ).mockResolvedValue('{"mcpServers":{}}');
+    vi.spyOn(tauriApi, "mcpListServers").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "mcpGetVaultOverrides").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "mcpListCapabilities").mockResolvedValue({
+      tools: [],
+      resources: [],
+      resource_templates: [],
+      prompts: [],
+    });
+    vi.spyOn(tauriApi, "listToolApprovalPolicies").mockResolvedValue([]);
+
+    const pendingSaves: Array<(v: tauriApi.McpServerStatusInfo[]) => void> = [];
+    vi.spyOn(tauriApi, "mcpSaveConfigJson").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          pendingSaves.push(resolve);
+        }),
+    );
+
+    const loadPromise = useMcpStore.getState().loadAll();
+    const savePromise = useMcpStore
+      .getState()
+      .saveConfigJson('{"mcpServers":{}}');
+    expect(useMcpStore.getState().isLoading).toBe(true);
+    expect(useMcpStore.getState().isSavingConfig).toBe(true);
+
+    // Switch Vault before loadAll & saveConfigJson finish:
+    // activeCapabilities must clear immediately before async fetches resolve.
+    const switchPromise = useMcpStore.getState().syncVaultContext("hash-b");
+    expect(useMcpStore.getState().activeVaultKey).toBe("hash-b");
+    expect(useMcpStore.getState().activeCapabilities.tools).toEqual([]);
+    expect(useMcpStore.getState().isLoading).toBe(false);
+
+    for (const resolve of pendingLoads) {
+      resolve('{"mcpServers":{}}');
+    }
+    for (const resolve of pendingSaves) {
+      resolve([]);
+    }
+    await Promise.all([loadPromise, savePromise, switchPromise]);
+
+    expect(useMcpStore.getState().isLoading).toBe(false);
+    expect(useMcpStore.getState().isSavingConfig).toBe(false);
+
+    // 2. Closing Vault while connectServer capability refresh is in flight never leaks Vault caps into null Vault
+    const srvInfo: tauriApi.McpServerStatusInfo = {
+      id: "s1",
+      name: "S1",
+      transport: "stdio",
+      enabled: true,
+      vault_enabled: null,
+      effective_enabled: true,
+      command: "node",
+      args: [],
+      env: {},
+      url: null,
+      headers: {},
+      auth_type: "none",
+      oauth_client_id: null,
+      oauth_authenticated: false,
+      status: "connected",
+      error: null,
+      protocol_version: "2025-03-26",
+      server_info: null,
+      tool_count: 1,
+      resource_count: 0,
+      prompt_count: 0,
+    };
+    vi.spyOn(tauriApi, "mcpConnect").mockResolvedValue(srvInfo);
+
+    const pendingCaps: Array<(c: tauriApi.McpCapabilitiesSnapshot) => void> = [];
+    vi.spyOn(tauriApi, "mcpListCapabilities").mockImplementation(
+      async (onlyVaultEnabled) => {
+        if (onlyVaultEnabled) {
+          return new Promise((resolve) => {
+            pendingCaps.push(resolve);
+          });
+        }
+        return {
+          tools: [staleTool],
+          resources: [],
+          resource_templates: [],
+          prompts: [],
+        };
+      },
+    );
+
+    const connectPromise = useMcpStore.getState().connectServer("s1");
+    await vi.waitFor(() => {
+      expect(pendingCaps.length).toBeGreaterThan(0);
+    });
+
+    // Close Vault mid-refresh
+    const closePromise = useMcpStore.getState().syncVaultContext(null);
+    for (const resolve of pendingCaps) {
+      resolve({
+        tools: [staleTool],
+        resources: [],
+        resource_templates: [],
+        prompts: [],
+      });
+    }
+
+    await Promise.all([connectPromise, closePromise]);
+    expect(useMcpStore.getState().activeVaultKey).toBeNull();
+    expect(useMcpStore.getState().activeCapabilities.tools).toEqual([]);
+    expect(useMcpStore.getState().busyServerIds).toEqual({});
+  });
+
+  it("preserves unsaved Visual Form drafts across server status updates and handles IPC failures without unhandled rejections", async () => {
+    const existingServer: tauriApi.McpServerStatusInfo = {
+      id: "gh",
+      name: "GitHub",
+      transport: "stdio",
+      enabled: true,
+      vault_enabled: null,
+      effective_enabled: true,
+      command: "npx",
+      args: ["-y", "gh-mcp"],
+      env: {},
+      url: null,
+      headers: {},
+      auth_type: "none",
+      oauth_client_id: null,
+      oauth_authenticated: false,
+      status: "disconnected",
+      error: null,
+      protocol_version: null,
+      server_info: null,
+      tool_count: 0,
+      resource_count: 0,
+      prompt_count: 0,
+    };
+
+    const initialJson = JSON.stringify(
+      {
+        mcpServers: {
+          gh: {
+            name: "GitHub",
+            command: "npx",
+            args: ["-y", "gh-mcp"],
+          },
+        },
+      },
+      null,
+      2,
+    );
+
+    let connected = false;
+    vi.spyOn(tauriApi, "mcpGetConfigJson").mockResolvedValue(initialJson);
+    vi.spyOn(tauriApi, "mcpListServers").mockImplementation(async () => [
+      { ...existingServer, status: connected ? "connected" : "disconnected" },
+    ]);
+    vi.spyOn(tauriApi, "mcpGetVaultOverrides").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "mcpListCapabilities").mockResolvedValue({
+      tools: [],
+      resources: [],
+      resource_templates: [],
+      prompts: [],
+    });
+    vi.spyOn(tauriApi, "listToolApprovalPolicies").mockResolvedValue([]);
+
+    const connectSpy = vi
+      .spyOn(tauriApi, "mcpConnect")
+      .mockRejectedValueOnce(new Error("Connection refused by demo process"))
+      .mockImplementationOnce(async () => {
+        connected = true;
+        return { ...existingServer, status: "connected" };
+      });
+
+    useVaultStore.setState({ vaultPath: "D:/VaultA", vaultHash: "hash-a" });
+    render(<McpSettings />);
+
+    await waitFor(() => {
+      expect(screen.getByText("GitHub")).toBeTruthy();
+    });
+
+    // Switch to Raw JSON, add an unsaved server, and switch back to Visual Form without saving
+    fireEvent.click(screen.getByRole("button", { name: /Raw JSON/i }));
+    const jsonEditor = screen.getByLabelText(
+      "Raw MCP configuration JSON",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(jsonEditor, {
+      target: {
+        value: JSON.stringify(
+          {
+            mcpServers: {
+              gh: { name: "GitHub", command: "npx", args: ["-y", "gh-mcp"] },
+              unsaved_srv: { name: "Unsaved Draft Server", command: "node" },
+            },
+          },
+          null,
+          2,
+        ),
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Visual Form/i }));
+
+    expect(screen.getByText("Unsaved Draft Server")).toBeTruthy();
+
+    // Triggering a failing Connect catches error cleanly into UI alert and preserves unsaved draft!
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole("button", { name: /^Connect$/i })[0]);
+    });
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Connection refused by demo process",
+    );
+    expect(screen.getByText("Unsaved Draft Server")).toBeTruthy();
+
+    // Triggering a successful Connect updates status on GitHub and STILL preserves unsaved draft!
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole("button", { name: /^Connect$/i })[0]);
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/^Connected$/i)).toBeTruthy();
+    });
+    expect(screen.getByText("Unsaved Draft Server")).toBeTruthy();
+  });
 });
