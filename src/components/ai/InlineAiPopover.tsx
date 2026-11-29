@@ -451,7 +451,7 @@ export function InlineAiPopover({
       {(isStreaming || hasPreview || reasoningText) && (
         <div
           aria-label="AI preview"
-          className="max-h-56 overflow-y-auto border-b border-[var(--mn-border)] bg-[var(--mn-accent-soft)]/55 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--mn-text)]"
+          className="max-h-56 overflow-y-auto border-b border-[var(--mn-border)] bg-[var(--mn-accent-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--mn-text)]"
         >
           {isStreaming && (
             <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--mn-accent)]">

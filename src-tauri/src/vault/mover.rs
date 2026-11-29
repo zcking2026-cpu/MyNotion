@@ -625,6 +625,16 @@ fn resolve_subtree_endpoints(
         }
     }
 
+    if let (Some(fn_ep), Some(fd)) = (&from_note, &from_dir) {
+        let from_dir_lower = fd.norm.to_ascii_lowercase();
+        let from_note_lower = fn_ep.norm.to_ascii_lowercase();
+        if from_note_lower.starts_with(&format!("{from_dir_lower}/")) {
+            return Err(VaultError::InvalidPath(
+                "from_note_rel cannot be inside from_dir_rel".to_string(),
+            ));
+        }
+    }
+
     if let (Some(fd), Some(tn)) = (&from_dir, &to_note) {
         let from_lower = fd.norm.to_ascii_lowercase();
         let to_note_lower = tn.norm.to_ascii_lowercase();
@@ -2189,5 +2199,38 @@ Link by stem with alias: [[note|My Note]]
         assert!(fs.read_note("Outside.md").unwrap().content.contains("[[Guides/a]]"));
         assert!(!fs.root().join("Docs").exists());
         assert!(!fs.root().join("Guides.md").exists());
+    }
+
+    #[test]
+    fn test_move_page_subtree_blocks_from_note_inside_from_dir() {
+        let tmp = tempdir().unwrap();
+        let fs = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = crate::vault::watcher::SelfWriteTracker::default();
+
+        fs.write_note_atomic("Architecture.md", "---\ntitle: Architecture\n---\n")
+            .unwrap();
+        fs.write_note_atomic(
+            "Architecture/Child.md",
+            "---\ntitle: Child\n---\n",
+        )
+        .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let err = move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: Some("architecture/Child.md".to_string()),
+                from_dir_rel: Some("Architecture".to_string()),
+                to_note_rel: Some("Target/Child.md".to_string()),
+                to_dir_rel: Some("Target".to_string()),
+                new_title: None,
+            },
+        );
+        assert!(matches!(err, Err(VaultError::InvalidPath(_))));
+        assert!(fs.read_note("Architecture/Child.md").is_ok());
+        assert!(!fs.root().join("Target").exists());
     }
 }

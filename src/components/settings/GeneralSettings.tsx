@@ -8,7 +8,6 @@ export function GeneralSettings() {
   const setTheme = useEditorStore((s) => s.setTheme);
   const tabsEnabled = useEditorStore((s) => s.tabsEnabled);
   const setTabsEnabled = useEditorStore((s) => s.setTabsEnabled);
-  const showToast = useEditorStore((s) => s.showToast);
 
   const togglingTabsRef = useRef(false);
 
@@ -21,17 +20,7 @@ export function GeneralSettings() {
       const nextEnabled = !tabsEnabled;
       await setTabsEnabled(nextEnabled);
       if (!nextEnabled) {
-        const { keptBlockedCount } = await useVaultStore
-          .getState()
-          .collapseTabsToActive();
-        if (keptBlockedCount > 0) {
-          showToast(
-            `Preserved ${keptBlockedCount} conflicted or deleted background ${
-              keptBlockedCount === 1 ? "tab" : "tabs"
-            }.`,
-            "warning",
-          );
-        }
+        await useVaultStore.getState().collapseTabsToActive();
       }
     } finally {
       togglingTabsRef.current = false;
@@ -121,7 +110,7 @@ export function GeneralSettings() {
           >
             <span
               aria-hidden="true"
-              className={`inline-block h-[18px] w-[18px] rounded-full bg-white shadow-[var(--mn-shadow-sm)] transition-transform duration-150 ${
+              className={`inline-block h-[18px] w-[18px] rounded-full bg-[var(--mn-accent-fg)] shadow-[var(--mn-shadow-sm)] transition-transform duration-150 ${
                 tabsEnabled ? "translate-x-[18px]" : "translate-x-0"
               }`}
             />

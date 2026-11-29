@@ -141,7 +141,7 @@ export interface VaultState {
   restoreDeletedTab: (tabIdOrPath: string) => Promise<boolean>;
   handleExternalFsEvent: (event: VaultWatchEvent) => Promise<void>;
 
-  createNote: (dirRel: string, title: string, initialContent?: string) => Promise<OpenNoteTab>;
+  createNote: (dirRel: string, title: string, initialContent?: string) => Promise<OpenNoteTab | null>;
   createDatabaseNote: (dirRel: string, title: string, initialContent: string) => Promise<NoteFileContent>;
   patchNoteProperties: (relPath: string, updates: Record<string, unknown>) => Promise<WriteReceipt>;
   createFolder: (relPath: string) => Promise<string>;
@@ -561,21 +561,23 @@ export const useVaultStore = create<VaultState>((set, get) => {
   } {
     const stateBefore = get();
     const singlePageReplace =
-      !useEditorStore.getState().tabsEnabled &&
-      targetPane === "primary" &&
-      !forceNewTab;
+      !useEditorStore.getState().tabsEnabled && !forceNewTab;
     const leavingTabId =
       targetPane === "split" ? stateBefore.splitTabId : stateBefore.activeTabId;
+    const otherPaneTabId =
+      targetPane === "split" ? stateBefore.activeTabId : stateBefore.splitTabId;
     const leaving = leavingTabId
       ? stateBefore.openTabs.find((t) => t.id === leavingTabId)
       : undefined;
     if (
       !leaving ||
-      leaving.relPath.toLowerCase() === normTargetRelPath.toLowerCase()
+      (normTargetRelPath &&
+        leaving.relPath.toLowerCase() === normTargetRelPath.toLowerCase())
     ) {
       return { blockedTab: null, flushTabId: null, singlePageReplace };
     }
-    if (singlePageReplace && isAutoSaveBlocked(leaving)) {
+    const willEvictLeaving = singlePageReplace && leaving.id !== otherPaneTabId;
+    if (willEvictLeaving && isAutoSaveBlocked(leaving)) {
       useEditorStore
         .getState()
         .showToast(
@@ -593,11 +595,16 @@ export const useVaultStore = create<VaultState>((set, get) => {
   async function flushLeavingTabForOpen(
     tabId: string,
     singlePageReplace: boolean,
+    targetPane: "primary" | "split",
   ): Promise<OpenNoteTab | null> {
     const saved = await saveSingleTab(tabId);
-    const latestLeaving = get().openTabs.find((t) => t.id === tabId);
+    const latestState = get();
+    const latestLeaving = latestState.openTabs.find((t) => t.id === tabId);
+    const otherPaneTabId =
+      targetPane === "split" ? latestState.activeTabId : latestState.splitTabId;
+    const willEvictLeaving = singlePageReplace && tabId !== otherPaneTabId;
     if (
-      singlePageReplace &&
+      willEvictLeaving &&
       (!saved ||
         (latestLeaving &&
           (latestLeaving.isDirty || isAutoSaveBlocked(latestLeaving))))
@@ -618,10 +625,14 @@ export const useVaultStore = create<VaultState>((set, get) => {
     forceNewTab?: boolean,
   ) {
     const singlePageReplace =
-      !useEditorStore.getState().tabsEnabled &&
-      targetPane === "primary" &&
-      !forceNewTab;
-    const leavingId = singlePageReplace ? state.activeTabId : null;
+      !useEditorStore.getState().tabsEnabled && !forceNewTab;
+    const leavingId = singlePageReplace
+      ? targetPane === "split"
+        ? state.splitTabId
+        : state.activeTabId
+      : null;
+    const otherPaneTabId =
+      targetPane === "split" ? state.activeTabId : state.splitTabId;
     const filteredTabs = leavingId
       ? state.openTabs.filter((t) => {
           if (t.id !== leavingId) {
@@ -629,7 +640,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
           if (
             t.id === targetTab.id ||
-            t.id === state.splitTabId ||
+            t.id === otherPaneTabId ||
             t.isDirty ||
             isAutoSaveBlocked(t)
           ) {
@@ -796,6 +807,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const blockedAfterFlush = await flushLeavingTabForOpen(
           leavingCheck.flushTabId,
           leavingCheck.singlePageReplace,
+          targetPane,
         );
         if (blockedAfterFlush) {
           return null;
@@ -914,6 +926,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const blockedAfterFlush = await flushLeavingTabForOpen(
           leavingCheck.flushTabId,
           leavingCheck.singlePageReplace,
+          targetPane,
         );
         if (blockedAfterFlush) {
           return blockedAfterFlush;
@@ -1081,7 +1094,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         useEditorStore
           .getState()
           .showToast(
-            `Kept ${keptBlockedCount} background tab(s) with unresolved conflicts or unsaved edits.`,
+            `Kept ${keptBlockedCount} background ${
+              keptBlockedCount === 1 ? "tab" : "tabs"
+            } with conflicted/deleted state or unsaved edits.`,
             "warning",
           );
       }
@@ -1416,6 +1431,22 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     createNote: async (dirRel: string, title: string, initialContent?: string) => {
+      const targetPane = get().focusedPane;
+      const leavingCheck = inspectLeavingTabForOpen(targetPane, "");
+      if (leavingCheck.blockedTab) {
+        return null;
+      }
+      if (leavingCheck.flushTabId) {
+        const blockedAfterFlush = await flushLeavingTabForOpen(
+          leavingCheck.flushTabId,
+          leavingCheck.singlePageReplace,
+          targetPane,
+        );
+        if (blockedAfterFlush) {
+          return null;
+        }
+      }
+
       const created = await apiCreateNoteFile(
         normalizeVaultPath(dirRel),
         title,
@@ -1444,16 +1475,6 @@ export const useVaultStore = create<VaultState>((set, get) => {
         isVirtual: false,
       };
 
-      const targetPane = get().focusedPane;
-      if (!useEditorStore.getState().tabsEnabled && targetPane === "primary") {
-        const leavingId = get().activeTabId;
-        if (leavingId) {
-          const leaving = get().openTabs.find((t) => t.id === leavingId);
-          if (leaving && leaving.isDirty && !isAutoSaveBlocked(leaving)) {
-            await saveSingleTab(leaving.id);
-          }
-        }
-      }
       set((state) => buildOpenedTabPatch(state, newTab, targetPane));
 
       await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
@@ -1565,12 +1586,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     deleteEntry: async (relPath: string) => {
       const norm = normalizeVaultPath(relPath);
-      const prefix = `${norm}/`;
+      const normLower = norm.toLowerCase();
+      const prefixLower = `${normLower}/`;
+      const isDeletedPath = (path: string): boolean => {
+        const lower = normalizeVaultPath(path).toLowerCase();
+        return lower === normLower || lower.startsWith(prefixLower);
+      };
 
       // Cancel pending autosave timers for affected tabs before deleting
-      const affected = get().openTabs.filter(
-        (t) => t.relPath === norm || t.relPath.startsWith(prefix),
-      );
+      const affected = get().openTabs.filter((t) => isDeletedPath(t.relPath));
       for (const tab of affected) {
         clearTimerForTab(tab.id);
       }
@@ -1579,7 +1603,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       set((state) => {
         const remainingTabs = state.openTabs.filter(
-          (t) => t.relPath !== norm && !t.relPath.startsWith(prefix),
+          (t) => !isDeletedPath(t.relPath),
         );
         const activeStillValid = remainingTabs.some(
           (t) => t.id === state.activeTabId,
@@ -1591,9 +1615,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           ? state.activeTabId
           : (remainingTabs[0]?.id ?? null);
         const nextSplit = splitStillValid ? state.splitTabId : null;
-        const nextFavorites = state.favorites.filter(
-          (f) => f !== norm && !f.startsWith(prefix),
-        );
+        const nextFavorites = state.favorites.filter((f) => !isDeletedPath(f));
         return {
           openTabs: remainingTabs,
           activeTabId: nextActive,
@@ -1602,8 +1624,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           favorites: nextFavorites,
           activeFolderView:
             state.activeFolderView &&
-            (state.activeFolderView.folderRel === norm ||
-              state.activeFolderView.folderRel.startsWith(prefix))
+            isDeletedPath(state.activeFolderView.folderRel)
               ? null
               : state.activeFolderView,
         };
@@ -2162,87 +2183,130 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const dirPrefixLower = `${dirLower}/`;
       const virtualNoteLower = `${dirLower}.md`;
 
-      const isAffectedTab = (tab: OpenNoteTab): boolean => {
+      const matchesScope = (
+        tab: OpenNoteTab,
+        includeNote: boolean,
+        includeDir: boolean,
+      ): boolean => {
         const tabLower = tab.relPath.toLowerCase();
-        if (noteLower && tabLower === noteLower) {
+        if (includeNote && noteLower && tabLower === noteLower) {
           return true;
         }
-        if (dirNorm && tabLower.startsWith(dirPrefixLower)) {
-          return true;
-        }
-        if (dirNorm && tab.isVirtual && tabLower === virtualNoteLower) {
-          return true;
+        if (includeDir && dirNorm) {
+          if (tabLower.startsWith(dirPrefixLower)) {
+            return true;
+          }
+          if (tab.isVirtual && tabLower === virtualNoteLower) {
+            return true;
+          }
         }
         return false;
       };
 
-      for (const tab of get().openTabs) {
-        if (isAffectedTab(tab)) {
-          clearTimerForTab(tab.id);
+      let deletedNote = false;
+      let deletedDir = false;
+      let hasDeleteErr = false;
+      let deleteErr: unknown;
+
+      try {
+        if (noteNorm) {
+          for (const tab of get().openTabs) {
+            if (matchesScope(tab, true, false)) {
+              clearTimerForTab(tab.id);
+            }
+          }
+          await apiDeleteVaultEntry(noteNorm);
+          deletedNote = true;
+        }
+        if (node.hasCompanionDir && dirNorm) {
+          for (const tab of get().openTabs) {
+            if (matchesScope(tab, false, true)) {
+              clearTimerForTab(tab.id);
+            }
+          }
+          await apiDeleteVaultEntry(dirNorm);
+          deletedDir = true;
+        }
+      } catch (err) {
+        hasDeleteErr = true;
+        deleteErr = err;
+      } finally {
+        if (deletedNote || deletedDir) {
+          const isDeletedPath = (path: string): boolean => {
+            const lower = normalizeVaultPath(path).toLowerCase();
+            if (deletedNote && noteLower && lower === noteLower) {
+              return true;
+            }
+            return (
+              deletedDir &&
+              Boolean(dirNorm) &&
+              (lower === dirLower || lower.startsWith(dirPrefixLower))
+            );
+          };
+
+          set((state) => {
+            const remainingTabs = state.openTabs.filter(
+              (t) => !matchesScope(t, deletedNote, deletedDir),
+            );
+            const activeStillValid = remainingTabs.some(
+              (t) => t.id === state.activeTabId,
+            );
+            const splitStillValid = remainingTabs.some(
+              (t) => t.id === state.splitTabId,
+            );
+            const nextActive = activeStillValid
+              ? state.activeTabId
+              : (remainingTabs[0]?.id ?? null);
+            const nextSplit = splitStillValid ? state.splitTabId : null;
+
+            const nextFavorites = state.favorites.filter(
+              (f) => !isDeletedPath(f),
+            );
+            const nextFolderViewModes: Record<string, FolderViewMode> = {};
+            for (const [key, mode] of Object.entries(state.folderViewModes)) {
+              if (!isDeletedPath(key)) {
+                nextFolderViewModes[key] = mode;
+              }
+            }
+
+            const nextActiveFolderView =
+              state.activeFolderView &&
+              isDeletedPath(state.activeFolderView.folderRel)
+                ? null
+                : state.activeFolderView;
+
+            return {
+              openTabs: remainingTabs,
+              activeTabId: nextActive,
+              splitTabId: nextSplit,
+              focusedPane: nextSplit ? state.focusedPane : "primary",
+              favorites: nextFavorites,
+              folderViewModes: nextFolderViewModes,
+              activeFolderView: nextActiveFolderView,
+            };
+          });
+
+          const favKey = favoritesSettingKey(get().vaultHash, get().vaultPath);
+          if (favKey) {
+            try {
+              await setGlobalSetting(favKey, JSON.stringify(get().favorites));
+            } catch (favErr) {
+              if (!hasDeleteErr) {
+                throw favErr;
+              }
+            }
+          }
+
+          await Promise.all([
+            get().refreshTree(),
+            get().refreshNotesCatalog(),
+          ]);
         }
       }
 
-      if (noteNorm) {
-        await apiDeleteVaultEntry(noteNorm);
+      if (hasDeleteErr) {
+        throw deleteErr;
       }
-      if (node.hasCompanionDir && dirNorm) {
-        await apiDeleteVaultEntry(dirNorm);
-      }
-
-      set((state) => {
-        const remainingTabs = state.openTabs.filter((t) => !isAffectedTab(t));
-        const activeStillValid = remainingTabs.some(
-          (t) => t.id === state.activeTabId,
-        );
-        const splitStillValid = remainingTabs.some(
-          (t) => t.id === state.splitTabId,
-        );
-        const nextActive = activeStillValid
-          ? state.activeTabId
-          : (remainingTabs[0]?.id ?? null);
-        const nextSplit = splitStillValid ? state.splitTabId : null;
-
-        const isDeletedPath = (path: string): boolean => {
-          const lower = normalizeVaultPath(path).toLowerCase();
-          if (noteLower && lower === noteLower) {
-            return true;
-          }
-          return (
-            Boolean(dirNorm) &&
-            (lower === dirLower || lower.startsWith(dirPrefixLower))
-          );
-        };
-
-        const nextFavorites = state.favorites.filter((f) => !isDeletedPath(f));
-        const nextFolderViewModes: Record<string, FolderViewMode> = {};
-        for (const [key, mode] of Object.entries(state.folderViewModes)) {
-          if (!isDeletedPath(key)) {
-            nextFolderViewModes[key] = mode;
-          }
-        }
-
-        const nextActiveFolderView =
-          state.activeFolderView && isDeletedPath(state.activeFolderView.folderRel)
-            ? null
-            : state.activeFolderView;
-
-        return {
-          openTabs: remainingTabs,
-          activeTabId: nextActive,
-          splitTabId: nextSplit,
-          focusedPane: nextSplit ? state.focusedPane : "primary",
-          favorites: nextFavorites,
-          folderViewModes: nextFolderViewModes,
-          activeFolderView: nextActiveFolderView,
-        };
-      });
-
-      const favKey = favoritesSettingKey(get().vaultHash, get().vaultPath);
-      if (favKey) {
-        await setGlobalSetting(favKey, JSON.stringify(get().favorites));
-      }
-
-      await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
     },
 
     toggleFavorite: async (relPath: string) => {

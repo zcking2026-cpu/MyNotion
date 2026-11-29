@@ -112,6 +112,8 @@ describe("SettingsModal & GeneralSettings", () => {
     expect(setGlobalSpy).toHaveBeenCalledWith("ui.tabs_enabled", "false");
     expect(useEditorStore.getState().tabsEnabled).toBe(false);
     expect(tabsSwitch.getAttribute("aria-checked")).toBe("false");
+    const switchThumb = tabsSwitch.querySelector("span") as HTMLElement;
+    expect(switchThumb.className).toContain("bg-[var(--mn-accent-fg)]");
 
     await waitFor(() => {
       expect(
@@ -120,7 +122,9 @@ describe("SettingsModal & GeneralSettings", () => {
     });
 
     expect(useEditorStore.getState().statusToast?.kind).toBe("warning");
-    expect(useEditorStore.getState().statusToast?.message).toBeTruthy();
+    expect(useEditorStore.getState().statusToast?.message).toContain(
+      "conflicted/deleted state or unsaved edits",
+    );
 
     // 4. Switch Appearance to Dark (and back to Light)
     const darkBtn = screen.getByRole("button", { name: "Dark" });

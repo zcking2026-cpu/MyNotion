@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
 import { useEditorStore } from "../../../stores/editorStore";
 import { type OpenNoteTab, useVaultStore } from "../../../stores/vaultStore";
+import { OutlineBacklinksDrawer } from "../OutlineBacklinksDrawer";
 import {
   PageHeader,
   resolveCoverStyle,
@@ -348,20 +349,39 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     );
     expect(screen.getByText("Storage & Sync")).toBeTruthy();
 
-    // Hover ··· menu toggles open AND closes on second click (mouseDown + click)
-    const archActionsBtn = screen.getByRole("button", {
-      name: "Page actions for Architecture",
-    });
-    fireEvent.mouseDown(archActionsBtn);
-    fireEvent.click(archActionsBtn);
-    expect(
-      screen.getByRole("menu", { name: "Actions for Architecture" }),
-    ).toBeTruthy();
+    // Hover ··· menu toggles open, calls scrollIntoView({ block: "nearest" }), AND closes on second click
+    const scrollIntoViewMock = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewMock;
+    try {
+      const archActionsBtn = screen.getByRole("button", {
+        name: "Page actions for Architecture",
+      });
+      fireEvent.mouseDown(archActionsBtn);
+      fireEvent.click(archActionsBtn);
+      expect(
+        screen.getByRole("menu", { name: "Actions for Architecture" }),
+      ).toBeTruthy();
+      expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: "nearest" });
 
-    fireEvent.mouseDown(archActionsBtn);
-    fireEvent.click(archActionsBtn);
+      fireEvent.mouseDown(archActionsBtn);
+      fireEvent.click(archActionsBtn);
+      expect(
+        screen.queryByRole("menu", { name: "Actions for Architecture" }),
+      ).toBeNull();
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+
+    // Leaf nodes render non-focusable <span aria-hidden="true"> instead of a chevron <button>
+    const alphaRowForLeafCheck = container.querySelector(
+      '[data-page-dir="Alpha"]',
+    ) as HTMLElement;
     expect(
-      screen.queryByRole("menu", { name: "Actions for Architecture" }),
+      alphaRowForLeafCheck.querySelector('span[aria-hidden="true"]'),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: /(Expand|Collapse) Alpha/i }),
     ).toBeNull();
 
     // Hover + creates a sub-page directly inside Architecture
@@ -473,10 +493,233 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     });
 
     await waitFor(() => {
+      expect(useEditorStore.getState().statusToast?.kind).toBe("error");
       expect(useEditorStore.getState().statusToast?.message).toContain(
         "AlreadyExists: beta.md",
       );
     });
+  });
+
+  it("test_sidebar_drag_to_root_unnests_and_blocks_self_descendant_cycle", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-dnd",
+      app_data_dir: "D:/appdata/vh-dnd",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      {
+        rel_path: "Architecture",
+        name: "Architecture",
+        is_dir: true,
+        mtime_ms: 1000,
+        children: [
+          {
+            rel_path: "Architecture/Storage & Sync.md",
+            name: "Storage & Sync.md",
+            is_dir: false,
+            mtime_ms: 1000,
+            children: [],
+          },
+        ],
+      },
+      {
+        rel_path: "Architecture.md",
+        name: "Architecture.md",
+        is_dir: false,
+        mtime_ms: 1000,
+        children: [],
+      },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "Architecture.md",
+      content: "---\ntitle: Architecture\n---\n\nBody\n",
+      hash: "h-arch",
+      mtime_ms: 1000,
+    });
+    const moveSubtreeSpy = vi
+      .spyOn(tauriApi, "movePageSubtree")
+      .mockResolvedValue({
+        moved_notes: [
+          {
+            from_rel: "Architecture/Storage & Sync.md",
+            to_rel: "Storage & Sync.md",
+            receipt: {
+              rel_path: "Storage & Sync.md",
+              hash: "h-ss2",
+              mtime_ms: 2000,
+            },
+          },
+        ],
+        updated_link_files: [],
+        from_dir_rel: null,
+        to_dir_rel: null,
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+
+    const { container } = render(<Sidebar />);
+
+    const makeMockDt = () => {
+      const store: Record<string, string> = {};
+      return {
+        types: ["text/mynotion-pagedir", "text/mynotion-relpath"],
+        effectAllowed: "move",
+        setData(k: string, v: string) {
+          store[k] = v;
+        },
+        getData(k: string) {
+          return store[k] ?? "";
+        },
+      };
+    };
+
+    // 1. Self & descendant cycle drag guard blocks drag-over highlight and drop without IPC
+    const archRow = container.querySelector(
+      '[data-page-dir="Architecture"]',
+    ) as HTMLElement;
+    const childRow = container.querySelector(
+      '[data-page-dir="Architecture/Storage & Sync"]',
+    ) as HTMLElement;
+    expect(archRow).toBeTruthy();
+    expect(childRow).toBeTruthy();
+
+    const cycleDt = makeMockDt();
+    fireEvent.dragStart(archRow, { dataTransfer: cycleDt });
+    fireEvent.dragOver(archRow, { dataTransfer: cycleDt });
+    expect(archRow.getAttribute("data-drag-over")).toBe("false");
+    fireEvent.dragOver(childRow, { dataTransfer: cycleDt });
+    expect(childRow.getAttribute("data-drag-over")).toBe("false");
+
+    await act(async () => {
+      fireEvent.drop(childRow, { dataTransfer: cycleDt });
+    });
+    expect(moveSubtreeSpy).not.toHaveBeenCalled();
+    expect(useEditorStore.getState().statusToast?.kind).toBe("error");
+    fireEvent.dragEnd(archRow);
+    useEditorStore.getState().clearToast();
+
+    // 2. Dragging nested child onto root dropzone (data-page-root="true") highlights & un-nests to vault root
+    const rootHeader = container.querySelector(
+      '[data-page-root="true"]',
+    ) as HTMLElement;
+    expect(rootHeader).toBeTruthy();
+
+    const unnestDt = makeMockDt();
+    fireEvent.dragStart(childRow, { dataTransfer: unnestDt });
+    fireEvent.dragOver(rootHeader, { dataTransfer: unnestDt });
+    expect(rootHeader.getAttribute("data-drag-over")).toBe("true");
+
+    await act(async () => {
+      fireEvent.drop(rootHeader, { dataTransfer: unnestDt });
+    });
+
+    expect(moveSubtreeSpy).toHaveBeenCalledWith({
+      from_note_rel: "Architecture/Storage & Sync.md",
+      from_dir_rel: null,
+      to_note_rel: "Storage & Sync.md",
+      to_dir_rel: null,
+      new_title: null,
+    });
+  });
+
+  it("test_page_header_full_width_toggle_and_outline_drawer_clears_stale_backlinks", async () => {
+    const initialTab: OpenNoteTab = {
+      id: "tab-fw",
+      relPath: "Note.md",
+      title: "Note",
+      icon: null,
+      cover: null,
+      fullWidth: false,
+      content: "---\ntitle: Note\n---\n\nBody\n",
+      savedContent: "---\ntitle: Note\n---\n\nBody\n",
+      diskHash: "h-fw",
+      diskMtimeMs: 1000,
+      isDirty: false,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+    };
+
+    vi.spyOn(tauriApi, "getBacklinks").mockResolvedValue([
+      {
+        source_rel_path: "Index.md",
+        source_title: "Index",
+        target_raw: "Note",
+        alias: null,
+        line: 3,
+        snippet: "See [[Note]]",
+      },
+    ]);
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      openTabs: [initialTab],
+      activeTabId: initialTab.id,
+    });
+    useEditorStore.setState({
+      rightDrawerOpen: true,
+      rightDrawerTab: "backlinks",
+    });
+
+    function Harness() {
+      const tab = useVaultStore((s) =>
+        s.openTabs.find((t) => t.id === initialTab.id),
+      );
+      return (
+        <div>
+          {tab && <PageHeader tab={tab} />}
+          <OutlineBacklinksDrawer />
+        </div>
+      );
+    }
+
+    const { container } = render(<Harness />);
+
+    // 1. PageHeader Full width toggle flips max-w-[680px] <-> w-full and updates frontmatter
+    const titleContainer = screen
+      .getByLabelText("Page title")
+      .closest("div.pt-10") as HTMLElement;
+    expect(titleContainer.className).toContain("max-w-[680px]");
+
+    fireEvent.click(screen.getByRole("button", { name: "Full width" }));
+    expect(useVaultStore.getState().openTabs[0].fullWidth).toBe(true);
+    expect(useVaultStore.getState().openTabs[0].content).toContain(
+      "fullWidth: true",
+    );
+    expect(titleContainer.className).not.toContain("max-w-[680px]");
+
+    fireEvent.click(screen.getByRole("button", { name: "Standard width" }));
+    expect(useVaultStore.getState().openTabs[0].fullWidth).toBe(false);
+    expect(useVaultStore.getState().openTabs[0].content).not.toContain(
+      "fullWidth:",
+    );
+    expect(titleContainer.className).toContain("max-w-[680px]");
+
+    // 2. OutlineBacklinksDrawer aligns header to h-[38px] and clears stale backlinks when relPath becomes null
+    const drawer = container.querySelector(
+      'aside[aria-label="Outline and Backlinks"]',
+    ) as HTMLElement;
+    expect(drawer.firstElementChild?.className).toContain("h-[38px]");
+
+    await waitFor(() => {
+      expect(screen.getByText("Backlinks (1)")).toBeTruthy();
+      expect(screen.getByText("Index")).toBeTruthy();
+    });
+
+    act(() => {
+      useVaultStore.setState({ openTabs: [], activeTabId: null });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Backlinks (0)")).toBeTruthy();
+    });
+    expect(screen.queryByText("Index")).toBeNull();
   });
 
   it("test_sidebar_surfaces_errors_for_open_vault_create_starter_and_delete_entry", async () => {

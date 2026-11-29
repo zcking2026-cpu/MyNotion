@@ -298,6 +298,12 @@
   outline: none;
 }
 
+.mynotion-callout-select:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--mn-accent) 45%, transparent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
 .mynotion-callout-select option {
   background: var(--mn-surface);
   color: var(--mn-text);

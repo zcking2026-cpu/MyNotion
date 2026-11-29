@@ -49,7 +49,12 @@ export function OutlineBacklinksDrawer() {
   );
 
   useEffect(() => {
-    if (!rightDrawerOpen || !relPath) {
+    if (!relPath) {
+      setBacklinks([]);
+      setLoadingBacklinks(false);
+      return;
+    }
+    if (!rightDrawerOpen) {
       return;
     }
     let cancelled = false;
@@ -87,7 +92,7 @@ export function OutlineBacklinksDrawer() {
       className="flex w-72 shrink-0 flex-col border-l border-[var(--mn-border)] bg-[var(--mn-sidebar)] text-xs text-[var(--mn-text)]"
     >
       {/* Segmented Switcher & Close */}
-      <div className="flex h-10 items-center justify-between border-b border-[var(--mn-border)] px-2.5">
+      <div className="flex h-[38px] items-center justify-between border-b border-[var(--mn-border)] px-2.5">
         <div className="inline-flex items-center rounded-lg border border-[var(--mn-border)] bg-[var(--mn-elevated)]/70 p-0.5">
           <button
             type="button"

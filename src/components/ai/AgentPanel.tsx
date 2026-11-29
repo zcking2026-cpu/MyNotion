@@ -876,7 +876,7 @@ export function AgentPanel({
                       (msg.attachments && msg.attachments.length > 0)) && (
                       <div className="mb-1.5 flex flex-wrap gap-1 opacity-90">
                         {msg.currentNotePath && (
-                          <span className="inline-flex items-center gap-1 rounded-md bg-white/15 px-1.5 py-0.5 text-[10px]">
+                          <span className="inline-flex items-center gap-1 rounded-md bg-black/15 px-1.5 py-0.5 text-[10px]">
                             <FileText className="h-2.5 w-2.5" strokeWidth={1.6} />
                             <span>{msg.currentNotePath}</span>
                           </span>
@@ -884,7 +884,7 @@ export function AgentPanel({
                         {(msg.attachments ?? []).map((att) => (
                           <span
                             key={att.id}
-                            className="inline-flex items-center gap-1 rounded-md bg-white/15 px-1.5 py-0.5 text-[10px]"
+                            className="inline-flex items-center gap-1 rounded-md bg-black/15 px-1.5 py-0.5 text-[10px]"
                           >
                             {att.kind === "folder" ? (
                               <Folder className="h-2.5 w-2.5" strokeWidth={1.6} />

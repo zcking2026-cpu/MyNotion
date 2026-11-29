@@ -128,6 +128,12 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     };
   }, [menuNodeId, switcherOpen]);
 
+  useEffect(() => {
+    if (menuNodeId) {
+      activeMenuRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [menuNodeId]);
+
   const catalogMap = useMemo(() => {
     const map = new Map<string, { title: string }>();
     for (const item of notesCatalog) {
@@ -241,8 +247,8 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     setCreatingTarget(null);
     setCreateDraft("");
     try {
-      await createNote(targetDir, trimmed);
-      if (targetDir) {
+      const created = await createNote(targetDir, trimmed);
+      if (created && targetDir) {
         setExpandedDirs((prev) => ({ ...prev, [targetDir]: true }));
       }
     } catch (err) {
@@ -257,10 +263,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
       return;
     }
     try {
-      const result = await moveOrRenamePageNode(node, { newTitle: nextTitle });
-      if (!result.moved && result.error) {
-        showToast(result.error, "warning");
-      }
+      await moveOrRenamePageNode(node, { newTitle: nextTitle });
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -444,30 +447,28 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                   : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
           >
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (hasChildren) {
+            {hasChildren ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
                   toggleNode(node, depth);
+                }}
+                aria-label={
+                  expanded ? `Collapse ${node.title}` : `Expand ${node.title}`
                 }
-              }}
-              aria-label={
-                expanded ? `Collapse ${node.title}` : `Expand ${node.title}`
-              }
-              aria-expanded={hasChildren ? expanded : undefined}
-              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded transition-opacity ${
-                hasChildren
-                  ? "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-                  : "text-[var(--mn-muted)] opacity-0 group-hover:opacity-25"
-              }`}
-            >
-              {hasChildren && expanded ? (
-                <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
-              ) : (
-                <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
-              )}
-            </button>
+                aria-expanded={expanded}
+                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--mn-muted)] transition-opacity hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              >
+                {expanded ? (
+                  <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
+                ) : (
+                  <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
+                )}
+              </button>
+            ) : (
+              <span className="h-4 w-4 shrink-0" aria-hidden="true" />
+            )}
 
             <button
               type="button"

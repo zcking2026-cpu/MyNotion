@@ -1207,4 +1207,322 @@ describe("vaultStore auto-save and conflict protection", () => {
       "[]",
     );
   });
+
+  it("test_single_page_mode_split_pane_replaces_only_split_tab_and_protects_createNote", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-split-single",
+      app_data_dir: "D:/appdata/vh-split-single",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "a.md",
+        content: "content A",
+        hash: "h-a1",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "b.md",
+        content: "content B",
+        hash: "h-b1",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "c.md",
+        content: "content C",
+        hash: "h-c1",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "d.md",
+        content: "content D",
+        hash: "h-d1",
+        mtime_ms: 1000,
+      });
+    const writeSpy = vi
+      .spyOn(tauriApi, "writeNoteFile")
+      .mockResolvedValue({ rel_path: "b.md", hash: "h-b2", mtime_ms: 1500 });
+    const createSpy = vi
+      .spyOn(tauriApi, "createNoteFile")
+      .mockResolvedValue({
+        rel_path: "new-split.md",
+        content: "---\ntitle: New Split\n---\n\n",
+        hash: "h-new",
+        mtime_ms: 2000,
+      });
+
+    expect(useEditorStore.getState().tabsEnabled).toBe(false);
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("a.md");
+      await useVaultStore.getState().openNoteTab("b.md", { pane: "split" });
+    });
+
+    const tabAId = useVaultStore.getState().activeTabId!;
+    const tabBId = useVaultStore.getState().splitTabId!;
+    expect(useVaultStore.getState().focusedPane).toBe("split");
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "a.md",
+      "b.md",
+    ]);
+
+    // Dirty split tab B is flushed then evicted when opening C while split pane is focused
+    act(() => {
+      useVaultStore.getState().markTabDirty(tabBId, "edited B");
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("c.md");
+    });
+
+    expect(writeSpy).toHaveBeenCalledWith("b.md", "edited B");
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "a.md",
+      "c.md",
+    ]);
+    expect(useVaultStore.getState().activeTabId).toBe(tabAId);
+    const tabCId = useVaultStore.getState().splitTabId!;
+    expect(
+      useVaultStore.getState().openTabs.find((t) => t.id === tabCId)?.relPath,
+    ).toBe("c.md");
+
+    // Mark split tab C conflicted; both openNoteTab and createNote must refuse replacement
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === tabCId
+            ? {
+                ...t,
+                isDirty: true,
+                content: "local C",
+                conflict: {
+                  diskContent: "disk C",
+                  diskHash: "h-c-disk",
+                  diskMtimeMs: 2500,
+                  detectedAt: 2500,
+                },
+              }
+            : t,
+        ),
+      }));
+    });
+
+    await act(async () => {
+      expect(await useVaultStore.getState().openNoteTab("d.md")).toBeNull();
+    });
+    expect(useEditorStore.getState().statusToast?.kind).toBe("warning");
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "a.md",
+      "c.md",
+    ]);
+
+    useEditorStore.getState().clearToast();
+    await act(async () => {
+      expect(
+        await useVaultStore.getState().createNote("", "Blocked"),
+      ).toBeNull();
+    });
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(useEditorStore.getState().statusToast?.kind).toBe("warning");
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "a.md",
+      "c.md",
+    ]);
+
+    // Dirty split tab whose save fails also blocks createNote without leaking an orphan
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === tabCId
+            ? { ...t, conflict: null, isDirty: true, content: "unsaved C" }
+            : t,
+        ),
+      }));
+    });
+    writeSpy.mockRejectedValueOnce(new Error("Disk full"));
+    useEditorStore.getState().clearToast();
+
+    await act(async () => {
+      expect(
+        await useVaultStore.getState().createNote("", "SaveFail"),
+      ).toBeNull();
+    });
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(useEditorStore.getState().statusToast?.kind).toBe("warning");
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "a.md",
+      "c.md",
+    ]);
+
+    // Clean split tab is replaced cleanly by createNote while keeping primary tab intact
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === tabCId ? { ...t, isDirty: false, saveError: null } : t,
+        ),
+      }));
+    });
+    await act(async () => {
+      const created = await useVaultStore.getState().createNote("", "New Split");
+      expect(created?.relPath).toBe("new-split.md");
+    });
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "a.md",
+      "new-split.md",
+    ]);
+    expect(useVaultStore.getState().activeTabId).toBe(tabAId);
+    expect(
+      useVaultStore
+        .getState()
+        .openTabs.find((t) => t.id === useVaultStore.getState().splitTabId)
+        ?.relPath,
+    ).toBe("new-split.md");
+  });
+
+  it("test_deletePageNode_partial_failure_cleans_deleted_note_and_refreshes_before_rethrowing", async () => {
+    useEditorStore.setState({ tabsEnabled: true });
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-partial-del",
+      app_data_dir: "D:/appdata/vh-partial-del",
+    });
+    const listTreeSpy = vi
+      .spyOn(tauriApi, "listVaultTree")
+      .mockResolvedValue([]);
+    const searchSpy = vi
+      .spyOn(tauriApi, "searchNotes")
+      .mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const setSettingSpy = vi
+      .spyOn(tauriApi, "setGlobalSetting")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "Architecture.md",
+        content: "---\ntitle: Architecture\n---\n\nParent\n",
+        hash: "h-arch",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "Architecture/Child.md",
+        content: "---\ntitle: Child\n---\n\nChild\n",
+        hash: "h-child",
+        mtime_ms: 1000,
+      });
+    vi.spyOn(tauriApi, "deleteVaultEntry").mockImplementation(async (relPath) => {
+      if (relPath === "Architecture") {
+        throw new Error("Companion dir locked");
+      }
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Architecture.md");
+      await useVaultStore
+        .getState()
+        .openNoteTab("Architecture/Child.md", { pane: "split" });
+      await useVaultStore.getState().toggleFavorite("Architecture.md");
+      await useVaultStore.getState().toggleFavorite("Architecture/Child.md");
+    });
+
+    act(() => {
+      useVaultStore.getState().setFolderViewMode("Architecture", "table");
+      useVaultStore.getState().openFolderView("Architecture", "table");
+    });
+
+    const treeCallsBefore = listTreeSpy.mock.calls.length;
+    const searchCallsBefore = searchSpy.mock.calls.length;
+
+    const archNode = {
+      id: "Architecture",
+      slug: "Architecture",
+      title: "Architecture",
+      noteRelPath: "Architecture.md",
+      childDirRel: "Architecture",
+      hasCompanionDir: true,
+      children: [
+        {
+          id: "Architecture/Child",
+          slug: "Child",
+          title: "Child",
+          noteRelPath: "Architecture/Child.md",
+          childDirRel: "Architecture/Child",
+          hasCompanionDir: false,
+          children: [],
+        },
+      ],
+    };
+
+    let caughtErr: unknown = null;
+    await act(async () => {
+      try {
+        await useVaultStore.getState().deletePageNode(archNode);
+      } catch (err) {
+        caughtErr = err;
+      }
+    });
+
+    expect((caughtErr as Error)?.message).toBe("Companion dir locked");
+    const stateAfter = useVaultStore.getState();
+    // Deleted Architecture.md was evicted from openTabs and favorites, while surviving child/dir state remains intact
+    expect(stateAfter.openTabs.map((t) => t.relPath)).toEqual([
+      "Architecture/Child.md",
+    ]);
+    expect(stateAfter.activeTabId).toBe(stateAfter.openTabs[0].id);
+    expect(stateAfter.splitTabId).toBe(stateAfter.openTabs[0].id);
+    expect(stateAfter.favorites).toEqual(["Architecture/Child.md"]);
+    expect(stateAfter.folderViewModes).toEqual({ Architecture: "table" });
+    expect(stateAfter.activeFolderView).toEqual({
+      folderRel: "Architecture",
+      mode: "table",
+    });
+    expect(setSettingSpy).toHaveBeenLastCalledWith(
+      "vault.vh-partial-del.favorites",
+      JSON.stringify(["Architecture/Child.md"]),
+    );
+    expect(listTreeSpy.mock.calls.length).toBeGreaterThan(treeCallsBefore);
+    expect(searchSpy.mock.calls.length).toBeGreaterThan(searchCallsBefore);
+  });
+
+  it("test_deleteEntry_matches_paths_case_insensitively", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-ci-del",
+      app_data_dir: "D:/appdata/vh-ci-del",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "setGlobalSetting").mockResolvedValue();
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "Docs/Guide.md",
+      content: "# Guide",
+      hash: "h-g",
+      mtime_ms: 1000,
+    });
+    vi.spyOn(tauriApi, "deleteVaultEntry").mockResolvedValue();
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Docs/Guide.md");
+      await useVaultStore.getState().toggleFavorite("Docs/Guide.md");
+    });
+
+    act(() => {
+      useVaultStore.getState().openFolderView("Docs/Sub", "table");
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().deleteEntry("docs");
+    });
+
+    const state = useVaultStore.getState();
+    expect(state.openTabs).toHaveLength(0);
+    expect(state.favorites).toEqual([]);
+    expect(state.activeFolderView).toBeNull();
+  });
 });

@@ -473,7 +473,9 @@ impl VaultFs {
 
             // Skip hidden entries (.git, .DS_Store, transient .mynotion-tmp-* files)
             // and the Vault-root assets folder.
-            if name.starts_with('.') || (dir_rel.is_empty() && name == "assets") {
+            if name.starts_with('.')
+                || (dir_rel.is_empty() && name.eq_ignore_ascii_case("assets"))
+            {
                 continue;
             }
 
@@ -1167,5 +1169,35 @@ mod tests {
         vault.delete_to_trash("folder").unwrap();
         assert!(!vault.root().join("folder").exists());
         assert_eq!(std::fs::read_to_string(&outside_keep).unwrap(), "must stay");
+    }
+
+    #[test]
+    fn test_list_tree_excludes_case_insensitive_root_assets_but_keeps_nested() {
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(vault.root().join("Assets")).unwrap();
+        std::fs::write(vault.root().join("Assets").join("banner.png"), [1, 2, 3]).unwrap();
+        vault
+            .write_note_atomic("Assets/ignored.md", "# Ignored")
+            .unwrap();
+        vault.write_note_atomic("Intro.md", "# Intro").unwrap();
+        vault
+            .write_note_atomic("Guides/assets/diagram.md", "# Nested")
+            .unwrap();
+
+        let tree = vault.list_tree().unwrap();
+        assert!(
+            !tree.iter().any(|n| n.name.eq_ignore_ascii_case("assets")),
+            "Vault-root Assets/ must be excluded case-insensitively from list_tree: {tree:?}"
+        );
+        assert!(tree.iter().any(|n| n.rel_path == "Intro.md"));
+        let guides = tree
+            .iter()
+            .find(|n| n.rel_path == "Guides")
+            .expect("Guides folder should remain");
+        assert!(guides
+            .children
+            .iter()
+            .any(|n| n.rel_path == "Guides/assets"));
     }
 }
