@@ -114,6 +114,68 @@ function formatInlineCode(text: string): string {
   return `${fence}${text}${fence}`;
 }
 
+function isAlphaNum(ch: string | undefined): boolean {
+  if (!ch) {
+    return false;
+  }
+  return /^[\p{L}\p{N}]$/u.test(ch);
+}
+
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let k = index - 1; k >= 0 && text[k] === "\\"; k -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function escapeStarAndUnderscoreRuns(text: string): string {
+  // 1. Escape multi-character ** / *** ... runs cleanly (every char in run)
+  let out = text.replace(/\*{2,}/g, (match, offset: number, full: string) => {
+    if (isEscapedAt(full, offset)) {
+      return match;
+    }
+    return "\\*".repeat(match.length);
+  });
+
+  // 2. Escape multi-character __ / ___ ... runs unless strictly intraword (alnum__alnum)
+  out = out.replace(/_{2,}/g, (match, offset: number, full: string) => {
+    if (isEscapedAt(full, offset)) {
+      return match;
+    }
+    if (isAlphaNum(full[offset - 1]) && isAlphaNum(full[offset + match.length])) {
+      return match;
+    }
+    return "\\_".repeat(match.length);
+  });
+
+  // 3. Escape paired single *...* only when neither delimiter is already escaped
+  out = out.replace(
+    /\*(\S(?:\\.|[^*])*\S|\S)\*/g,
+    (match, inner: string, offset: number, full: string) => {
+      const closeIdx = offset + match.length - 1;
+      if (isEscapedAt(full, offset) || isEscapedAt(full, closeIdx)) {
+        return match;
+      }
+      return `\\*${inner}\\*`;
+    },
+  );
+
+  // 4. Escape paired boundary _..._ only when neither delimiter is already escaped
+  out = out.replace(
+    /(?<![\p{L}\p{N}])_(\S(?:\\.|(?<=[\p{L}\p{N}])_(?=[\p{L}\p{N}])|[^_])*\S|\S)_(?![\p{L}\p{N}])/gu,
+    (match, inner: string, offset: number, full: string) => {
+      const closeIdx = offset + match.length - 1;
+      if (isEscapedAt(full, offset) || isEscapedAt(full, closeIdx)) {
+        return match;
+      }
+      return `\\_${inner}\\_`;
+    },
+  );
+
+  return out;
+}
+
 function escapePlainText(
   text: string,
   options: { inTableCell?: boolean; atBlockStart?: boolean },
@@ -130,7 +192,6 @@ function escapePlainText(
   out = out.replace(/(!?)\[(?!\^)([^\]]+)\]\(([^)]+)\)/g, "$1\\[$2]($3)");
 
   // Escape literal inline markers when they appear outside intentional marks
-  out = out.replace(/\*\*/g, "\\**");
   out = out.replace(/~~/g, "\\~~");
   out = out.replace(/==(?=\S)/g, "\\==");
   out = out.replace(/<u>/gi, "\\<u>");
@@ -139,10 +200,8 @@ function escapePlainText(
   // Escape matching $...$ that would parse as inline math
   out = out.replace(/\$(?=\S[^$]*\S\$(?![\p{L}\p{N}]))/gu, "\\$");
 
-  // Escape paired *...* and boundary _..._ / __...__ that could parse as emphasis
-  out = out.replace(/\*(\S(?:[^*]*\S)?)\*/g, "\\*$1\\*");
-  out = out.replace(/(?<![\p{L}\p{N}])__(\S(?:[^_]*\S)?)__(?![\p{L}\p{N}])/gu, "\\__$1\\__");
-  out = out.replace(/(?<![\p{L}\p{N}])_(\S(?:[^_]*\S)?)_(?![\p{L}\p{N}])/gu, "\\_$1\\_");
+  // Escape literal * / ** and boundary _ / __ in token-aware passes
+  out = escapeStarAndUnderscoreRuns(out);
 
   if (options.inTableCell) {
     out = out.replace(/\|/g, "\\|");
@@ -290,12 +349,19 @@ function serializeInline(
   return out;
 }
 
-function escapeHtmlAttr(value: string): string {
+function escapeHtmlText(value: string): string {
   return value
     .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+}
+
+function escapeHtmlAttr(value: string): string {
+  return escapeHtmlText(value).replace(/"/g, "&quot;");
+}
+
+function escapeQuotedTitle(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
 function serializeImageNode(node: JSONContent): string {
@@ -324,7 +390,7 @@ function serializeImageNode(node: JSONContent): string {
 
   const formattedSrc = /[\s<>]/.test(src) ? `<${src}>` : src;
   const escapedAlt = (alt ?? "").replace(/([[\]])/g, "\\$1");
-  const titlePart = title !== null ? ` "${title.replace(/"/g, '\\"')}"` : "";
+  const titlePart = title !== null ? ` "${escapeQuotedTitle(title)}"` : "";
   return `![${escapedAlt}](${formattedSrc}${titlePart})`;
 }
 
@@ -526,7 +592,7 @@ function serializeBlock(node: JSONContent): string {
     }
 
     case "toggle": {
-      const summary = String(node.attrs?.summary ?? "");
+      const summary = escapeHtmlText(String(node.attrs?.summary ?? ""));
       if (isEmptyBlocks(node.content)) {
         return `<details>\n<summary>${summary}</summary>\n</details>`;
       }
@@ -569,7 +635,7 @@ function serializeBlock(node: JSONContent): string {
         infoParts.push(language);
       }
       if (title !== null && title.length > 0) {
-        infoParts.push(`title="${title.replace(/"/g, '\\"')}"`);
+        infoParts.push(`title="${escapeQuotedTitle(title)}"`);
       }
       const info = infoParts.join(" ");
       return code.length > 0 ? `${fence}${info}\n${code}\n${fence}` : `${fence}${info}\n${fence}`;

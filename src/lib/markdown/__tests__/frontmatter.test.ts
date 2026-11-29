@@ -167,4 +167,41 @@ describe("YAML Frontmatter parser and non-destructive patcher", () => {
     expect(parseFrontmatter(cleared).frontmatter).toEqual({});
     expect(cleared).toBe("# No Frontmatter\n\nParagraph.\n");
   });
+
+  it("does not clobber malformed or non-map frontmatter and preserves unmodified arrays/objects AST formatting", () => {
+    const malformed = [
+      "---",
+      "title: [unclosed",
+      "custom: keep",
+      "---",
+      "",
+      "# Body",
+      "",
+    ].join("\n");
+    expect(patchFrontmatter(malformed, { status: "Done" })).toBe(malformed);
+
+    const scalarFm = "---\njust a scalar string\n---\n\n# Body\n";
+    expect(patchFrontmatter(scalarFm, { status: "Done" })).toBe(scalarFm);
+
+    const withFlowCollection = [
+      "---",
+      "tags: [ alpha, beta ] # inline flow tags",
+      "meta: { owner: dev, tier: 1 }",
+      "status: Todo",
+      "---",
+      "",
+      "# Body",
+      "",
+    ].join("\n");
+
+    const patched = patchFrontmatter(withFlowCollection, {
+      tags: ["alpha", "beta"],
+      meta: { owner: "dev", tier: 1 },
+      status: "Done",
+    });
+
+    expect(patched).toContain("tags: [ alpha, beta ] # inline flow tags");
+    expect(patched).toContain("meta: { owner: dev, tier: 1 }");
+    expect(patched).toContain("status: Done");
+  });
 });

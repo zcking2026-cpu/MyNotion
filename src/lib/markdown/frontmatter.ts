@@ -253,9 +253,13 @@ export function patchFrontmatter(
 
   const lfYaml = block.yamlText.replace(/\r\n/g, "\n");
   const doc = parseDocument(lfYaml);
+  if (doc.errors.length > 0) {
+    return raw;
+  }
+
   const hasAdditions = entries.some(([, value]) => value !== undefined);
 
-  if (!isMap(doc.contents)) {
+  if (doc.contents === null) {
     if (!hasAdditions) {
       return raw;
     }
@@ -264,7 +268,12 @@ export function patchFrontmatter(
       emptyDoc.contents.flow = false;
       doc.contents = emptyDoc.contents;
     }
+  } else if (!isMap(doc.contents)) {
+    return raw;
   }
+
+  const existingJs = isMap(doc.contents) ? doc.toJS() : {};
+  const existingRecord = isPlainRecord(existingJs) ? existingJs : {};
 
   let changed = false;
   for (const [key, value] of entries) {
@@ -276,7 +285,11 @@ export function patchFrontmatter(
       continue;
     }
 
-    if (doc.has(key) && deepEqual(doc.get(key, false), value)) {
+    if (
+      doc.has(key) &&
+      Object.prototype.hasOwnProperty.call(existingRecord, key) &&
+      deepEqual(existingRecord[key], value)
+    ) {
       continue;
     }
     setDocumentKey(doc, key, value);

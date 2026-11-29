@@ -268,10 +268,13 @@ function tryParseStandaloneMarkdownImage(line: string): JSONContent | null {
 
   let src = destAndTitle;
   let title: string | null = null;
-  const titleMatch = destAndTitle.match(/^([\s\S]+?)\s+(?:"([^"]*)"|'([^']*)')$/);
+  const titleMatch = destAndTitle.match(
+    /^([\s\S]+?)\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')$/,
+  );
   if (titleMatch) {
     src = titleMatch[1].trim();
-    title = titleMatch[2] ?? titleMatch[3] ?? null;
+    const rawTitle = titleMatch[2] ?? titleMatch[3] ?? null;
+    title = rawTitle !== null ? rawTitle.replace(/\\(["'\\])/g, "$1") : null;
   }
   if (src.startsWith("<") && src.endsWith(">") && src.length >= 2) {
     src = src.slice(1, -1);
@@ -413,7 +416,6 @@ function splitTableRow(line: string): string[] | null {
   const cells: string[] = [];
   let current = "";
   let inCodeTicks = 0;
-  let inMath = false;
   let inWikilink = false;
   let sawUnescapedPipe = false;
 
@@ -459,10 +461,15 @@ function splitTableRow(line: string): string[] | null {
         i += 1;
         continue;
       }
-      if (!inWikilink && ch === "$" && line[i + 1] !== "$") {
-        inMath = !inMath;
+      if (!inWikilink && ch === "$" && line[i + 1] !== "$" && !isWhitespace(line[i + 1])) {
+        const closeMath = findClosingInlineMath(line, i + 1);
+        if (closeMath !== -1) {
+          current += line.slice(i, closeMath + 1);
+          i = closeMath;
+          continue;
+        }
       }
-      if (!inMath && !inWikilink && ch === "|") {
+      if (!inWikilink && ch === "|") {
         sawUnescapedPipe = true;
         cells.push(current.trim());
         current = "";
@@ -885,12 +892,22 @@ function parseListBlock(
 
       const nextIndent = measureIndent(nextLine);
       if (nextIndent > baseIndent) {
-        if (!collectingChildren && childLines.length === 0 && !isListLine(nextLine)) {
+        const strippedNext = stripIndentColumns(nextLine, marker.contentIndent);
+        const childProbe = [strippedNext];
+        if (j + 1 < lines.length) {
+          childProbe.push(stripIndentColumns(lines[j + 1], marker.contentIndent));
+        }
+        if (
+          !collectingChildren &&
+          childLines.length === 0 &&
+          !isListLine(nextLine) &&
+          !startsBlockConstruct(childProbe, 0)
+        ) {
           // Indented paragraph continuation on immediately following line
           itemContinuationLines.push(nextLine.trim());
         } else {
           collectingChildren = true;
-          childLines.push(stripIndentColumns(nextLine, marker.contentIndent));
+          childLines.push(strippedNext);
         }
         j += 1;
         continue;
@@ -1151,14 +1168,14 @@ function findClosingStarOrUnderscore(
           if (runLen === 2) {
             return pos;
           }
-          if (runLen === 3) {
+          if (runLen >= 3) {
             return innerSingleOpen ? pos + 1 : pos;
           }
         } else {
           if (runLen === 1) {
             return pos;
           }
-          if (runLen === 3) {
+          if (runLen >= 3) {
             return innerDoubleOpen ? pos + 2 : pos;
           }
         }
@@ -1288,7 +1305,9 @@ function parseMarkdownLinkAt(
   }
 
   let href = rawInside;
-  const titleMatch = rawInside.match(/^([\s\S]+?)\s+(?:"[^"]*"|'[^']*')$/);
+  const titleMatch = rawInside.match(
+    /^([\s\S]+?)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')$/,
+  );
   if (titleMatch) {
     href = titleMatch[1].trim();
   }

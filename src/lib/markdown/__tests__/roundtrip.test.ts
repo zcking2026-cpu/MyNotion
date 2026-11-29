@@ -383,4 +383,147 @@ describe("Bidirectional Markdown <-> Tiptap JSON engine", () => {
     const reparsed = parseMarkdownToTiptap(md);
     expect(reparsed.doc).toEqual(doc);
   });
+
+  it("preserves literal **...** / __...__ plain text and bold+italic adjacent to italic (4-star runs)", () => {
+    const doc: JSONContent = {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "Literal **foo**, __bar__, *a **b** c*, _x __y__ z_, and \\**baz\\** stay plain.",
+            },
+          ],
+        },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "a", marks: [{ type: "bold" }, { type: "italic" }] },
+            { type: "text", text: "b", marks: [{ type: "italic" }] },
+            { type: "text", text: " " },
+            { type: "text", text: "c", marks: [{ type: "italic" }] },
+            { type: "text", text: "d", marks: [{ type: "bold" }, { type: "italic" }] },
+          ],
+        },
+      ],
+    };
+
+    const md = serializeTiptapToMarkdown(doc, "");
+    expect(md).toContain("***a****b*");
+    expect(md).toContain("*c****d***");
+
+    const reparsed = parseMarkdownToTiptap(md);
+    expect(reparsed.doc).toEqual(doc);
+  });
+
+  it("handles currency $ inside GFM tables and indented child blocks immediately inside list items", () => {
+    const raw = [
+      "| Item | Price | Note |",
+      "| --- | --- | --- |",
+      "| Widget | $5 | $10 |",
+      "| Single | $5 | ok |",
+      "| Formula | $a + b$ | ok |",
+      "",
+      "- Parent item",
+      "  ```js",
+      "  const x = 1;",
+      "  ```",
+      "- Quote parent",
+      "  > Child quote immediately after marker",
+      "",
+    ].join("\n");
+
+    const parsed = parseMarkdownToTiptap(raw);
+
+    const table = parsed.doc.content?.[0];
+    expect(table?.type).toBe("table");
+    expect(table?.content).toHaveLength(4);
+    const row1Cells = table?.content?.[1]?.content ?? [];
+    expect(row1Cells.map((c) => c.content?.[0]?.content?.[0]?.text)).toEqual([
+      "Widget",
+      "$5",
+      "$10",
+    ]);
+    const row2Cells = table?.content?.[2]?.content ?? [];
+    expect(row2Cells.map((c) => c.content?.[0]?.content?.[0]?.text)).toEqual([
+      "Single",
+      "$5",
+      "ok",
+    ]);
+
+    const bulletList = parsed.doc.content?.[1];
+    expect(bulletList?.type).toBe("bulletList");
+    expect(bulletList?.content?.[0]?.content?.map((n) => n.type)).toEqual([
+      "paragraph",
+      "codeBlock",
+    ]);
+    expect(bulletList?.content?.[1]?.content?.map((n) => n.type)).toEqual([
+      "paragraph",
+      "blockquote",
+    ]);
+
+    const serialized = serializeTiptapToMarkdown(parsed.doc, raw);
+    expect(parseMarkdownToTiptap(serialized).doc).toEqual(parsed.doc);
+  });
+
+  it("escapes HTML in toggle <summary> and backslashes/quotes in code, image, and link titles", () => {
+    const doc: JSONContent = {
+      type: "doc",
+      content: [
+        {
+          type: "toggle",
+          attrs: { summary: "Check <a & b> </summary> </details> carefully" },
+          content: [
+            {
+              type: "paragraph",
+              content: [{ type: "text", text: "Inside toggle." }],
+            },
+          ],
+        },
+        {
+          type: "codeBlock",
+          attrs: { language: "powershell", title: 'C:\\tools\\"demo"\\' },
+          content: [{ type: "text", text: "Write-Host 'ok'" }],
+        },
+        {
+          type: "image",
+          attrs: {
+            src: "assets/shot.png",
+            alt: "Screen",
+            title: 'Path C:\\ and "quote"\\',
+            width: null,
+          },
+        },
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "Link with escaped title",
+              marks: [{ type: "link", attrs: { href: "https://example.com/docs" } }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const md = serializeTiptapToMarkdown(doc, "");
+    expect(md).toContain(
+      "<summary>Check &lt;a &amp; b&gt; &lt;/summary&gt; &lt;/details&gt; carefully</summary>",
+    );
+
+    const reparsed = parseMarkdownToTiptap(md);
+    expect(reparsed.doc).toEqual(doc);
+
+    const linkMd =
+      '[Link](https://example.com/a "Title with \\"quotes\\" and trailing \\\\")';
+    const parsedLink = parseMarkdownToTiptap(linkMd);
+    expect(parsedLink.doc.content?.[0]?.content?.[0]).toEqual({
+      type: "text",
+      text: "Link",
+      marks: [{ type: "link", attrs: { href: "https://example.com/a" } }],
+    });
+  });
 });
