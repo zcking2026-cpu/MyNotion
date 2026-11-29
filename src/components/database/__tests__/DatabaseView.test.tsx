@@ -3,7 +3,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import * as tauriApi from "../../../lib/tauri";
 import { useVaultStore } from "../../../stores/vaultStore";
 import { WorkspaceLayout } from "../../workspace/WorkspaceLayout";
-import { EmbeddedDatabaseView, FolderDatabaseView } from "../DatabaseView";
+import {
+  DatabaseView,
+  EmbeddedDatabaseView,
+  FolderDatabaseView,
+} from "../DatabaseView";
 import type { DatabaseViewSchema } from "../types";
 
 beforeAll(() => {
@@ -575,5 +579,216 @@ describe("DatabaseView Table and Kanban views", () => {
     expect(updatedYaml).toContain("view: kanban");
     expect(updatedYaml).toContain('source: "."');
     expect(patchSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("test_embedded_column_label_allows_backspacing_and_spaces_before_commit", async () => {
+    const initialYaml = [
+      'source: "."',
+      "view: table",
+      "columns:",
+      "  - title",
+      "  - status",
+    ].join("\n");
+
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockResolvedValue(SAMPLE_ROWS);
+    const onChangeYaml = vi.fn();
+
+    render(
+      <EmbeddedDatabaseView
+        configYaml={initialYaml}
+        onChangeYaml={onChangeYaml}
+        onOpenNote={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Alpha Task")).toBeTruthy();
+    });
+
+    // Open Status column header menu
+    fireEvent.click(screen.getByRole("button", { name: "Status" }));
+    const labelInput = screen.getByLabelText("Column label for status") as HTMLInputElement;
+
+    // Backspace to empty and type "Due Date" with spaces — must NOT commit or reset mid-typing
+    fireEvent.change(labelInput, { target: { value: "" } });
+    expect(labelInput.value).toBe("");
+    expect(onChangeYaml).toHaveBeenCalledTimes(0);
+
+    fireEvent.change(labelInput, { target: { value: "Due " } });
+    expect(labelInput.value).toBe("Due ");
+    expect(onChangeYaml).toHaveBeenCalledTimes(0);
+
+    fireEvent.change(labelInput, { target: { value: "Due Date" } });
+    expect(labelInput.value).toBe("Due Date");
+    expect(onChangeYaml).toHaveBeenCalledTimes(0);
+
+    // Commits once on blur
+    await act(async () => {
+      fireEvent.blur(labelInput);
+    });
+    expect(onChangeYaml).toHaveBeenCalledTimes(1);
+    expect(onChangeYaml.mock.calls[0]?.[0]).toContain("label: Due Date");
+  });
+
+  it("test_kanban_group_by_handles_boolean_and_number_fields_and_excludes_multi_select", async () => {
+    const rows = [
+      {
+        rel_path: "work/a.md",
+        title: "Card True",
+        icon: null,
+        folder_rel: "work",
+        tags: ["alpha", "inline_tag"],
+        frontmatter: {
+          title: "Card True",
+          status: "Todo",
+          done: true,
+          points: 5,
+          tags: "alpha, #beta",
+        },
+        mtime_ms: 1000,
+      },
+      {
+        rel_path: "work/b.md",
+        title: "Card False",
+        icon: null,
+        folder_rel: "work",
+        tags: ["gamma"],
+        frontmatter: {
+          title: "Card False",
+          status: "Done",
+          done: false,
+          points: 2,
+          tags: ["gamma"],
+        },
+        mtime_ms: 2000,
+      },
+    ];
+
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockResolvedValue(rows);
+    const patchNote = vi.fn(async () => {});
+    const createNote = vi.fn(async () => {});
+
+    let currentSchema: DatabaseViewSchema = {
+      view: "kanban",
+      groupBy: "status",
+      columns: [
+        { key: "title", label: "Title", type: "title" },
+        { key: "status", label: "Status", type: "select" },
+        { key: "done", label: "Done", type: "checkbox" },
+        { key: "points", label: "Points", type: "number" },
+        { key: "tags", label: "Tags", type: "multi_select" },
+      ],
+      filters: [],
+      sort: null,
+    };
+
+    const { container, rerender } = render(
+      <DatabaseView
+        source={{ folderRel: "work", includeSubfolders: true }}
+        mode="folder"
+        schema={currentSchema}
+        onSchemaChange={(next) => {
+          currentSchema = next;
+        }}
+        onOpenNote={vi.fn()}
+        onPatchNote={patchNote}
+        onCreateNote={createNote}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Card True")).toBeTruthy();
+    });
+
+    // Multi-select `tags` must NOT be offered as single-lane Kanban Group by option
+    const groupSelect = screen.getByLabelText("Group by") as HTMLSelectElement;
+    const optionValues = Array.from(groupSelect.options).map((o) => o.value);
+    expect(optionValues).not.toContain("tags");
+    expect(optionValues).toContain("done");
+    expect(optionValues).toContain("points");
+
+    // Switch Group by to boolean `done` -> cards land in `true` and `false` lanes (not uncategorized)
+    rerender(
+      <DatabaseView
+        source={{ folderRel: "work", includeSubfolders: true }}
+        mode="folder"
+        schema={{ ...currentSchema, groupBy: "done" }}
+        onSchemaChange={(next) => {
+          currentSchema = next;
+        }}
+        onOpenNote={vi.fn()}
+        onPatchNote={patchNote}
+        onCreateNote={createNote}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-lane-key="true"]')).toBeTruthy();
+      expect(container.querySelector('[data-lane-key="false"]')).toBeTruthy();
+    });
+    expect(container.querySelector('[data-lane-key="__uncategorized__"]')).toBeNull();
+
+    // Creating a card in `true` lane passes typed boolean `true`
+    fireEvent.click(screen.getByRole("button", { name: "New card in true" }));
+    fireEvent.change(screen.getByLabelText("New card title in true"), {
+      target: { value: "Typed Bool Card" },
+    });
+    await act(async () => {
+      fireEvent.submit(screen.getByLabelText("New card title in true").closest("form")!);
+    });
+    expect(createNote).toHaveBeenCalledWith("work", "Typed Bool Card", { done: true });
+
+    // Switch Group by to numeric `points` -> cards land in `5` and `2` lanes, move patches number `5`
+    rerender(
+      <DatabaseView
+        source={{ folderRel: "work", includeSubfolders: true }}
+        mode="folder"
+        schema={{ ...currentSchema, groupBy: "points" }}
+        onSchemaChange={(next) => {
+          currentSchema = next;
+        }}
+        onOpenNote={vi.fn()}
+        onPatchNote={patchNote}
+        onCreateNote={createNote}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-lane-key="5"]')).toBeTruthy();
+      expect(container.querySelector('[data-lane-key="2"]')).toBeTruthy();
+    });
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("Move Card False to lane"), {
+        target: { value: "5" },
+      });
+    });
+    expect(patchNote).toHaveBeenCalledWith("work/b.md", { points: 5 });
+
+    // Client filter parity: string tags ("alpha, #beta") + inline tag + scalar coercion (`done == "true"`)
+    rerender(
+      <DatabaseView
+        source={{ folderRel: "work", includeSubfolders: true }}
+        mode="folder"
+        schema={{
+          ...currentSchema,
+          groupBy: "status",
+          filters: [
+            { field: "tags", op: "eq", value: "alpha" },
+            { field: "done", op: "eq", value: "true" },
+          ],
+        }}
+        onSchemaChange={(next) => {
+          currentSchema = next;
+        }}
+        onOpenNote={vi.fn()}
+        onPatchNote={patchNote}
+        onCreateNote={createNote}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Card True")).toBeTruthy();
+      expect(screen.queryByText("Card False")).toBeNull();
+    });
   });
 });

@@ -21,12 +21,14 @@ import {
 import { FileText, GripVertical, Palette, Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
+  coerceLaneValueForColumn,
   type DatabaseColumnSchema,
   type DatabaseRow,
   type DatabaseViewSchema,
   discoverColumnOptions,
   extractRowFieldValue,
   formatColumnLabel,
+  formatScalarLaneValue,
   normalizeStringArrayValue,
   OPTION_COLOR_CLASSES,
   OPTION_COLORS,
@@ -506,7 +508,7 @@ export function KanbanView({
     const uncategorized: DatabaseRow[] = [];
     for (const row of rows) {
       const rawVal = extractRowFieldValue(row, groupByKey);
-      const valStr = typeof rawVal === "string" ? rawVal.trim() : "";
+      const valStr = formatScalarLaneValue(rawVal);
       if (!valStr) {
         uncategorized.push(row);
         continue;
@@ -593,13 +595,14 @@ export function KanbanView({
   };
 
   const handleMoveToLane = (relPath: string, targetLaneKey: string) => {
-    const nextVal = targetLaneKey === UNCATEGORIZED_LANE_KEY ? null : targetLaneKey;
+    const nextVal = coerceLaneValueForColumn(targetLaneKey, groupCol.type);
     void onPatchNote(relPath, { [groupByKey]: nextVal });
   };
 
   const handleCreateCardInLane = async (laneKey: string, title: string) => {
+    const prefillVal = coerceLaneValueForColumn(laneKey, groupCol.type);
     const prefill =
-      laneKey === UNCATEGORIZED_LANE_KEY ? undefined : { [groupByKey]: laneKey };
+      prefillVal === null ? undefined : { [groupByKey]: prefillVal };
     await onCreateNote(sourceFolder, title, prefill);
   };
 

@@ -1368,19 +1368,58 @@ fn get_frontmatter_field<'a>(
     None
 }
 
+fn json_numbers_eq(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
+        ia == ib
+    } else if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64()) {
+        ua == ub
+    } else if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+        (fa - fb).abs() < 1e-9
+    } else {
+        false
+    }
+}
+
+fn parse_bool_str(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_json_number_str(s: &str) -> Option<serde_json::Number> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = serde_json::from_str::<serde_json::Number>(trimmed) {
+        return Some(n);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .and_then(serde_json::Number::from_f64)
+}
+
 fn json_scalar_eq(actual: &serde_json::Value, expected: &serde_json::Value) -> bool {
     match (actual, expected) {
         (serde_json::Value::String(a), serde_json::Value::String(b)) => a.eq_ignore_ascii_case(b),
-        (serde_json::Value::Number(a), serde_json::Value::Number(b)) => {
-            if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
-                ia == ib
-            } else if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
-                (fa - fb).abs() < f64::EPSILON
-            } else {
-                false
-            }
-        }
+        (serde_json::Value::Number(a), serde_json::Value::Number(b)) => json_numbers_eq(a, b),
         (serde_json::Value::Bool(a), serde_json::Value::Bool(b)) => a == b,
+        (serde_json::Value::Bool(a), serde_json::Value::String(b)) => {
+            parse_bool_str(b).is_some_and(|eb| *a == eb)
+        }
+        (serde_json::Value::String(a), serde_json::Value::Bool(b)) => {
+            parse_bool_str(a).is_some_and(|ea| ea == *b)
+        }
+        (serde_json::Value::Number(a), serde_json::Value::String(b)) => {
+            parse_json_number_str(b).is_some_and(|eb| json_numbers_eq(a, &eb))
+        }
+        (serde_json::Value::String(a), serde_json::Value::Number(b)) => {
+            parse_json_number_str(a).is_some_and(|ea| json_numbers_eq(&ea, b))
+        }
         (serde_json::Value::Null, serde_json::Value::Null) => true,
         _ => actual == expected,
     }
@@ -1409,17 +1448,38 @@ fn extract_row_field_value(row: &DatabaseRow, field: &str) -> Option<serde_json:
         "icon" => row.icon.clone().map(serde_json::Value::String),
         "mtime_ms" => Some(serde_json::Value::Number(row.mtime_ms.into())),
         "tags" => {
-            if let Some(fm_tags) = row.frontmatter.get("tags") {
-                Some(fm_tags.clone())
-            } else {
-                Some(serde_json::Value::Array(
-                    row.tags
-                        .iter()
-                        .cloned()
-                        .map(serde_json::Value::String)
-                        .collect(),
-                ))
+            let mut merged = Vec::new();
+            let mut seen_lower = HashSet::new();
+            for tag in &row.tags {
+                let clean = tag.trim().trim_start_matches('#').trim();
+                if !clean.is_empty() && seen_lower.insert(clean.to_lowercase()) {
+                    merged.push(serde_json::Value::String(clean.to_string()));
+                }
             }
+            if let Some(fm_tags) = row.frontmatter.get("tags") {
+                match fm_tags {
+                    serde_json::Value::Array(items) => {
+                        for item in items {
+                            if let Some(s) = item.as_str() {
+                                let clean = s.trim().trim_start_matches('#').trim();
+                                if !clean.is_empty() && seen_lower.insert(clean.to_lowercase()) {
+                                    merged.push(serde_json::Value::String(clean.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    serde_json::Value::String(s) => {
+                        for part in s.split([',', ' ']) {
+                            let clean = part.trim().trim_start_matches('#').trim();
+                            if !clean.is_empty() && seen_lower.insert(clean.to_lowercase()) {
+                                merged.push(serde_json::Value::String(clean.to_string()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(serde_json::Value::Array(merged))
         }
         _ => get_frontmatter_field(&row.frontmatter, field).cloned(),
     }
@@ -1834,5 +1894,67 @@ Quick scratchpad referencing [[notes/rust-async|Async Guide]].
         let custom_bl = db.get_backlinks("sub/custom.md").unwrap();
         assert_eq!(custom_bl.len(), 1);
         assert_eq!(custom_bl[0].target_raw, "[[Custom Architecture]]");
+    }
+
+    #[test]
+    fn test_query_database_notes_string_tags_inline_tags_and_scalar_coercion() {
+        let db = VaultDb::open_in_memory().unwrap();
+        let note_a = "---\ntitle: Note Alpha\ntags: \"alpha, #beta\"\ndone: true\npoints: 42\n---\n\nHas #inline_tag in body.\n";
+        let note_b = "---\ntitle: Note Beta\ntags:\n  - gamma\ndone: false\npoints: 7\n---\n\nPlain body.\n";
+
+        db.index_note(&extract_note_meta("work/a.md", note_a), "ha", 1000)
+            .unwrap();
+        db.index_note(&extract_note_meta("work/b.md", note_b), "hb", 2000)
+            .unwrap();
+
+        // String Frontmatter tags ("alpha, #beta") and inline body #inline_tag match `tags eq ...`
+        for expected_tag in ["alpha", "beta", "inline_tag"] {
+            let hits = db
+                .query_database_notes(DatabaseQuery {
+                    source_folder: "work".to_string(),
+                    include_subfolders: true,
+                    filters: vec![DatabaseFilter {
+                        field: "tags".to_string(),
+                        op: "eq".to_string(),
+                        value: Some(serde_json::Value::String(expected_tag.to_string())),
+                    }],
+                    sort: None,
+                })
+                .unwrap();
+            assert_eq!(hits.len(), 1, "expected match for tag {expected_tag}");
+            assert_eq!(hits[0].rel_path, "work/a.md");
+        }
+
+        // Boolean vs string coercion (`done eq "true"`)
+        let done_true = db
+            .query_database_notes(DatabaseQuery {
+                source_folder: "work".to_string(),
+                include_subfolders: true,
+                filters: vec![DatabaseFilter {
+                    field: "done".to_string(),
+                    op: "eq".to_string(),
+                    value: Some(serde_json::Value::String("true".to_string())),
+                }],
+                sort: None,
+            })
+            .unwrap();
+        assert_eq!(done_true.len(), 1);
+        assert_eq!(done_true[0].rel_path, "work/a.md");
+
+        // Number vs string coercion (`points eq "42"`)
+        let points_42 = db
+            .query_database_notes(DatabaseQuery {
+                source_folder: "work".to_string(),
+                include_subfolders: true,
+                filters: vec![DatabaseFilter {
+                    field: "points".to_string(),
+                    op: "eq".to_string(),
+                    value: Some(serde_json::Value::String("42".to_string())),
+                }],
+                sort: None,
+            })
+            .unwrap();
+        assert_eq!(points_42.len(), 1);
+        assert_eq!(points_42[0].rel_path, "work/a.md");
     }
 }

@@ -70,7 +70,9 @@ export function FilterSortBar({
   const [filterValue, setFilterValue] = useState("");
 
   const activeFilters = schema.filters ?? [];
-  const groupableColumns = schema.columns.filter((c) => c.key !== "title");
+  const groupableColumns = schema.columns.filter(
+    (c) => c.key !== "title" && c.type !== "multi_select",
+  );
 
   const handleViewChange = (nextView: DatabaseViewMode) => {
     if (nextView === schema.view) {

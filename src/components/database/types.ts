@@ -354,12 +354,19 @@ export function normalizeDatabaseViewSchema(
     columns.unshift({ key: "title", label: "Title", type: "title", visible: true });
   }
 
-  const groupByCandidate =
+  const rawGroupBy =
     typeof raw?.groupBy === "string" && raw.groupBy.trim().length > 0
       ? raw.groupBy.trim()
       : undefined;
-  const firstSelect = columns.find((c) => c.type === "select")?.key;
-  const groupBy = groupByCandidate ?? firstSelect ?? "status";
+  const rawGroupCol = rawGroupBy
+    ? columns.find((c) => c.key === rawGroupBy)
+    : undefined;
+  const groupByCandidate =
+    rawGroupCol && rawGroupCol.type === "multi_select" ? undefined : rawGroupBy;
+  const firstGroupable =
+    columns.find((c) => c.type === "select")?.key ??
+    columns.find((c) => c.key !== "title" && c.type !== "multi_select")?.key;
+  const groupBy = groupByCandidate ?? firstGroupable ?? "status";
 
   const filters: DatabaseFilter[] = Array.isArray(raw?.filters)
     ? raw.filters
@@ -570,6 +577,39 @@ export function normalizeStringArrayValue(raw: unknown): string[] {
   return [];
 }
 
+export function formatScalarLaneValue(raw: unknown): string {
+  if (typeof raw === "string") {
+    return raw.trim();
+  }
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? String(raw) : "";
+  }
+  if (typeof raw === "boolean") {
+    return raw ? "true" : "false";
+  }
+  return "";
+}
+
+export function coerceLaneValueForColumn(
+  laneKey: string,
+  colType: ColumnType,
+): unknown {
+  if (laneKey === UNCATEGORIZED_LANE_KEY) {
+    return null;
+  }
+  if (colType === "checkbox") {
+    return laneKey.trim().toLowerCase() === "true";
+  }
+  if (colType === "number") {
+    const n = Number(laneKey);
+    return Number.isFinite(n) && laneKey.trim() !== "" ? n : laneKey;
+  }
+  if (colType === "multi_select") {
+    return [laneKey];
+  }
+  return laneKey;
+}
+
 export function extractRowFieldValue(row: DatabaseRow, field: string): unknown {
   switch (field) {
     case "title":
@@ -583,11 +623,23 @@ export function extractRowFieldValue(row: DatabaseRow, field: string): unknown {
     case "mtime_ms":
       return row.mtime_ms;
     case "tags": {
-      const fmTags = row.frontmatter?.tags;
-      if (fmTags !== undefined) {
-        return fmTags;
+      const merged: string[] = [];
+      const seen = new Set<string>();
+      for (const t of row.tags ?? []) {
+        const clean = String(t).trim().replace(/^#/, "").trim();
+        if (clean && !seen.has(clean.toLowerCase())) {
+          seen.add(clean.toLowerCase());
+          merged.push(clean);
+        }
       }
-      return row.tags;
+      const fmTags = row.frontmatter?.tags;
+      for (const t of normalizeStringArrayValue(fmTags)) {
+        if (t && !seen.has(t.toLowerCase())) {
+          seen.add(t.toLowerCase());
+          merged.push(t);
+        }
+      }
+      return merged;
     }
     default:
       return getFrontmatterField(row.frontmatter ?? {}, field);
@@ -622,9 +674,9 @@ export function discoverColumnOptions(
           });
         }
       }
-    } else if (typeof raw === "string" && raw.trim().length > 0) {
-      const val = raw.trim();
-      if (!seenLower.has(val.toLowerCase())) {
+    } else {
+      const val = formatScalarLaneValue(raw);
+      if (val && !seenLower.has(val.toLowerCase())) {
         seenLower.add(val.toLowerCase());
         result.push({
           value: val,
@@ -664,11 +716,26 @@ function scalarEq(actual: unknown, expected: unknown): boolean {
     return actual === expected;
   }
   if (typeof actual === "boolean" && typeof expected === "string") {
-    return String(actual) === expected.toLowerCase();
+    const lower = expected.trim().toLowerCase();
+    if (lower === "true" || lower === "false") {
+      return String(actual) === lower;
+    }
+    return false;
+  }
+  if (typeof actual === "string" && typeof expected === "boolean") {
+    const lower = actual.trim().toLowerCase();
+    if (lower === "true" || lower === "false") {
+      return lower === String(expected);
+    }
+    return false;
   }
   if (typeof actual === "number" && typeof expected === "string") {
     const n = Number(expected);
-    return Number.isFinite(n) && expected.trim() !== "" && actual === n;
+    return Number.isFinite(n) && expected.trim() !== "" && Math.abs(actual - n) < 1e-9;
+  }
+  if (typeof actual === "string" && typeof expected === "number") {
+    const n = Number(actual);
+    return Number.isFinite(n) && actual.trim() !== "" && Math.abs(n - expected) < 1e-9;
   }
   return actual === expected;
 }

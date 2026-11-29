@@ -357,11 +357,34 @@ pub fn patch_yaml_frontmatter(
         let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
 
         let mut yaml_entries = Vec::with_capacity(non_null.len());
-        for (k, v) in non_null {
-            yaml_entries.push(format_yaml_entry(k, v, eol)?);
+        for (k, v) in &non_null {
+            yaml_entries.push(format_yaml_entry(k, v, "\n")?);
         }
-        let yaml_block = yaml_entries.join(eol);
-        let header = format!("{bom}---{eol}{yaml_block}{eol}---{eol}");
+        let yaml_block_lf = format!("{}\n", yaml_entries.join("\n"));
+
+        let empty_map = serde_yml::Mapping::new();
+        let mut target_yml_updates: Vec<(&String, &serde_json::Value, serde_yml::Value)> =
+            Vec::with_capacity(non_null.len());
+        for (k, v) in &non_null {
+            target_yml_updates.push((k, v, json_to_yml(v)?));
+        }
+
+        let verified_inner = if verify_patched_yaml_mapping(
+            &yaml_block_lf,
+            &empty_map,
+            updates,
+            &target_yml_updates,
+        ) {
+            if eol == "\r\n" {
+                yaml_block_lf.replace('\n', "\r\n")
+            } else {
+                yaml_block_lf
+            }
+        } else {
+            patch_fm_via_serde_yml(&empty_map, updates, &target_yml_updates, eol)?
+        };
+
+        let header = format!("{bom}---{eol}{verified_inner}---{eol}");
 
         if body.is_empty() {
             return Ok(header);
@@ -404,7 +427,7 @@ pub fn patch_yaml_frontmatter(
     {
         preserved
     } else {
-        patch_fm_via_serde_yml(&existing_map, &target_yml_updates, spans.eol)?
+        patch_fm_via_serde_yml(&existing_map, updates, &target_yml_updates, spans.eol)?
     };
 
     Ok(format!(
@@ -443,20 +466,32 @@ fn looks_like_yaml_number(s: &str) -> bool {
     if s.is_empty() {
         return false;
     }
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".inf" | "+.inf" | "-.inf" | ".nan"
+    ) {
+        return true;
+    }
     let trimmed = s.strip_prefix(['+', '-']).unwrap_or(s);
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.starts_with("0x")
-        || trimmed.starts_with("0X")
-        || trimmed.starts_with("0o")
-        || trimmed.starts_with("0O")
-    {
-        return trimmed.len() > 2;
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit());
     }
+    if let Some(oct) = trimmed.strip_prefix("0o").or_else(|| trimmed.strip_prefix("0O")) {
+        return !oct.is_empty() && oct.chars().all(|c| ('0'..='7').contains(&c));
+    }
+
+    let (mantissa, exponent) = match trimmed.find(['e', 'E']) {
+        Some(idx) => (&trimmed[..idx], Some(&trimmed[idx + 1..])),
+        None => (trimmed, None),
+    };
+
     let mut seen_digit = false;
     let mut seen_dot = false;
-    for ch in trimmed.chars() {
+    for ch in mantissa.chars() {
         if ch.is_ascii_digit() {
             seen_digit = true;
         } else if ch == '.' && !seen_dot {
@@ -465,7 +500,18 @@ fn looks_like_yaml_number(s: &str) -> bool {
             return false;
         }
     }
-    seen_digit
+    if !seen_digit {
+        return false;
+    }
+
+    if let Some(exp) = exponent {
+        let exp_digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        if exp_digits.is_empty() || !exp_digits.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn needs_yaml_quotes(s: &str) -> bool {
@@ -490,7 +536,13 @@ fn needs_yaml_quotes(s: &str) -> bool {
     ) {
         return true;
     }
-    s.contains(": ") || s.ends_with(':') || s.contains(" #") || s.contains('"') || s.contains('?')
+    if s.contains(": ") || s.ends_with(':') || s.contains(" #") || s.contains('"') || s.contains('?') {
+        return true;
+    }
+    !matches!(
+        serde_yml::from_str::<serde_yml::Value>(s),
+        Ok(serde_yml::Value::String(ref parsed)) if parsed == s
+    )
 }
 
 fn format_yaml_key(key: &str) -> String {
@@ -824,6 +876,7 @@ fn patch_fm_lines_preserving(
 
 fn patch_fm_via_serde_yml(
     existing_map: &serde_yml::Mapping,
+    updates: &serde_json::Map<String, serde_json::Value>,
     target_yml_updates: &[(&String, &serde_json::Value, serde_yml::Value)],
     eol: &str,
 ) -> Result<String, VaultError> {
@@ -847,6 +900,12 @@ fn patch_fm_via_serde_yml(
     } else {
         format!("{dumped}\n")
     };
+
+    if !verify_patched_yaml_mapping(&normalized_lf, existing_map, updates, target_yml_updates) {
+        return Err(VaultError::InvalidFrontmatter(
+            "patched YAML frontmatter failed verification".to_string(),
+        ));
+    }
 
     Ok(if eol == "\r\n" {
         normalized_lf.replace('\n', "\r\n")
@@ -1319,5 +1378,34 @@ See [[target]] and [[dir/note|Alias]] for details. Also #backend inline tag.
         let plain = "# No Frontmatter\n\nBody text.\n";
         let added = patch_yaml_frontmatter(plain, &updates).unwrap();
         assert_eq!(added, "---\nstatus: Done\n---\n\n# No Frontmatter\n\nBody text.\n");
+    }
+
+    #[test]
+    fn test_patch_yaml_frontmatter_quotes_scientific_and_float_literals_and_verifies_new_frontmatter() {
+        let plain = "# Numeric String Values\n\nBody.\n";
+        let mut updates = serde_json::Map::new();
+        for (k, v) in [
+            ("sci_pos", "1e5"),
+            ("sci_neg", "-1.5e-2"),
+            ("inf_pos", ".inf"),
+            ("inf_plus", "+.inf"),
+            ("inf_neg", "-.inf"),
+            ("nan_val", ".nan"),
+            ("leading_dot", ".5"),
+        ] {
+            updates.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+        }
+
+        let patched = patch_yaml_frontmatter(plain, &updates).unwrap();
+        let meta = extract_note_meta("num.md", &patched);
+        let fm: serde_json::Value = serde_json::from_str(&meta.frontmatter_json).unwrap();
+        assert_eq!(fm["sci_pos"], serde_json::Value::String("1e5".to_string()));
+        assert_eq!(fm["sci_neg"], serde_json::Value::String("-1.5e-2".to_string()));
+        assert_eq!(fm["inf_pos"], serde_json::Value::String(".inf".to_string()));
+        assert_eq!(fm["inf_plus"], serde_json::Value::String("+.inf".to_string()));
+        assert_eq!(fm["inf_neg"], serde_json::Value::String("-.inf".to_string()));
+        assert_eq!(fm["nan_val"], serde_json::Value::String(".nan".to_string()));
+        assert_eq!(fm["leading_dot"], serde_json::Value::String(".5".to_string()));
+        assert!(patched.ends_with("---\n\n# Numeric String Values\n\nBody.\n"));
     }
 }

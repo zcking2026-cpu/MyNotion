@@ -73,6 +73,54 @@ function ColumnTypeIcon({ type }: { type: ColumnType }) {
   }
 }
 
+function ColumnLabelInput({
+  label,
+  colKey,
+  onCommit,
+}: {
+  label: string;
+  colKey: string;
+  onCommit: (nextLabel: string) => void;
+}) {
+  const [draft, setDraft] = useState(label);
+
+  useEffect(() => {
+    setDraft(label);
+  }, [label]);
+
+  const commit = () => {
+    const trimmed = draft.trim();
+    if (!trimmed) {
+      setDraft(label);
+      return;
+    }
+    if (trimmed !== label) {
+      onCommit(trimmed);
+    } else if (draft !== label) {
+      setDraft(label);
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      aria-label={`Column label for ${colKey}`}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.currentTarget.blur();
+        } else if (e.key === "Escape") {
+          setDraft(label);
+          e.currentTarget.blur();
+        }
+      }}
+      className="w-full rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:border-blue-500 focus:outline-none"
+    />
+  );
+}
+
 function TextOrNumberCell({
   value,
   ariaLabel,
@@ -537,16 +585,15 @@ export function TableView({
                             <label className="mb-1 block text-[10px] font-semibold text-[var(--mn-muted)] uppercase">
                               Column Label
                             </label>
-                            <input
-                              type="text"
-                              value={col.label}
-                              onChange={(e) =>
+                            <ColumnLabelInput
+                              label={col.label}
+                              colKey={col.key}
+                              onCommit={(nextLabel) =>
                                 updateColumn(col.key, (c) => ({
                                   ...c,
-                                  label: e.target.value,
+                                  label: nextLabel,
                                 }))
                               }
-                              className="w-full rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs focus:outline-none"
                             />
                           </div>
 
