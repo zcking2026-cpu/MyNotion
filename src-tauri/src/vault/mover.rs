@@ -1,15 +1,19 @@
+use crate::app_paths::{canonical_vault_key, sha256_hex};
 use crate::index::VaultDb;
 use crate::vault::fs::{is_markdown_filename, strip_windows_verbatim, VaultError, VaultFs, WriteReceipt};
 use crate::vault::parser::{
-    detect_opening_fence, is_closing_fence, mask_inline_code_spans, normalize_wikilink_target,
+    detect_opening_fence, extract_note_meta, is_closing_fence, mask_inline_code_spans,
+    normalize_wikilink_target, patch_yaml_frontmatter,
 };
+use crate::vault::watcher::SelfWriteTracker;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 static MOVE_BAK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -50,6 +54,30 @@ pub struct MoveReceipt {
     pub updated_files: Vec<WriteReceipt>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSubtreeMoveInput {
+    pub from_note_rel: Option<String>,
+    pub from_dir_rel: Option<String>,
+    pub to_note_rel: Option<String>,
+    pub to_dir_rel: Option<String>,
+    pub new_title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovedNoteSummary {
+    pub from_rel: String,
+    pub to_rel: String,
+    pub receipt: WriteReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSubtreeMoveReceipt {
+    pub moved_notes: Vec<MovedNoteSummary>,
+    pub updated_link_files: Vec<WriteReceipt>,
+    pub from_dir_rel: Option<String>,
+    pub to_dir_rel: Option<String>,
+}
+
 struct MoveEndpoints {
     from_abs: PathBuf,
     from_norm: String,
@@ -58,10 +86,10 @@ struct MoveEndpoints {
     is_case_only_rename: bool,
 }
 
-fn validate_and_resolve_destination(
+fn validate_destination_segments_and_parent(
     fs: &VaultFs,
     to_rel: &str,
-) -> Result<(PathBuf, String), VaultError> {
+) -> Result<(PathBuf, String, String), VaultError> {
     if to_rel.contains('\0') {
         return Err(VaultError::InvalidPath(
             "destination path contains NUL byte".to_string(),
@@ -100,12 +128,6 @@ fn validate_and_resolve_destination(
     }
 
     let leaf = segments.last().expect("non-empty").clone();
-    if !is_markdown_filename(&leaf) {
-        return Err(VaultError::InvalidPath(format!(
-            "destination note must end with .md: {to_rel}"
-        )));
-    }
-
     let parent_rel = if segments.len() > 1 {
         segments[..segments.len() - 1].join("/")
     } else {
@@ -113,11 +135,7 @@ fn validate_and_resolve_destination(
     };
 
     let (parent_abs, parent_norm) = fs.resolve_safe(&parent_rel)?;
-    if parent_norm
-        .split('/')
-        .next()
-        .is_some_and(|first| first.eq_ignore_ascii_case("assets"))
-    {
+    if starts_with_assets_ci(&parent_norm) {
         return Err(VaultError::InvalidPath(
             "cannot move notes inside Vault-root assets directory".to_string(),
         ));
@@ -130,11 +148,39 @@ fn validate_and_resolve_destination(
         }
     }
 
-    let to_norm = if parent_norm.is_empty() {
-        leaf.clone()
+    Ok((parent_abs, parent_norm, leaf))
+}
+
+fn join_rel(parent_norm: &str, leaf: &str) -> String {
+    if parent_norm.is_empty() {
+        leaf.to_string()
     } else {
         format!("{parent_norm}/{leaf}")
-    };
+    }
+}
+
+fn validate_and_resolve_destination(
+    fs: &VaultFs,
+    to_rel: &str,
+) -> Result<(PathBuf, String), VaultError> {
+    let (parent_abs, parent_norm, leaf) = validate_destination_segments_and_parent(fs, to_rel)?;
+    if !is_markdown_filename(&leaf) {
+        return Err(VaultError::InvalidPath(format!(
+            "destination note must end with .md: {to_rel}"
+        )));
+    }
+    let to_norm = join_rel(&parent_norm, &leaf);
+    let to_abs = parent_abs.join(leaf);
+    Ok((to_abs, to_norm))
+}
+
+fn validate_and_resolve_destination_dir(
+    fs: &VaultFs,
+    to_dir_rel: &str,
+) -> Result<(PathBuf, String), VaultError> {
+    let (parent_abs, parent_norm, leaf) =
+        validate_destination_segments_and_parent(fs, to_dir_rel)?;
+    let to_norm = join_rel(&parent_norm, &leaf);
     let to_abs = parent_abs.join(leaf);
     Ok((to_abs, to_norm))
 }
@@ -396,15 +442,689 @@ where
     })
 }
 
-fn create_backup_slot_path(from_abs: &std::path::Path) -> Result<PathBuf, VaultError> {
-    let parent = from_abs.parent().ok_or_else(|| {
-        VaultError::InvalidPath(format!("missing parent directory for {}", from_abs.display()))
+fn create_temp_slot_path(target_abs: &Path, prefix: &str) -> Result<PathBuf, VaultError> {
+    let parent = target_abs.parent().ok_or_else(|| {
+        VaultError::InvalidPath(format!(
+            "missing parent directory for {}",
+            target_abs.display()
+        ))
     })?;
     let seq = MOVE_BAK_COUNTER.fetch_add(1, Ordering::Relaxed);
-    Ok(parent.join(format!(
-        ".mynotion-mv-bak-{}-{seq}.tmp",
-        std::process::id()
-    )))
+    Ok(parent.join(format!("{prefix}-{}-{seq}.tmp", std::process::id())))
+}
+
+fn create_backup_slot_path(from_abs: &Path) -> Result<PathBuf, VaultError> {
+    create_temp_slot_path(from_abs, ".mynotion-mv-bak")
+}
+
+fn create_dir_backup_slot_path(dir_abs: &Path) -> Result<PathBuf, VaultError> {
+    create_temp_slot_path(dir_abs, ".mynotion-mv-dir")
+}
+
+fn rename_with_windows_retry(from: &Path, to: &Path) -> Result<(), VaultError> {
+    for _ in 0..3 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if cfg!(windows) && err.kind() == ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => return Err(VaultError::Io(err)),
+        }
+    }
+    std::fs::rename(from, to).map_err(VaultError::Io)
+}
+
+#[derive(Clone)]
+struct ResolvedPath {
+    abs: PathBuf,
+    norm: String,
+}
+
+struct SubtreeEndpoints {
+    from_note: Option<ResolvedPath>,
+    to_note: Option<ResolvedPath>,
+    from_dir: Option<ResolvedPath>,
+    to_dir: Option<ResolvedPath>,
+}
+
+fn starts_with_assets_ci(norm_path: &str) -> bool {
+    norm_path
+        .split('/')
+        .next()
+        .is_some_and(|seg| seg.eq_ignore_ascii_case("assets"))
+}
+
+fn resolve_subtree_endpoints(
+    fs: &VaultFs,
+    input: &PageSubtreeMoveInput,
+) -> Result<SubtreeEndpoints, VaultError> {
+    if input.from_note_rel.is_none() && input.from_dir_rel.is_none() {
+        return Err(VaultError::InvalidPath(
+            "at least one of from_note_rel or from_dir_rel must be provided".to_string(),
+        ));
+    }
+
+    if let Some(ref raw_title) = input.new_title {
+        if raw_title.trim().is_empty() {
+            return Err(VaultError::InvalidPath(
+                "new_title cannot be empty".to_string(),
+            ));
+        }
+    }
+
+    let (from_note, to_note) = match (&input.from_note_rel, &input.to_note_rel) {
+        (Some(from_raw), Some(to_raw)) => {
+            let (from_abs, from_norm) = fs.resolve_safe(from_raw)?;
+            if from_norm.is_empty()
+                || !is_markdown_filename(&from_norm)
+                || starts_with_assets_ci(&from_norm)
+            {
+                return Err(VaultError::InvalidPath(format!(
+                    "source note must be a valid .md note outside assets/: {from_raw}"
+                )));
+            }
+            match std::fs::symlink_metadata(&from_abs) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => {
+                    return Err(VaultError::InvalidPath(format!(
+                        "source '{from_norm}' is not a file"
+                    )))
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Err(VaultError::NotFound(from_norm));
+                }
+                Err(err) => return Err(VaultError::Io(err)),
+            }
+
+            let (to_abs, to_norm) = validate_and_resolve_destination(fs, to_raw)?;
+            (
+                Some(ResolvedPath {
+                    abs: from_abs,
+                    norm: from_norm,
+                }),
+                Some(ResolvedPath {
+                    abs: to_abs,
+                    norm: to_norm,
+                }),
+            )
+        }
+        (Some(_), None) => {
+            return Err(VaultError::InvalidPath(
+                "to_note_rel is required when from_note_rel is provided".to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(VaultError::InvalidPath(
+                "to_note_rel cannot be provided without from_note_rel".to_string(),
+            ));
+        }
+        (None, None) => (None, None),
+    };
+
+    let (from_dir, to_dir) = match (&input.from_dir_rel, &input.to_dir_rel) {
+        (Some(from_dir_raw), Some(to_dir_raw)) => {
+            let (from_abs, from_norm) = fs.resolve_safe(from_dir_raw)?;
+            if from_norm.is_empty() || starts_with_assets_ci(&from_norm) {
+                return Err(VaultError::InvalidPath(format!(
+                    "source directory must be a non-empty folder outside assets/: {from_dir_raw}"
+                )));
+            }
+            match std::fs::symlink_metadata(&from_abs) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(VaultError::InvalidPath(format!(
+                        "source '{from_norm}' is not a regular directory"
+                    )))
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Err(VaultError::NotFound(from_norm));
+                }
+                Err(err) => return Err(VaultError::Io(err)),
+            }
+
+            let (to_abs, to_norm) = validate_and_resolve_destination_dir(fs, to_dir_raw)?;
+            (
+                Some(ResolvedPath {
+                    abs: from_abs,
+                    norm: from_norm,
+                }),
+                Some(ResolvedPath {
+                    abs: to_abs,
+                    norm: to_norm,
+                }),
+            )
+        }
+        (Some(_), None) => {
+            return Err(VaultError::InvalidPath(
+                "to_dir_rel is required when from_dir_rel is provided".to_string(),
+            ));
+        }
+        (None, Some(to_dir_raw)) => {
+            let _ = validate_and_resolve_destination_dir(fs, to_dir_raw)?;
+            (None, None)
+        }
+        (None, None) => (None, None),
+    };
+
+    if let (Some(fd), Some(td)) = (&from_dir, &to_dir) {
+        let from_lower = fd.norm.to_ascii_lowercase();
+        let to_lower = td.norm.to_ascii_lowercase();
+        if to_lower.starts_with(&format!("{from_lower}/")) {
+            return Err(VaultError::InvalidPath(
+                "cannot move a page directory into itself or a descendant".to_string(),
+            ));
+        }
+        if fd.norm == td.norm {
+            let same_note_with_title = matches!((&from_note, &to_note), (Some(fn_ep), Some(tn_ep)) if fn_ep.norm == tn_ep.norm)
+                && input.new_title.is_some();
+            if !same_note_with_title {
+                return Err(VaultError::InvalidPath(
+                    "source and destination paths are identical".to_string(),
+                ));
+            }
+        }
+    }
+
+    if let (Some(fd), Some(tn)) = (&from_dir, &to_note) {
+        let from_lower = fd.norm.to_ascii_lowercase();
+        let to_note_lower = tn.norm.to_ascii_lowercase();
+        if to_note_lower.starts_with(&format!("{from_lower}/")) {
+            return Err(VaultError::InvalidPath(
+                "cannot move a page into its own sub-page directory".to_string(),
+            ));
+        }
+    }
+
+    if from_dir.is_none() {
+        if let (Some(fn_ep), Some(tn_ep)) = (&from_note, &to_note) {
+            if fn_ep.norm == tn_ep.norm && input.new_title.is_none() {
+                return Err(VaultError::InvalidPath(
+                    "source and destination paths are identical".to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(SubtreeEndpoints {
+        from_note,
+        to_note,
+        from_dir,
+        to_dir,
+    })
+}
+
+struct CollectedMdMove {
+    from_rel: String,
+    to_rel: String,
+    from_abs: PathBuf,
+    to_abs: PathBuf,
+    is_root_note: bool,
+}
+
+fn collect_subtree_md_files(
+    dir_abs: &Path,
+    from_prefix: &str,
+    to_prefix: &str,
+    to_dir_abs: &Path,
+    visited_dirs: &mut HashSet<String>,
+    out: &mut Vec<CollectedMdMove>,
+) -> Result<(), VaultError> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir_abs)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let entry_abs = entry.path();
+        let sym_meta = std::fs::symlink_metadata(&entry_abs)?;
+        if sym_meta.file_type().is_symlink() {
+            continue;
+        }
+        let meta = std::fs::metadata(&entry_abs)?;
+        let sub_from = format!("{from_prefix}/{name}");
+        let sub_to = format!("{to_prefix}/{name}");
+        let sub_to_abs = to_dir_abs.join(&name);
+
+        if meta.is_dir() {
+            if let Ok(canon) = std::fs::canonicalize(&entry_abs) {
+                if visited_dirs.insert(canonical_vault_key(&canon)) {
+                    collect_subtree_md_files(
+                        &entry_abs,
+                        &sub_from,
+                        &sub_to,
+                        &sub_to_abs,
+                        visited_dirs,
+                        out,
+                    )?;
+                }
+            }
+        } else if meta.is_file() && is_markdown_filename(&name) {
+            out.push(CollectedMdMove {
+                from_rel: sub_from,
+                to_rel: sub_to,
+                from_abs: entry_abs,
+                to_abs: sub_to_abs,
+                is_root_note: false,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+struct PlannedMovingNote {
+    from_rel: String,
+    to_rel: String,
+    is_root_note: bool,
+    orig_content: String,
+    orig_hash: String,
+    updated_content: String,
+    content_changed: bool,
+}
+
+struct PlannedLinkUpdate {
+    rel_path: String,
+    orig_content: String,
+    updated_content: String,
+}
+
+struct WikilinkRewriteRule {
+    from_no_ext: String,
+    from_stem: String,
+    to_no_ext: String,
+    to_stem: String,
+    from_stem_is_unique: bool,
+    target_stem_is_unique: bool,
+}
+
+fn rename_dir_handling_case_only(
+    from_ep: &ResolvedPath,
+    to_ep: &ResolvedPath,
+) -> Result<(), VaultError> {
+    if from_ep.norm.eq_ignore_ascii_case(&to_ep.norm) {
+        let stage = create_dir_backup_slot_path(&from_ep.abs)?;
+        rename_with_windows_retry(&from_ep.abs, &stage)?;
+        if let Err(err) = rename_with_windows_retry(&stage, &to_ep.abs) {
+            let _ = rename_with_windows_retry(&stage, &from_ep.abs);
+            return Err(err);
+        }
+        Ok(())
+    } else {
+        rename_with_windows_retry(&from_ep.abs, &to_ep.abs)
+    }
+}
+
+fn collect_and_validate_subtree_moves(
+    endpoints: &SubtreeEndpoints,
+) -> Result<Vec<CollectedMdMove>, VaultError> {
+    let mut md_moves: Vec<CollectedMdMove> = Vec::new();
+    let mut moving_source_canons: HashSet<String> = HashSet::new();
+
+    if let (Some(fn_ep), Some(tn_ep)) = (&endpoints.from_note, &endpoints.to_note) {
+        if let Ok(canon) = std::fs::canonicalize(&fn_ep.abs) {
+            moving_source_canons.insert(canonical_vault_key(&canon));
+        }
+        md_moves.push(CollectedMdMove {
+            from_rel: fn_ep.norm.clone(),
+            to_rel: tn_ep.norm.clone(),
+            from_abs: fn_ep.abs.clone(),
+            to_abs: tn_ep.abs.clone(),
+            is_root_note: true,
+        });
+    }
+
+    if let (Some(fd_ep), Some(td_ep)) = (&endpoints.from_dir, &endpoints.to_dir) {
+        if std::fs::symlink_metadata(&td_ep.abs).is_ok() {
+            let from_canon = std::fs::canonicalize(&fd_ep.abs).map(|p| canonical_vault_key(&p));
+            let to_canon = std::fs::canonicalize(&td_ep.abs).map(|p| canonical_vault_key(&p));
+            let same_disk_entry = matches!((from_canon, to_canon), (Ok(a), Ok(b)) if a == b);
+            if !same_disk_entry {
+                return Err(VaultError::AlreadyExists(td_ep.norm.clone()));
+            }
+        }
+
+        let mut visited_dirs = HashSet::new();
+        if let Ok(canon) = std::fs::canonicalize(&fd_ep.abs) {
+            visited_dirs.insert(canonical_vault_key(&canon));
+        }
+        collect_subtree_md_files(
+            &fd_ep.abs,
+            &fd_ep.norm,
+            &td_ep.norm,
+            &td_ep.abs,
+            &mut visited_dirs,
+            &mut md_moves,
+        )?;
+    }
+
+    let mut seen_dest_lower = HashSet::new();
+    for mv in &md_moves {
+        if let Ok(canon) = std::fs::canonicalize(&mv.from_abs) {
+            moving_source_canons.insert(canonical_vault_key(&canon));
+        }
+        if !seen_dest_lower.insert(mv.to_rel.to_lowercase()) {
+            return Err(VaultError::AlreadyExists(mv.to_rel.clone()));
+        }
+        if std::fs::symlink_metadata(&mv.to_abs).is_ok() {
+            let dest_canon = std::fs::canonicalize(&mv.to_abs).map(|p| canonical_vault_key(&p));
+            let is_moving_source = dest_canon
+                .as_ref()
+                .is_ok_and(|key| moving_source_canons.contains(key));
+            if !is_moving_source {
+                return Err(VaultError::AlreadyExists(mv.to_rel.clone()));
+            }
+        }
+    }
+
+    Ok(md_moves)
+}
+
+fn build_subtree_plans(
+    fs: &VaultFs,
+    md_moves: &[CollectedMdMove],
+    new_title: Option<&str>,
+) -> Result<(Vec<PlannedMovingNote>, Vec<PlannedLinkUpdate>), VaultError> {
+    let all_md_files = fs.list_md_files()?;
+    let moving_from_lower: HashSet<String> =
+        md_moves.iter().map(|m| m.from_rel.to_lowercase()).collect();
+
+    let mut projected_files: Vec<String> = all_md_files
+        .iter()
+        .filter(|p| !moving_from_lower.contains(&p.to_lowercase()))
+        .cloned()
+        .collect();
+    for mv in md_moves {
+        projected_files.push(mv.to_rel.clone());
+    }
+
+    let wikilink_rules: Vec<WikilinkRewriteRule> = md_moves
+        .iter()
+        .filter(|mv| mv.from_rel != mv.to_rel)
+        .map(|mv| {
+            let from_stem = note_stem(&mv.from_rel);
+            let to_stem = note_stem(&mv.to_rel);
+            let from_stem_is_unique = !all_md_files.iter().any(|p| {
+                !p.eq_ignore_ascii_case(&mv.from_rel)
+                    && note_stem(p).eq_ignore_ascii_case(&from_stem)
+            });
+            let target_stem_is_unique = !projected_files.iter().any(|p| {
+                !p.eq_ignore_ascii_case(&mv.to_rel) && note_stem(p).eq_ignore_ascii_case(&to_stem)
+            });
+            WikilinkRewriteRule {
+                from_no_ext: strip_md_ext(&mv.from_rel).to_string(),
+                from_stem,
+                to_no_ext: strip_md_ext(&mv.to_rel).to_string(),
+                to_stem,
+                from_stem_is_unique,
+                target_stem_is_unique,
+            }
+        })
+        .collect();
+
+    let mut planned_moving = Vec::with_capacity(md_moves.len());
+    for mv in md_moves {
+        let note = fs.read_note(&mv.from_rel)?;
+        let mut updated = note.content.clone();
+        if mv.is_root_note {
+            if let Some(raw_title) = new_title {
+                let mut updates = serde_json::Map::new();
+                updates.insert(
+                    "title".to_string(),
+                    serde_json::Value::String(raw_title.trim().to_string()),
+                );
+                updated = patch_yaml_frontmatter(&updated, &updates)?;
+            }
+        }
+        updated = rewrite_moved_subtree_note_content(
+            &updated,
+            &mv.from_rel,
+            &mv.to_rel,
+            &wikilink_rules,
+        );
+        let content_changed = updated != note.content;
+        planned_moving.push(PlannedMovingNote {
+            from_rel: mv.from_rel.clone(),
+            to_rel: mv.to_rel.clone(),
+            is_root_note: mv.is_root_note,
+            orig_content: note.content,
+            orig_hash: note.hash,
+            updated_content: updated,
+            content_changed,
+        });
+    }
+
+    let mut planned_links = Vec::new();
+    for rel in &all_md_files {
+        if moving_from_lower.contains(&rel.to_lowercase()) {
+            continue;
+        }
+        let Ok(note) = fs.read_note(rel) else {
+            continue;
+        };
+        let updated = rewrite_incoming_wikilinks_batch(&note.content, &wikilink_rules);
+        if updated != note.content {
+            planned_links.push(PlannedLinkUpdate {
+                rel_path: note.rel_path,
+                orig_content: note.content,
+                updated_content: updated,
+            });
+        }
+    }
+
+    Ok((planned_moving, planned_links))
+}
+
+struct RollbackState<'a> {
+    fs: &'a VaultFs,
+    endpoints: &'a SubtreeEndpoints,
+    bak_note_abs: &'a Option<PathBuf>,
+    dir_moved: bool,
+    wrote_root_note: bool,
+    root_orig_same_path: Option<(String, String)>,
+    child_rollbacks: Vec<(String, String)>,
+    link_rollbacks: Vec<(String, String)>,
+}
+
+impl RollbackState<'_> {
+    fn execute(self) {
+        for (rel, orig) in self.link_rollbacks.into_iter().rev() {
+            let _ = self.fs.write_note_atomic(&rel, &orig);
+        }
+        for (rel, orig) in self.child_rollbacks.into_iter().rev() {
+            let _ = self.fs.write_note_atomic(&rel, &orig);
+        }
+        if self.wrote_root_note {
+            if let Some((rel, orig)) = self.root_orig_same_path {
+                let _ = self.fs.write_note_atomic(&rel, &orig);
+            } else if let Some(ref tn_ep) = self.endpoints.to_note {
+                let _ = std::fs::remove_file(&tn_ep.abs);
+            }
+        }
+        if self.dir_moved {
+            if let (Some(fd_ep), Some(td_ep)) = (&self.endpoints.from_dir, &self.endpoints.to_dir)
+            {
+                let _ = rename_dir_handling_case_only(td_ep, fd_ep);
+            }
+        }
+        if let (Some(bak), Some(fn_ep)) = (self.bak_note_abs, &self.endpoints.from_note) {
+            let _ = rename_with_windows_retry(bak, &fn_ep.abs);
+        }
+    }
+}
+
+/// Atomically move or rename a Notion page (its optional parent `.md` note together with
+/// its optional companion directory and all descendant sub-pages), syncing frontmatter
+/// `title`, relative `assets/` paths, vault-wide & intra-subtree `[[wikilinks]]`,
+/// SQLite FTS5 index, and `folder_views` schemas.
+pub fn move_page_subtree(
+    fs: &VaultFs,
+    db: &VaultDb,
+    tracker: &SelfWriteTracker,
+    input: &PageSubtreeMoveInput,
+) -> Result<PageSubtreeMoveReceipt, VaultError> {
+    let endpoints = resolve_subtree_endpoints(fs, input)?;
+    let md_moves = collect_and_validate_subtree_moves(&endpoints)?;
+    let (planned_moving, planned_links) =
+        build_subtree_plans(fs, &md_moves, input.new_title.as_deref())?;
+
+    // Record expected hashes before mutating disk so watcher threads suppress self-writes.
+    for note in &planned_moving {
+        tracker.record(&note.to_rel, &sha256_hex(note.updated_content.as_bytes()));
+    }
+    for link_upd in &planned_links {
+        tracker.record(
+            &link_upd.rel_path,
+            &sha256_hex(link_upd.updated_content.as_bytes()),
+        );
+    }
+
+    let bak_note_abs: Option<PathBuf> = match (&endpoints.from_note, &endpoints.to_note) {
+        (Some(fn_ep), Some(tn_ep)) if fn_ep.norm != tn_ep.norm => {
+            let bak = create_backup_slot_path(&fn_ep.abs)?;
+            rename_with_windows_retry(&fn_ep.abs, &bak)?;
+            Some(bak)
+        }
+        _ => None,
+    };
+
+    let dir_moved = match (&endpoints.from_dir, &endpoints.to_dir) {
+        (Some(fd_ep), Some(td_ep)) if fd_ep.norm != td_ep.norm => {
+            if let Some(parent) = td_ep.abs.parent() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    if let (Some(bak), Some(fn_ep)) = (&bak_note_abs, &endpoints.from_note) {
+                        let _ = rename_with_windows_retry(bak, &fn_ep.abs);
+                    }
+                    return Err(VaultError::Io(err));
+                }
+            }
+            if let Err(err) = rename_dir_handling_case_only(fd_ep, td_ep) {
+                if let (Some(bak), Some(fn_ep)) = (&bak_note_abs, &endpoints.from_note) {
+                    let _ = rename_with_windows_retry(bak, &fn_ep.abs);
+                }
+                return Err(err);
+            }
+            true
+        }
+        _ => false,
+    };
+
+    let mut moved_notes = Vec::with_capacity(planned_moving.len());
+    let mut moved_contents_for_index: Vec<(String, String, String, i64)> =
+        Vec::with_capacity(planned_moving.len());
+    let mut updated_link_files = Vec::with_capacity(planned_links.len());
+    let mut rollback = RollbackState {
+        fs,
+        endpoints: &endpoints,
+        bak_note_abs: &bak_note_abs,
+        dir_moved,
+        wrote_root_note: false,
+        root_orig_same_path: None,
+        child_rollbacks: Vec::new(),
+        link_rollbacks: Vec::new(),
+    };
+
+    for note in &planned_moving {
+        let receipt_res: Result<WriteReceipt, VaultError> = if note.is_root_note {
+            if bak_note_abs.is_some() || note.content_changed {
+                if bak_note_abs.is_none() {
+                    rollback.root_orig_same_path =
+                        Some((note.from_rel.clone(), note.orig_content.clone()));
+                }
+                fs.write_note_atomic(&note.to_rel, &note.updated_content)
+                    .inspect(|_| rollback.wrote_root_note = true)
+            } else {
+                fs.read_note(&note.to_rel).map(|n| WriteReceipt {
+                    rel_path: n.rel_path,
+                    hash: n.hash,
+                    mtime_ms: n.mtime_ms,
+                })
+            }
+        } else if note.content_changed {
+            fs.write_note_atomic(&note.to_rel, &note.updated_content)
+                .inspect(|_| {
+                    rollback
+                        .child_rollbacks
+                        .push((note.to_rel.clone(), note.orig_content.clone()));
+                })
+        } else {
+            fs.read_note(&note.to_rel).map(|n| WriteReceipt {
+                rel_path: n.rel_path,
+                hash: note.orig_hash.clone(),
+                mtime_ms: n.mtime_ms,
+            })
+        };
+
+        match receipt_res {
+            Ok(receipt) => {
+                moved_contents_for_index.push((
+                    receipt.rel_path.clone(),
+                    note.updated_content.clone(),
+                    receipt.hash.clone(),
+                    receipt.mtime_ms,
+                ));
+                moved_notes.push(MovedNoteSummary {
+                    from_rel: note.from_rel.clone(),
+                    to_rel: note.to_rel.clone(),
+                    receipt,
+                });
+            }
+            Err(err) => {
+                rollback.execute();
+                return Err(err);
+            }
+        }
+    }
+
+    for link_upd in &planned_links {
+        match fs.write_note_atomic(&link_upd.rel_path, &link_upd.updated_content) {
+            Ok(receipt) => {
+                rollback
+                    .link_rollbacks
+                    .push((link_upd.rel_path.clone(), link_upd.orig_content.clone()));
+                updated_link_files.push(receipt);
+            }
+            Err(err) => {
+                rollback.execute();
+                return Err(err);
+            }
+        }
+    }
+
+    if let Some(ref bak) = bak_note_abs {
+        let _ = std::fs::remove_file(bak);
+    }
+
+    if let Some(ref fn_ep) = endpoints.from_note {
+        db.remove_note(&fn_ep.norm)
+            .map_err(|e| VaultError::Database(e.to_string()))?;
+    }
+    if let Some(ref fd_ep) = endpoints.from_dir {
+        db.remove_path_or_prefix(&fd_ep.norm)
+            .map_err(|e| VaultError::Database(e.to_string()))?;
+    }
+    for (rel_path, content, hash, mtime_ms) in &moved_contents_for_index {
+        let meta = extract_note_meta(rel_path, content);
+        db.index_note(&meta, hash, *mtime_ms)
+            .map_err(|e| VaultError::Database(e.to_string()))?;
+    }
+    for (receipt, link_upd) in updated_link_files.iter().zip(planned_links.iter()) {
+        let meta = extract_note_meta(&receipt.rel_path, &link_upd.updated_content);
+        db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
+            .map_err(|e| VaultError::Database(e.to_string()))?;
+    }
+    if let (Some(fd_ep), Some(td_ep)) = (&endpoints.from_dir, &endpoints.to_dir) {
+        db.migrate_folder_view_prefix(&fd_ep.norm, &td_ep.norm)
+            .map_err(|e| VaultError::Database(e.to_string()))?;
+    }
+
+    Ok(PageSubtreeMoveReceipt {
+        moved_notes,
+        updated_link_files,
+        from_dir_rel: endpoints.from_dir.map(|d| d.norm),
+        to_dir_rel: endpoints.to_dir.map(|d| d.norm),
+    })
 }
 
 fn note_dir_segments(rel_path: &str) -> Vec<&str> {
@@ -460,6 +1180,28 @@ fn transform_non_fenced_lines(content: &str, mut transform: impl FnMut(&str) -> 
     join_lines_preserving_ending(&out_lines, newline, ends_with_nl)
 }
 
+fn rewrite_moved_subtree_note_content(
+    content: &str,
+    from_norm: &str,
+    to_norm: &str,
+    rules: &[WikilinkRewriteRule],
+) -> String {
+    let from_dirs = note_dir_segments(from_norm);
+    let to_depth = note_dir_segments(to_norm).len();
+    transform_non_fenced_lines(content, |line| {
+        let with_md_assets = rewrite_markdown_asset_links(line, &from_dirs, to_depth);
+        let with_html_assets = rewrite_html_asset_srcs(&with_md_assets, &from_dirs, to_depth);
+        rewrite_line_wikilinks_batch(&with_html_assets, rules)
+    })
+}
+
+fn rewrite_incoming_wikilinks_batch(content: &str, rules: &[WikilinkRewriteRule]) -> String {
+    if rules.is_empty() {
+        return content.to_string();
+    }
+    transform_non_fenced_lines(content, |line| rewrite_line_wikilinks_batch(line, rules))
+}
+
 fn rewrite_moved_note_content(
     content: &str,
     from_norm: &str,
@@ -467,19 +1209,15 @@ fn rewrite_moved_note_content(
     from_stem_is_unique: bool,
     target_stem_is_unique: bool,
 ) -> String {
-    let from_dirs = note_dir_segments(from_norm);
-    let to_depth = note_dir_segments(to_norm).len();
-    transform_non_fenced_lines(content, |line| {
-        let with_md_assets = rewrite_markdown_asset_links(line, &from_dirs, to_depth);
-        let with_html_assets = rewrite_html_asset_srcs(&with_md_assets, &from_dirs, to_depth);
-        rewrite_line_wikilinks(
-            &with_html_assets,
-            from_norm,
-            to_norm,
-            from_stem_is_unique,
-            target_stem_is_unique,
-        )
-    })
+    let rule = WikilinkRewriteRule {
+        from_no_ext: strip_md_ext(from_norm).to_string(),
+        from_stem: note_stem(from_norm),
+        to_no_ext: strip_md_ext(to_norm).to_string(),
+        to_stem: note_stem(to_norm),
+        from_stem_is_unique,
+        target_stem_is_unique,
+    };
+    rewrite_moved_subtree_note_content(content, from_norm, to_norm, &[rule])
 }
 
 fn rewrite_incoming_wikilinks(
@@ -489,29 +1227,22 @@ fn rewrite_incoming_wikilinks(
     from_stem_is_unique: bool,
     target_stem_is_unique: bool,
 ) -> String {
-    transform_non_fenced_lines(content, |line| {
-        rewrite_line_wikilinks(
-            line,
-            from_norm,
-            to_norm,
-            from_stem_is_unique,
-            target_stem_is_unique,
-        )
-    })
+    let rule = WikilinkRewriteRule {
+        from_no_ext: strip_md_ext(from_norm).to_string(),
+        from_stem: note_stem(from_norm),
+        to_no_ext: strip_md_ext(to_norm).to_string(),
+        to_stem: note_stem(to_norm),
+        from_stem_is_unique,
+        target_stem_is_unique,
+    };
+    rewrite_incoming_wikilinks_batch(content, &[rule])
 }
 
-fn rewrite_line_wikilinks(
-    line: &str,
-    from_norm: &str,
-    to_norm: &str,
-    from_stem_is_unique: bool,
-    target_stem_is_unique: bool,
-) -> String {
+fn rewrite_line_wikilinks_batch(line: &str, rules: &[WikilinkRewriteRule]) -> String {
+    if rules.is_empty() {
+        return line.to_string();
+    }
     let masked = mask_inline_code_spans(line);
-    let from_no_ext = strip_md_ext(from_norm);
-    let from_stem = note_stem(from_norm);
-    let to_no_ext = strip_md_ext(to_norm);
-    let to_stem = note_stem(to_norm);
 
     let mut out = String::with_capacity(line.len());
     let mut cursor = 0usize;
@@ -550,19 +1281,21 @@ fn rewrite_line_wikilinks(
 
         let norm_target = normalize_wikilink_target(raw_target);
         let new_target = if norm_target.contains('/') {
-            if norm_target.eq_ignore_ascii_case(from_no_ext) {
-                Some(to_no_ext.to_string())
-            } else {
-                None
-            }
-        } else if from_stem_is_unique && norm_target.eq_ignore_ascii_case(&from_stem) {
-            if target_stem_is_unique {
-                Some(to_stem.clone())
-            } else {
-                Some(to_no_ext.to_string())
-            }
+            rules
+                .iter()
+                .find(|r| norm_target.eq_ignore_ascii_case(&r.from_no_ext))
+                .map(|r| r.to_no_ext.clone())
         } else {
-            None
+            rules
+                .iter()
+                .find(|r| r.from_stem_is_unique && norm_target.eq_ignore_ascii_case(&r.from_stem))
+                .map(|r| {
+                    if r.target_stem_is_unique {
+                        r.to_stem.clone()
+                    } else {
+                        r.to_no_ext.clone()
+                    }
+                })
         };
 
         if let Some(updated_target) = new_target {
@@ -1149,5 +1882,312 @@ Link by stem with alias: [[note|My Note]]
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(leftovers, vec!["note.md".to_string()]);
+    }
+
+    #[test]
+    fn test_move_page_subtree_moves_parent_children_patches_title_and_rewrites_links() {
+        let tmp = tempdir().unwrap();
+        let fs = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = crate::vault::watcher::SelfWriteTracker::default();
+
+        fs.write_note_atomic(
+            "Architecture.md",
+            "---\ntitle: Architecture\ntags:\n  - core\n---\n\nSee [[Storage & Sync]].\n",
+        )
+        .unwrap();
+        fs.write_note_atomic(
+            "Architecture/Storage & Sync.md",
+            "---\ntitle: Storage & Sync\n---\n\nBack to [[Architecture]].\n![img](../assets/pic.png)\n",
+        )
+        .unwrap();
+        fs.write_note_atomic(
+            "Outside.md",
+            "---\ntitle: Outside\n---\n\nLinks: [[Architecture]], [[Storage & Sync]], [[Architecture/Storage & Sync]].\n",
+        )
+        .unwrap();
+        db.reindex_all(&fs).unwrap();
+        db.save_folder_view_schema("Architecture", r#"{"view":"table"}"#)
+            .unwrap();
+        db.save_folder_view_schema("Architecture/Sub", r#"{"view":"kanban"}"#)
+            .unwrap();
+
+        let receipt = move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: Some("Architecture.md".to_string()),
+                from_dir_rel: Some("Architecture".to_string()),
+                to_note_rel: Some("System Design.md".to_string()),
+                to_dir_rel: Some("System Design".to_string()),
+                new_title: Some("System Design".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(receipt.moved_notes.len(), 2);
+        let moved_parent = fs.read_note("System Design.md").unwrap();
+        let meta = crate::vault::parser::extract_note_meta("System Design.md", &moved_parent.content);
+        assert_eq!(meta.title, "System Design");
+        assert_eq!(meta.tags, vec!["core".to_string()]);
+        assert!(moved_parent.content.contains("[[Storage & Sync]]"));
+
+        let moved_child = fs.read_note("System Design/Storage & Sync.md").unwrap();
+        assert!(moved_child.content.contains("[[System Design]]"));
+        assert!(moved_child.content.contains("![img](../assets/pic.png)"));
+
+        let outside = fs.read_note("Outside.md").unwrap();
+        assert!(outside.content.contains("[[System Design]]"));
+        assert!(outside.content.contains("[[Storage & Sync]]"));
+        assert!(outside.content.contains("[[System Design/Storage & Sync]]"));
+
+        assert!(matches!(
+            fs.read_note("Architecture.md"),
+            Err(VaultError::NotFound(_))
+        ));
+        assert!(!fs.root().join("Architecture").exists());
+
+        assert_eq!(
+            db.get_folder_view_schema("System Design")
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"view":"table"}"#)
+        );
+        assert_eq!(
+            db.get_folder_view_schema("System Design/Sub")
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"view":"kanban"}"#)
+        );
+        assert_eq!(db.get_folder_view_schema("Architecture").unwrap(), None);
+        assert!(db
+            .get_backlinks("System Design.md")
+            .unwrap()
+            .iter()
+            .any(|b| b.source_rel_path == "System Design/Storage & Sync.md"));
+        assert!(db.get_backlinks("Architecture.md").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_move_page_subtree_nests_parent_and_adjusts_asset_depth() {
+        let tmp = tempdir().unwrap();
+        let fs = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = crate::vault::watcher::SelfWriteTracker::default();
+
+        fs.write_note_atomic("Engineering.md", "---\ntitle: Engineering\n---\n")
+            .unwrap();
+        fs.write_note_atomic(
+            "Architecture.md",
+            "---\ntitle: Architecture\n---\n\n![cover](assets/hero.png)\n",
+        )
+        .unwrap();
+        fs.write_note_atomic(
+            "Architecture/Storage & Sync.md",
+            "---\ntitle: Storage & Sync\n---\n\n![img](../assets/pic.png)\n<img src=\"../assets/pic.png\">\n",
+        )
+        .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: Some("Architecture.md".to_string()),
+                from_dir_rel: Some("Architecture".to_string()),
+                to_note_rel: Some("Engineering/Architecture.md".to_string()),
+                to_dir_rel: Some("Engineering/Architecture".to_string()),
+                new_title: None,
+            },
+        )
+        .unwrap();
+
+        let nested_parent = fs.read_note("Engineering/Architecture.md").unwrap();
+        assert!(nested_parent.content.contains("![cover](../assets/hero.png)"));
+
+        let nested_child = fs
+            .read_note("Engineering/Architecture/Storage & Sync.md")
+            .unwrap();
+        assert!(nested_child.content.contains("![img](../../assets/pic.png)"));
+        assert!(nested_child
+            .content
+            .contains(r#"<img src="../../assets/pic.png">"#));
+    }
+
+    #[test]
+    fn test_move_page_subtree_blocks_cycle_and_root_assets() {
+        let tmp = tempdir().unwrap();
+        let fs = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = crate::vault::watcher::SelfWriteTracker::default();
+
+        fs.write_note_atomic("Architecture.md", "---\ntitle: Architecture\n---\n")
+            .unwrap();
+        fs.write_note_atomic("Architecture/Sub/Child.md", "---\ntitle: Child\n---\n")
+            .unwrap();
+        std::fs::create_dir_all(fs.root().join("assets")).unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let cycle_err = move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: Some("Architecture.md".to_string()),
+                from_dir_rel: Some("Architecture".to_string()),
+                to_note_rel: Some("Architecture/Sub/Architecture.md".to_string()),
+                to_dir_rel: Some("Architecture/Sub/Architecture".to_string()),
+                new_title: None,
+            },
+        );
+        assert!(matches!(cycle_err, Err(VaultError::InvalidPath(_))));
+
+        let ci_cycle_err = move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: None,
+                from_dir_rel: Some("Architecture".to_string()),
+                to_note_rel: None,
+                to_dir_rel: Some("architecture/Sub/Architecture".to_string()),
+                new_title: None,
+            },
+        );
+        assert!(matches!(ci_cycle_err, Err(VaultError::InvalidPath(_))));
+
+        let assets_err = move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: Some("Architecture.md".to_string()),
+                from_dir_rel: Some("Architecture".to_string()),
+                to_note_rel: Some("Assets/Architecture.md".to_string()),
+                to_dir_rel: Some("Assets/Architecture".to_string()),
+                new_title: None,
+            },
+        );
+        assert!(matches!(assets_err, Err(VaultError::InvalidPath(_))));
+
+        assert!(fs.read_note("Architecture.md").is_ok());
+        assert!(fs.read_note("Architecture/Sub/Child.md").is_ok());
+    }
+
+    #[test]
+    fn test_move_page_subtree_handles_case_only_rename_and_sanitized_title() {
+        let tmp = tempdir().unwrap();
+        let fs = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = crate::vault::watcher::SelfWriteTracker::default();
+
+        fs.write_note_atomic("notes.md", "---\ntitle: notes\n---\n")
+            .unwrap();
+        fs.write_note_atomic("notes/item.md", "---\ntitle: Item\n---\n\nSee [[notes]].\n")
+            .unwrap();
+        fs.write_note_atomic("Other.md", "Ref [[notes/item]].\n")
+            .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: Some("notes.md".to_string()),
+                from_dir_rel: Some("notes".to_string()),
+                to_note_rel: Some("Notes.md".to_string()),
+                to_dir_rel: Some("Notes".to_string()),
+                new_title: Some("Notes".to_string()),
+            },
+        )
+        .unwrap();
+
+        let root_names: Vec<String> = std::fs::read_dir(fs.root())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(root_names.contains(&"Notes.md".to_string()));
+        assert!(root_names.contains(&"Notes".to_string()));
+        assert!(!root_names.contains(&"notes.md".to_string()));
+        assert!(!root_names.contains(&"notes".to_string()));
+
+        let moved_parent = fs.read_note("Notes.md").unwrap();
+        let parent_meta = crate::vault::parser::extract_note_meta("Notes.md", &moved_parent.content);
+        assert_eq!(parent_meta.title, "Notes");
+        assert!(fs.read_note("Notes/item.md").unwrap().content.contains("[[Notes]]"));
+        assert!(fs.read_note("Other.md").unwrap().content.contains("[[Notes/item]]"));
+
+        // Special-char new_title with sanitized filename
+        fs.write_note_atomic("Draft.md", "---\ntitle: Draft\n---\n\nBody.\n")
+            .unwrap();
+        fs.write_note_atomic("Draft/Child.md", "See [[Draft]].\n")
+            .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: Some("Draft.md".to_string()),
+                from_dir_rel: Some("Draft".to_string()),
+                to_note_rel: Some("Q4- Plan - Draft.md".to_string()),
+                to_dir_rel: Some("Q4- Plan - Draft".to_string()),
+                new_title: Some("Q4: Plan / Draft".to_string()),
+            },
+        )
+        .unwrap();
+
+        let sanitized_parent = fs.read_note("Q4- Plan - Draft.md").unwrap();
+        let sanitized_meta =
+            crate::vault::parser::extract_note_meta("Q4- Plan - Draft.md", &sanitized_parent.content);
+        assert_eq!(sanitized_meta.title, "Q4: Plan / Draft");
+        assert!(fs
+            .read_note("Q4- Plan - Draft/Child.md")
+            .unwrap()
+            .content
+            .contains("[[Q4- Plan - Draft]]"));
+        assert!(!fs.root().join("Draft.md").exists());
+        assert!(!fs.root().join("Draft").exists());
+    }
+
+    #[test]
+    fn test_move_page_subtree_virtual_plain_folder_does_not_create_md() {
+        let tmp = tempdir().unwrap();
+        let fs = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = crate::vault::watcher::SelfWriteTracker::default();
+
+        fs.write_note_atomic("Docs/a.md", "---\ntitle: Alpha\n---\n")
+            .unwrap();
+        std::fs::write(fs.root().join("Docs").join("notes.txt"), "plain").unwrap();
+        fs.write_note_atomic("Outside.md", "See [[Docs/a]].\n")
+            .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let receipt = move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: None,
+                from_dir_rel: Some("Docs".to_string()),
+                to_note_rel: None,
+                to_dir_rel: Some("Guides".to_string()),
+                new_title: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(receipt.from_dir_rel.as_deref(), Some("Docs"));
+        assert_eq!(receipt.to_dir_rel.as_deref(), Some("Guides"));
+        assert!(fs.read_note("Guides/a.md").is_ok());
+        assert!(fs.root().join("Guides").join("notes.txt").is_file());
+        assert!(fs.read_note("Outside.md").unwrap().content.contains("[[Guides/a]]"));
+        assert!(!fs.root().join("Docs").exists());
+        assert!(!fs.root().join("Guides.md").exists());
     }
 }

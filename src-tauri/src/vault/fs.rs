@@ -307,6 +307,15 @@ impl VaultFs {
         title: &str,
     ) -> Result<String, VaultError> {
         let (dir_abs, dir_norm) = self.resolve_safe(dir_rel)?;
+        if dir_norm
+            .split('/')
+            .next()
+            .is_some_and(|seg| seg.eq_ignore_ascii_case("assets"))
+        {
+            return Err(VaultError::InvalidPath(
+                "cannot create notes inside Vault-root assets directory".to_string(),
+            ));
+        }
         if let Ok(meta) = std::fs::symlink_metadata(&dir_abs) {
             if !meta.is_dir() {
                 return Err(VaultError::InvalidPath(format!(
@@ -530,47 +539,44 @@ impl VaultFs {
         Ok(nodes)
     }
 
-    /// Create a directory (if missing) and populate 3 sample Markdown notes
-    /// demonstrating Notion blocks, wikilinks, and YAML Frontmatter databases.
+    /// Create a directory (if missing) and populate 6 clean nested sample Markdown pages
+    /// demonstrating Apple Editorial blocks, wikilinks, nested sub-pages, and YAML Frontmatter databases.
     pub fn create_starter_vault(dir: PathBuf) -> Result<Self, VaultError> {
         std::fs::create_dir_all(&dir)?;
         let vault = Self::open(dir)?;
 
         let starter_notes: &[(&str, &str)] = &[
             (
-                "Welcome to MyNotion.md",
+                "Welcome.md",
                 r#"---
-title: Welcome to MyNotion
-icon: "📝"
+title: Welcome
 tags:
   - guide
-  - getting-started
+  - overview
 status: In Progress
 priority: High
 ---
 
-# Welcome to MyNotion
-
 > [!tip] Local-First Markdown Vault
-> Every note is a plain `.md` file stored directly inside your chosen folder. Images live in `assets/`, and all indexes stay cleanly in AppData.
+> Every page is a plain `.md` file stored directly inside your chosen folder. Images live in `assets/`, and all search indexes stay cleanly in AppData.
 
-## Rich Notion Blocks
+## Rich Editorial Blocks
 
 <details>
-<summary>Toggle block: What works out of the box?</summary>
+<summary>What works out of the box?</summary>
 
 - Slash commands (`/`) for headings, callouts, toggles, columns, math, and Mermaid
-- Inline AI & Vault-aware Agent with Diff approval cards
-- `[[Architecture Notes]]` and `[[Project Tracker|Database Tracker]]` wikilinks
+- Inline AI & Vault-aware Agent with diff approval cards
+- `[[Architecture]]` and `[[Projects|Project Database]]` wikilinks
 
 </details>
 
 :::columns
 :::column
-### Tasks Checklist
+### Getting Started
 - [x] Create your local Markdown vault
-- [ ] Explore [[Architecture Notes]]
-- [ ] Open [[Project Tracker]] in Table or Kanban view
+- [ ] Read [[Quick Start]]
+- [ ] Explore [[Architecture]] and [[Projects]]
 :::
 :::column
 ### Code & Math
@@ -585,17 +591,63 @@ Inline math: $E = mc^2$.
 
 ```mermaid
 flowchart LR
-  Markdown[".md Files"] --> Editor["Notion Block Editor"]
+  Markdown[".md Files"] --> Editor["Editorial Block Editor"]
   Markdown --> Index["SQLite FTS5 Index"]
   Index --> Agent["AI Agent + MCP"]
 ```
 "#,
             ),
             (
-                "Architecture Notes.md",
+                "Welcome/Quick Start.md",
                 r#"---
-title: "Architecture: Local Storage & Sync"
-icon: "🧱"
+title: Quick Start
+tags:
+  - guide
+status: Todo
+priority: Medium
+---
+
+This page is nested inside [[Welcome]] using a companion directory (`Welcome/Quick Start.md`).
+
+## Everyday Shortcuts
+
+- **Search & Switch:** Press `Ctrl+K` to jump to any page or run a command.
+- **Slash Commands:** Type `/` on any empty line to insert callouts, toggles, tables, code blocks, or embeds.
+- **Split View:** Press `Ctrl+\` to read or edit two pages side by side.
+- **Save Now:** Edits autosave automatically, or press `Ctrl+S` anytime.
+
+## Explore Further
+
+- Review [[Architecture/Storage & Sync|Storage & Sync]] for how files and indexes stay isolated.
+- Open [[Projects/Q4 Release|Q4 Release]] to see frontmatter properties in action.
+"#,
+            ),
+            (
+                "Architecture.md",
+                r#"---
+title: Architecture
+tags:
+  - architecture
+  - overview
+status: Done
+priority: High
+---
+
+MyNotion models nested pages using pure local files and companion directories: a page `Architecture.md` pairs naturally with sub-pages inside `Architecture/`.
+
+## Design Principles
+
+- **Pure Vault on disk:** Only `.md` files and `assets/` live inside your Vault folder.
+- **Non-destructive editing:** Unknown YAML frontmatter keys and formatting are preserved cleanly across saves.
+- **Coordinated subtree moves:** Renaming or nesting a parent page updates its sub-pages, relative asset links, and incoming `[[wikilinks]]` together.
+
+Continue to [[Storage & Sync]] or return to [[Welcome]].
+"#,
+            ),
+            (
+                "Architecture/Storage & Sync.md",
+                r#"---
+title: Storage & Sync
 tags:
   - architecture
   - rust
@@ -603,16 +655,14 @@ status: Done
 priority: Medium
 ---
 
-# Architecture Notes
-
-Linked from [[Welcome to MyNotion]].
+Linked from [[Architecture]].
 
 ## Key Guarantees
 
 | Component | Storage Location | Purpose |
 |---|---|---|
-| Notes | `<vault>/*.md` | Human-readable Git-friendly notes |
-| Images | `<vault>/assets/` | Relative asset links |
+| Notes | `<vault>/*.md` | Human-readable Git-friendly pages |
+| Images | `<vault>/assets/` | Depth-adjusted relative asset links |
 | Index | AppData `vaults/<hash>` | FTS5 search, backlinks, and view schemas |
 
 $$
@@ -628,20 +678,17 @@ pub fn is_safe_subpath(root: &std::path::Path, target: &std::path::Path) -> bool
 "#,
             ),
             (
-                "Project Tracker.md",
+                "Projects.md",
                 r#"---
-title: Project Tracker
-icon: "📊"
+title: Projects
 tags:
   - database
   - planning
-status: Todo
+status: In Progress
 priority: High
 ---
 
-# Project Tracker
-
-Track notes across your vault using YAML Frontmatter properties (`status`, `priority`, `tags`) or switch any folder to Table / Kanban view.
+Track notes across your vault using YAML Frontmatter properties (`status`, `priority`, `tags`), or open any page group in Table or Kanban view from the sidebar.
 
 ```database
 source: "."
@@ -657,7 +704,27 @@ sort:
   direction: desc
 ```
 
-Related pages: [[Welcome to MyNotion]] and [[Architecture Notes]].
+Active milestone: [[Q4 Release]]. See also [[Welcome]].
+"#,
+            ),
+            (
+                "Projects/Q4 Release.md",
+                r#"---
+title: Q4 Release
+tags:
+  - release
+  - planning
+status: Todo
+priority: High
+---
+
+Parent tracker: [[Projects]].
+
+## Release Checklist
+
+- [x] Finalize local-first storage and FTS5 indexing
+- [ ] Complete nested page tree and editorial block polish
+- [ ] Run end-to-end verification and release build
 "#,
             ),
         ];
@@ -944,16 +1011,84 @@ mod tests {
     }
 
     #[test]
+    fn test_allocate_unique_note_path_blocks_root_assets() {
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+
+        assert!(matches!(
+            vault.allocate_unique_note_path("assets", "Sub"),
+            Err(VaultError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            vault.allocate_unique_note_path("Assets/nested", "Sub"),
+            Err(VaultError::InvalidPath(_))
+        ));
+        assert_eq!(
+            vault.allocate_unique_note_path("Guides/assets", "Sub").unwrap(),
+            "Guides/assets/Sub.md"
+        );
+    }
+
+    #[test]
+    fn test_starter_vault_creates_nested_emoji_free_pages() {
+        let tmp = tempdir().unwrap();
+        let starter_dir = tmp.path().join("starter");
+
+        let vault = VaultFs::create_starter_vault(starter_dir).unwrap();
+        let md_files = vault.list_md_files().unwrap();
+        let expected = [
+            "Welcome.md",
+            "Welcome/Quick Start.md",
+            "Architecture.md",
+            "Architecture/Storage & Sync.md",
+            "Projects.md",
+            "Projects/Q4 Release.md",
+        ];
+        assert_eq!(md_files.len(), expected.len());
+        for rel in expected {
+            assert!(
+                md_files.contains(&rel.to_string()),
+                "missing starter note {rel} in {md_files:?}"
+            );
+            let note = vault.read_note(rel).unwrap();
+            assert!(
+                !note.content.contains("icon:"),
+                "starter note {rel} must not contain icon: field"
+            );
+            let has_emoji = note.content.chars().any(|c| {
+                ('\u{1F300}'..='\u{1FAFF}').contains(&c)
+                    || ('\u{2600}'..='\u{27BF}').contains(&c)
+                    || c == '\u{FE0F}'
+            });
+            assert!(!has_emoji, "starter note {rel} must be emoji-free");
+
+            let meta = crate::vault::parser::extract_note_meta(rel, &note.content);
+            assert!(meta.icon.is_none());
+            assert!(
+                !meta
+                    .headings
+                    .iter()
+                    .any(|h| h.level == 1 && h.text.eq_ignore_ascii_case(&meta.title)),
+                "starter note {rel} must not repeat frontmatter title '{}' as an H1",
+                meta.title
+            );
+        }
+
+        let projects = vault.read_note("Projects.md").unwrap();
+        assert!(projects.content.contains(r#"source: ".""#));
+    }
+
+    #[test]
     fn test_starter_vault_list_tree_create_folder_and_trash() {
         let tmp = tempdir().unwrap();
         let starter_dir = tmp.path().join("starter");
 
         let vault = VaultFs::create_starter_vault(starter_dir).unwrap();
         let md_files = vault.list_md_files().unwrap();
-        assert_eq!(md_files.len(), 3);
-        assert!(md_files.contains(&"Welcome to MyNotion.md".to_string()));
-        assert!(md_files.contains(&"Architecture Notes.md".to_string()));
-        assert!(md_files.contains(&"Project Tracker.md".to_string()));
+        assert_eq!(md_files.len(), 6);
+        assert!(md_files.contains(&"Welcome.md".to_string()));
+        assert!(md_files.contains(&"Architecture.md".to_string()));
+        assert!(md_files.contains(&"Projects.md".to_string()));
 
         // Hidden entries and root assets/ must be excluded from list_tree.
         std::fs::create_dir_all(vault.root().join(".git")).unwrap();
@@ -961,20 +1096,23 @@ mod tests {
         std::fs::create_dir_all(vault.root().join("assets")).unwrap();
         std::fs::write(vault.root().join("assets").join("pic.png"), [1, 2, 3]).unwrap();
 
-        let created_dir = vault.create_folder("projects\\rust").unwrap();
-        assert_eq!(created_dir, "projects/rust");
+        let created_dir = vault.create_folder("sandbox\\rust").unwrap();
+        assert_eq!(created_dir, "sandbox/rust");
 
         let tree = vault.list_tree().unwrap();
-        assert!(tree[0].is_dir);
-        assert_eq!(tree[0].name, "projects");
-        assert_eq!(tree[0].children.len(), 1);
-        assert_eq!(tree[0].children[0].rel_path, "projects/rust");
+        let sandbox_node = tree
+            .iter()
+            .find(|n| n.name == "sandbox")
+            .expect("sandbox dir in tree");
+        assert!(sandbox_node.is_dir);
+        assert_eq!(sandbox_node.children.len(), 1);
+        assert_eq!(sandbox_node.children[0].rel_path, "sandbox/rust");
         assert!(!tree.iter().any(|n| n.name == ".git" || n.name == "assets"));
 
-        vault.write_note_atomic("projects/rust/temp.md", "# Temp").unwrap();
-        vault.delete_to_trash("projects/rust/temp.md").unwrap();
+        vault.write_note_atomic("sandbox/rust/temp.md", "# Temp").unwrap();
+        vault.delete_to_trash("sandbox/rust/temp.md").unwrap();
         assert!(matches!(
-            vault.read_note("projects/rust/temp.md"),
+            vault.read_note("sandbox/rust/temp.md"),
             Err(VaultError::NotFound(_))
         ));
     }

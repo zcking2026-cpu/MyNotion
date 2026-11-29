@@ -98,9 +98,10 @@ pub mod commands {
     };
     use crate::vault::{
         apply_move_plan, extract_note_meta, fetch_bookmark_metadata as fetch_bookmark_impl,
-        patch_yaml_frontmatter, plan_move_or_rename, BookmarkError, BookmarkMetadata, MovePlan,
-        MoveReceipt, NoteFileContent, SavedAsset, SelfWriteTracker, VaultError, VaultFs,
-        VaultTreeNode, VaultWatchEvent, VaultWatcher, WriteReceipt,
+        move_page_subtree as move_page_subtree_impl, patch_yaml_frontmatter, plan_move_or_rename,
+        BookmarkError, BookmarkMetadata, MovePlan, MoveReceipt, NoteFileContent,
+        PageSubtreeMoveInput, PageSubtreeMoveReceipt, SavedAsset, SelfWriteTracker, VaultError,
+        VaultFs, VaultTreeNode, VaultWatchEvent, VaultWatcher, WriteReceipt,
     };
     use crate::{ActiveVault, AppState};
     use serde::Serialize;
@@ -142,7 +143,7 @@ pub mod commands {
         activate_vault(&state, &app, fs)
     }
 
-    /// Create a new starter Vault with 3 sample Markdown notes, index it, and open it.
+    /// Create a new starter Vault with 6 clean nested sample Markdown pages, index it, and open it.
     #[tauri::command]
     pub fn create_starter_vault(
         path: String,
@@ -289,6 +290,16 @@ pub mod commands {
     ) -> Result<MoveReceipt, VaultError> {
         let (fs, db) = active_fs_and_db(&state)?;
         apply_move_with_tracking_and_index(&fs, &db, &state.self_writes, &plan)
+    }
+
+    /// Atomically move or rename a Notion page subtree (parent `.md` + companion directory + child pages).
+    #[tauri::command]
+    pub fn move_page_subtree(
+        input: PageSubtreeMoveInput,
+        state: State<'_, AppState>,
+    ) -> Result<PageSubtreeMoveReceipt, VaultError> {
+        let (fs, db) = active_fs_and_db(&state)?;
+        move_page_subtree_impl(&fs, &db, &state.self_writes, &input)
     }
 
     /// Fetch webpage OpenGraph/HTML metadata with strict SSRF checks and offline fallback.
@@ -1066,7 +1077,7 @@ pub use commands::{
     llm_stream_chat, llm_test_connection, mcp_call_tool, mcp_connect, mcp_disconnect,
     mcp_get_config_json, mcp_get_prompt, mcp_get_vault_overrides, mcp_list_capabilities,
     mcp_list_servers, mcp_oauth_login, mcp_oauth_logout, mcp_read_resource, mcp_save_config_json,
-    mcp_set_vault_override, open_vault, patch_note_frontmatter, plan_move_note,
+    mcp_set_vault_override, move_page_subtree, open_vault, patch_note_frontmatter, plan_move_note,
     query_database_notes, read_note_file, revert_ai_snapshot, save_folder_view_schema,
     save_llm_provider, save_vault_asset, search_notes, set_fold_state, set_global_setting,
     set_tool_approval_policy, write_note_file, AppHealthInfo, VaultInfo,
@@ -1094,6 +1105,7 @@ pub fn run() {
             commands::extract_tasks,
             commands::plan_move_note,
             commands::apply_move_note,
+            commands::move_page_subtree,
             commands::fetch_bookmark_metadata,
             commands::get_recent_vaults,
             commands::get_global_setting,
@@ -1411,5 +1423,87 @@ mod tests {
 
         commands::allow_vault_asset_scope(app.handle(), fs_a.root()).unwrap();
         assert!(app.asset_protocol_scope().is_allowed(&img_a));
+    }
+
+    #[test]
+    fn test_frameless_window_config_and_capabilities_permissions() {
+        let conf_json: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            conf_json["app"]["windows"][0]["decorations"],
+            serde_json::Value::Bool(false)
+        );
+
+        let cap_json: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let perms = cap_json["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>();
+
+        for required in [
+            "core:window:allow-minimize",
+            "core:window:allow-toggle-maximize",
+            "core:window:allow-close",
+            "core:window:allow-start-dragging",
+            "core:window:allow-is-maximized",
+        ] {
+            assert!(
+                perms.contains(&required),
+                "missing capability permission: {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_move_page_subtree_records_self_writes_and_updates_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let app_dir = tmp.path().join("appdata");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        let state = AppState::new(AppPaths::new(app_dir));
+        let fs = VaultFs::open(vault_dir).unwrap();
+        let vault_data_dir = state.app_paths.ensure_vault_dir(fs.root()).unwrap();
+        let db = VaultDb::open(&vault_data_dir.join("index.sqlite")).unwrap();
+
+        fs.write_note_atomic("Guide.md", "---\ntitle: Guide\n---\n\nSee [[Sub]].\n")
+            .unwrap();
+        fs.write_note_atomic("Guide/Sub.md", "---\ntitle: Sub\n---\n\nParent [[Guide]].\n")
+            .unwrap();
+        fs.write_note_atomic("Ref.md", "Link [[Guide]] and [[Guide/Sub]].\n")
+            .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let receipt = crate::vault::move_page_subtree(
+            &fs,
+            &db,
+            &state.self_writes,
+            &crate::vault::PageSubtreeMoveInput {
+                from_note_rel: Some("Guide.md".to_string()),
+                from_dir_rel: Some("Guide".to_string()),
+                to_note_rel: Some("Handbook.md".to_string()),
+                to_dir_rel: Some("Handbook".to_string()),
+                new_title: Some("Handbook".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(receipt.moved_notes.len(), 2);
+        assert_eq!(receipt.updated_link_files.len(), 1);
+        for moved in &receipt.moved_notes {
+            assert!(state
+                .self_writes
+                .is_suppressed(&moved.to_rel, &moved.receipt.hash));
+        }
+        for linked in &receipt.updated_link_files {
+            assert!(state
+                .self_writes
+                .is_suppressed(&linked.rel_path, &linked.hash));
+        }
+        assert_eq!(db.get_backlinks("Handbook.md").unwrap().len(), 2);
+        assert!(db.get_backlinks("Guide.md").unwrap().is_empty());
     }
 }

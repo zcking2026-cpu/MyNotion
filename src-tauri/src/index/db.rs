@@ -1463,6 +1463,86 @@ impl VaultDb {
         Ok(())
     }
 
+    /// Migrate persisted `folder_views` schemas from `from_dir_rel` (and any nested
+    /// `from_dir_rel/...` subfolders) to `to_dir_rel` inside a single SQLite transaction.
+    pub fn migrate_folder_view_prefix(
+        &self,
+        from_dir_rel: &str,
+        to_dir_rel: &str,
+    ) -> Result<(), IndexError> {
+        let norm_from = normalize_folder_rel(from_dir_rel);
+        let norm_to = normalize_folder_rel(to_dir_rel);
+        if norm_from.is_empty() || norm_from == norm_to {
+            return Ok(());
+        }
+
+        let from_prefix = format!("{norm_from}/");
+        let like_pattern = format!("{}/%", escape_like(&norm_from));
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+
+        let rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT folder_rel, schema_json, updated_at
+                 FROM folder_views
+                 WHERE folder_rel = ?1 OR folder_rel LIKE ?2 ESCAPE '\\'",
+            )?;
+            let collected = stmt
+                .query_map(params![norm_from, like_pattern], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            collected
+        };
+
+        let exact_matches: Vec<(String, String, String, i64)> = rows
+            .into_iter()
+            .filter_map(|(old_rel, schema_json, updated_at)| {
+                let new_rel = if old_rel == norm_from {
+                    norm_to.clone()
+                } else {
+                    let rest = old_rel.strip_prefix(&from_prefix)?;
+                    if norm_to.is_empty() {
+                        rest.to_string()
+                    } else {
+                        format!("{norm_to}/{rest}")
+                    }
+                };
+                Some((old_rel, new_rel, schema_json, updated_at))
+            })
+            .collect();
+
+        if exact_matches.is_empty() {
+            return Ok(());
+        }
+
+        for (old_rel, _, _, _) in &exact_matches {
+            tx.execute(
+                "DELETE FROM folder_views WHERE folder_rel = ?1",
+                params![old_rel],
+            )?;
+        }
+
+        for (_, new_rel, schema_json, updated_at) in &exact_matches {
+            tx.execute(
+                "INSERT INTO folder_views (folder_rel, schema_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(folder_rel) DO UPDATE SET
+                   schema_json = excluded.schema_json,
+                   updated_at = excluded.updated_at",
+                params![new_rel, schema_json, updated_at],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Retrieve persisted outline heading fold IDs for a note path.
     pub fn get_fold_state(&self, rel_path: &str) -> Result<Vec<String>, IndexError> {
         let norm = normalize_rel_path(rel_path);
@@ -2781,5 +2861,48 @@ Quick scratchpad referencing [[notes/rust-async|Async Guide]].
 
         assert!(extract_row_field_value(&desc_tags[2], "tags").is_none());
         assert!(extract_row_field_value(&desc_tags[3], "tags").is_none());
+    }
+
+    #[test]
+    fn test_migrate_folder_view_prefix() {
+        let db = VaultDb::open_in_memory().unwrap();
+        let arch_schema = r#"{"view":"table","source":"Architecture"}"#;
+        let sub_schema = r#"{"view":"kanban","groupBy":"status"}"#;
+        let other_schema = r#"{"view":"table","source":"Other"}"#;
+        let similar_schema = r#"{"view":"table","source":"Architecture Two"}"#;
+
+        db.save_folder_view_schema("Architecture", arch_schema).unwrap();
+        db.save_folder_view_schema("Architecture/Sub", sub_schema).unwrap();
+        db.save_folder_view_schema("Other", other_schema).unwrap();
+        db.save_folder_view_schema("Architecture Two", similar_schema)
+            .unwrap();
+
+        db.migrate_folder_view_prefix("Architecture", "System Design")
+            .unwrap();
+
+        assert_eq!(
+            db.get_folder_view_schema("System Design")
+                .unwrap()
+                .as_deref(),
+            Some(arch_schema)
+        );
+        assert_eq!(
+            db.get_folder_view_schema("System Design/Sub")
+                .unwrap()
+                .as_deref(),
+            Some(sub_schema)
+        );
+        assert_eq!(db.get_folder_view_schema("Architecture").unwrap(), None);
+        assert_eq!(db.get_folder_view_schema("Architecture/Sub").unwrap(), None);
+        assert_eq!(
+            db.get_folder_view_schema("Other").unwrap().as_deref(),
+            Some(other_schema)
+        );
+        assert_eq!(
+            db.get_folder_view_schema("Architecture Two")
+                .unwrap()
+                .as_deref(),
+            Some(similar_schema)
+        );
     }
 }
