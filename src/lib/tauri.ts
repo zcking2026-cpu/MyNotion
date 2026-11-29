@@ -112,6 +112,27 @@ export interface MoveReceipt {
   updated_files: WriteReceipt[];
 }
 
+export interface PageSubtreeMoveInput {
+  from_note_rel: string | null;
+  from_dir_rel: string | null;
+  to_note_rel: string | null;
+  to_dir_rel: string | null;
+  new_title: string | null;
+}
+
+export interface MovedNoteSummary {
+  from_rel: string;
+  to_rel: string;
+  receipt: WriteReceipt;
+}
+
+export interface PageSubtreeMoveReceipt {
+  moved_notes: MovedNoteSummary[];
+  updated_link_files: WriteReceipt[];
+  from_dir_rel: string | null;
+  to_dir_rel: string | null;
+}
+
 export interface RecentVault {
   vault_hash: string;
   root_path: string;
@@ -594,6 +615,37 @@ export async function applyMoveNote(plan: MovePlan): Promise<MoveReceipt> {
     };
   }
   return invoke<MoveReceipt>("apply_move_note", { plan });
+}
+
+/**
+ * Atomically move or rename a Notion page subtree (parent `.md` + companion directory +
+ * descendant pages), syncing frontmatter `title`, `assets/` links, `[[wikilinks]]`, and
+ * AppData `folder_views` keys.
+ */
+export async function movePageSubtree(
+  input: PageSubtreeMoveInput,
+): Promise<PageSubtreeMoveReceipt> {
+  if (!isTauriRuntime()) {
+    const moved_notes: MovedNoteSummary[] = [];
+    if (input.from_note_rel && input.to_note_rel) {
+      moved_notes.push({
+        from_rel: input.from_note_rel,
+        to_rel: input.to_note_rel,
+        receipt: {
+          rel_path: input.to_note_rel,
+          hash: fallbackHash(`${input.to_note_rel}:${input.new_title ?? ""}`),
+          mtime_ms: Date.now(),
+        },
+      });
+    }
+    return {
+      moved_notes,
+      updated_link_files: [],
+      from_dir_rel: input.from_dir_rel,
+      to_dir_rel: input.to_dir_rel,
+    };
+  }
+  return invoke<PageSubtreeMoveReceipt>("move_page_subtree", { input });
 }
 
 /**
@@ -1260,6 +1312,41 @@ export async function registerWindowCloseFlush(
     }
   });
   return unlisten;
+}
+
+export async function minimizeWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await getCurrentWindow().minimize();
+}
+
+export async function toggleMaximizeWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await getCurrentWindow().toggleMaximize();
+}
+
+export async function closeWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await getCurrentWindow().close();
+}
+
+export async function isWindowMaximized(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  return getCurrentWindow().isMaximized();
+}
+
+export async function startWindowDragging(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await getCurrentWindow().startDragging();
 }
 
 const SAFE_DATA_IMAGE_RE =

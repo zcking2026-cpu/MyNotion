@@ -6,6 +6,7 @@ import { useVaultStore } from "../vaultStore";
 
 function resetVaultStore() {
   useVaultStore.getState().resetStore?.();
+  useEditorStore.setState({ tabsEnabled: false });
   useEditorStore.getState().clearToast();
 }
 
@@ -236,6 +237,7 @@ describe("vaultStore auto-save and conflict protection", () => {
   });
 
   it("flushes dirty tabs on switch/close and syncs moved/link-updated tabs on renameOrMoveEntry", async () => {
+    useEditorStore.setState({ tabsEnabled: true });
     vi.spyOn(tauriApi, "openVault").mockResolvedValue({
       root_path: "D:/vault",
       vault_hash: "vh-5",
@@ -336,6 +338,7 @@ describe("vaultStore auto-save and conflict protection", () => {
   });
 
   it("test_deleted_on_disk_blocks_autosave_and_switch_flush_until_explicit_restore", async () => {
+    useEditorStore.setState({ tabsEnabled: true });
     vi.spyOn(tauriApi, "openVault").mockResolvedValue({
       root_path: "D:/vault",
       vault_hash: "vh-del",
@@ -526,6 +529,7 @@ describe("vaultStore auto-save and conflict protection", () => {
   });
 
   it("test_close_tab_preserves_dirty_buffer_on_write_failure_and_flushes_on_switch", async () => {
+    useEditorStore.setState({ tabsEnabled: true });
     vi.spyOn(tauriApi, "openVault").mockResolvedValue({
       root_path: "D:/vault",
       vault_hash: "vh-close",
@@ -590,6 +594,7 @@ describe("vaultStore auto-save and conflict protection", () => {
   });
 
   it("test_rename_flushes_all_dirty_tabs_before_plan_and_catches_errors", async () => {
+    useEditorStore.setState({ tabsEnabled: true });
     vi.spyOn(tauriApi, "openVault").mockResolvedValue({
       root_path: "D:/vault",
       vault_hash: "vh-mv",
@@ -646,6 +651,7 @@ describe("vaultStore auto-save and conflict protection", () => {
   });
 
   it("test_external_created_event_recovers_deleted_on_disk_dirty_and_clean_tabs", async () => {
+    useEditorStore.setState({ tabsEnabled: true });
     vi.spyOn(tauriApi, "openVault").mockResolvedValue({
       root_path: "D:/vault",
       vault_hash: "vh-recreate",
@@ -742,5 +748,463 @@ describe("vaultStore auto-save and conflict protection", () => {
     expect(updatedClean.conflict).toBeNull();
     expect(updatedClean.content).toBe("recreated clean disk content");
     expect(updatedClean.diskHash).toBe("h-c-new");
+  });
+
+  it("test_virtual_parent_tab_zero_write_on_open_and_lazy_materializes_on_edit", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-virt",
+      app_data_dir: "D:/appdata/vh-virt",
+    });
+    const listTreeSpy = vi
+      .spyOn(tauriApi, "listVaultTree")
+      .mockResolvedValue([
+        {
+          rel_path: "Docs",
+          name: "Docs",
+          is_dir: true,
+          mtime_ms: 1000,
+          children: [
+            {
+              rel_path: "Docs/Guide.md",
+              name: "Guide.md",
+              is_dir: false,
+              mtime_ms: 1000,
+              children: [],
+            },
+          ],
+        },
+      ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const writeSpy = vi
+      .spyOn(tauriApi, "writeNoteFile")
+      .mockResolvedValue({
+        rel_path: "Docs.md",
+        hash: "h-docs-1",
+        mtime_ms: 2000,
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+
+    // Clear any initial auto-opened note so we focus cleanly on virtual parent open
+    await act(async () => {
+      const existing = useVaultStore.getState().openTabs[0];
+      if (existing) {
+        await useVaultStore.getState().closeTab(existing.id);
+      }
+    });
+
+    const treeCallsBeforeOpen = listTreeSpy.mock.calls.length;
+
+    let virtualTab!: ReturnType<typeof useVaultStore.getState>["openTabs"][number];
+    await act(async () => {
+      virtualTab = await useVaultStore
+        .getState()
+        .openVirtualParentTab("Docs", "Docs");
+    });
+
+    expect(writeSpy).toHaveBeenCalledTimes(0);
+    expect(virtualTab.isVirtual).toBe(true);
+    expect(virtualTab.relPath).toBe("Docs.md");
+    expect(virtualTab.content).toBe("");
+    expect(virtualTab.isDirty).toBe(false);
+
+    // Closing clean virtual tab performs zero writes
+    await act(async () => {
+      const closed = await useVaultStore.getState().closeTab(virtualTab.id);
+      expect(closed).toBe(true);
+    });
+    expect(writeSpy).toHaveBeenCalledTimes(0);
+
+    // Reopen virtual parent tab, edit, and flushSave -> materializes Docs.md and clears isVirtual
+    await act(async () => {
+      virtualTab = await useVaultStore
+        .getState()
+        .openVirtualParentTab("Docs", "Docs");
+    });
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(virtualTab.id, "---\ntitle: Docs\n---\n\nOverview\n");
+    });
+    await act(async () => {
+      const ok = await useVaultStore.getState().flushSave(virtualTab.id);
+      expect(ok).toBe(true);
+    });
+
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(writeSpy).toHaveBeenCalledWith(
+      "Docs.md",
+      "---\ntitle: Docs\n---\n\nOverview\n",
+    );
+    const materialized = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === virtualTab.id)!;
+    expect(materialized.isVirtual).toBe(false);
+    expect(materialized.isDirty).toBe(false);
+    expect(listTreeSpy.mock.calls.length).toBeGreaterThan(treeCallsBeforeOpen);
+  });
+
+  it("test_single_page_mode_replaces_active_tab_and_protects_conflicted_tab", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-single",
+      app_data_dir: "D:/appdata/vh-single",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "a.md",
+        content: "content A",
+        hash: "h-a1",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "b.md",
+        content: "content B",
+        hash: "h-b1",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "c.md",
+        content: "content C",
+        hash: "h-c1",
+        mtime_ms: 1000,
+      });
+    const writeSpy = vi
+      .spyOn(tauriApi, "writeNoteFile")
+      .mockResolvedValue({ rel_path: "a.md", hash: "h-a2", mtime_ms: 1500 });
+
+    expect(useEditorStore.getState().tabsEnabled).toBe(false);
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("a.md");
+    });
+
+    const tabAId = useVaultStore.getState().activeTabId!;
+    act(() => {
+      useVaultStore.getState().markTabDirty(tabAId, "edited A");
+    });
+
+    // Opening B in single-page mode flushes dirty A then replaces A with B
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("b.md");
+    });
+
+    expect(writeSpy).toHaveBeenCalledWith("a.md", "edited A");
+    expect(useVaultStore.getState().openTabs).toHaveLength(1);
+    expect(useVaultStore.getState().openTabs[0].relPath).toBe("b.md");
+
+    // Mark B as conflicted; opening C must refuse replacement and show warning toast
+    const tabBId = useVaultStore.getState().activeTabId!;
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === tabBId
+            ? {
+                ...t,
+                isDirty: true,
+                content: "local B",
+                conflict: {
+                  diskContent: "disk B",
+                  diskHash: "h-b-disk",
+                  diskMtimeMs: 2000,
+                  detectedAt: 2000,
+                },
+              }
+            : t,
+        ),
+      }));
+    });
+
+    await act(async () => {
+      const opened = await useVaultStore.getState().openNoteTab("c.md");
+      expect(opened).toBeNull();
+    });
+
+    expect(useVaultStore.getState().openTabs).toHaveLength(1);
+    expect(useVaultStore.getState().openTabs[0].relPath).toBe("b.md");
+    expect(useVaultStore.getState().openTabs[0].content).toBe("local B");
+    expect(useEditorStore.getState().statusToast?.kind).toBe("warning");
+  });
+
+  it("test_collapseTabsToActive_flushes_clean_and_preserves_conflicted_background_tabs", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-collapse",
+      app_data_dir: "D:/appdata/vh-collapse",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    const getSettingSpy = vi
+      .spyOn(tauriApi, "getGlobalSetting")
+      .mockImplementation(async (key) => {
+        if (key === "ui.tabs_enabled") {
+          return "true";
+        }
+        if (key === "ui.theme") {
+          return "dark";
+        }
+        return null;
+      });
+    const setSettingSpy = vi
+      .spyOn(tauriApi, "setGlobalSetting")
+      .mockResolvedValue();
+
+    await act(async () => {
+      await useEditorStore.getState().hydrateUiSettings();
+    });
+    expect(getSettingSpy).toHaveBeenCalledWith("ui.tabs_enabled");
+    expect(useEditorStore.getState().tabsEnabled).toBe(true);
+    expect(useEditorStore.getState().theme).toBe("dark");
+
+    vi.spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "a.md",
+        content: "A",
+        hash: "h-a",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "b.md",
+        content: "B",
+        hash: "h-b",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "c.md",
+        content: "C",
+        hash: "h-c",
+        mtime_ms: 1000,
+      });
+    const writeSpy = vi
+      .spyOn(tauriApi, "writeNoteFile")
+      .mockResolvedValue({ rel_path: "b.md", hash: "h-b2", mtime_ms: 2000 });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("a.md");
+      await useVaultStore.getState().openNoteTab("b.md");
+      await useVaultStore.getState().openNoteTab("c.md");
+    });
+
+    const [tabA, tabB, tabC] = useVaultStore.getState().openTabs;
+    act(() => {
+      useVaultStore.setState({ activeTabId: tabA.id });
+      useVaultStore.getState().markTabDirty(tabB.id, "B edited");
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === tabC.id
+            ? {
+                ...t,
+                isDirty: true,
+                content: "C local",
+                conflict: {
+                  diskContent: "C disk",
+                  diskHash: "h-c-disk",
+                  diskMtimeMs: 3000,
+                  detectedAt: 3000,
+                },
+              }
+            : t,
+        ),
+      }));
+    });
+
+    let collapseRes!: { keptBlockedCount: number };
+    await act(async () => {
+      collapseRes = await useVaultStore.getState().collapseTabsToActive();
+      await useEditorStore.getState().setTabsEnabled(false);
+    });
+
+    expect(writeSpy).toHaveBeenCalledWith("b.md", "B edited");
+    expect(collapseRes).toEqual({ keptBlockedCount: 1 });
+    expect(setSettingSpy).toHaveBeenCalledWith("ui.tabs_enabled", "false");
+    expect(useEditorStore.getState().tabsEnabled).toBe(false);
+
+    const remainingPaths = useVaultStore
+      .getState()
+      .openTabs.map((t) => t.relPath);
+    expect(remainingPaths).toEqual(["a.md", "c.md"]);
+  });
+
+  it("test_moveOrRenamePageNode_and_deletePageNode_sync_tabs_and_favorites", async () => {
+    useEditorStore.setState({ tabsEnabled: true });
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-page",
+      app_data_dir: "D:/appdata/vh-page",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const setSettingSpy = vi
+      .spyOn(tauriApi, "setGlobalSetting")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "Architecture.md",
+        content: "---\ntitle: Architecture\n---\n\nParent body\n",
+        hash: "h-arch-1",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "Architecture/Storage & Sync.md",
+        content: "---\ntitle: Storage & Sync\n---\n\nChild body\n",
+        hash: "h-child-1",
+        mtime_ms: 1000,
+      });
+    const moveSubtreeSpy = vi
+      .spyOn(tauriApi, "movePageSubtree")
+      .mockResolvedValue({
+        moved_notes: [
+          {
+            from_rel: "Architecture.md",
+            to_rel: "System Design.md",
+            receipt: {
+              rel_path: "System Design.md",
+              hash: "h-arch-2",
+              mtime_ms: 2000,
+            },
+          },
+          {
+            from_rel: "Architecture/Storage & Sync.md",
+            to_rel: "System Design/Storage & Sync.md",
+            receipt: {
+              rel_path: "System Design/Storage & Sync.md",
+              hash: "h-child-2",
+              mtime_ms: 2000,
+            },
+          },
+        ],
+        updated_link_files: [],
+        from_dir_rel: "Architecture",
+        to_dir_rel: "System Design",
+      });
+    const deleteSpy = vi
+      .spyOn(tauriApi, "deleteVaultEntry")
+      .mockResolvedValue();
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Architecture.md");
+      await useVaultStore
+        .getState()
+        .openNoteTab("Architecture/Storage & Sync.md");
+      await useVaultStore.getState().toggleFavorite("Architecture.md");
+      await useVaultStore
+        .getState()
+        .toggleFavorite("Architecture/Storage & Sync.md");
+    });
+
+    act(() => {
+      useVaultStore.getState().setFolderViewMode("Architecture", "table");
+      useVaultStore.getState().setFolderViewMode("Architecture/Sub", "kanban");
+    });
+
+    const archNode = {
+      id: "Architecture",
+      slug: "Architecture",
+      title: "Architecture",
+      noteRelPath: "Architecture.md",
+      childDirRel: "Architecture",
+      hasCompanionDir: true,
+      children: [
+        {
+          id: "Architecture/Storage & Sync",
+          slug: "Storage & Sync",
+          title: "Storage & Sync",
+          noteRelPath: "Architecture/Storage & Sync.md",
+          childDirRel: "Architecture/Storage & Sync",
+          hasCompanionDir: false,
+          children: [],
+        },
+      ],
+    };
+
+    // Guard against reserved root assets/ and descendant cycles without calling IPC
+    await act(async () => {
+      const assetsRes = await useVaultStore
+        .getState()
+        .moveOrRenamePageNode(archNode, { targetParentDirRel: "Assets/sub" });
+      expect(assetsRes.moved).toBe(false);
+      expect(useEditorStore.getState().statusToast?.kind).toBe("error");
+
+      useEditorStore.getState().clearToast();
+      const cycleRes = await useVaultStore
+        .getState()
+        .moveOrRenamePageNode(archNode, {
+          targetParentDirRel: "Architecture/Storage & Sync",
+        });
+      expect(cycleRes.moved).toBe(false);
+      expect(useEditorStore.getState().statusToast?.kind).toBe("error");
+    });
+    expect(moveSubtreeSpy).toHaveBeenCalledTimes(0);
+
+    // Rename Architecture -> System Design
+    await act(async () => {
+      const res = await useVaultStore
+        .getState()
+        .moveOrRenamePageNode(archNode, { newTitle: "System Design" });
+      expect(res.moved).toBe(true);
+    });
+
+    expect(moveSubtreeSpy).toHaveBeenCalledWith({
+      from_note_rel: "Architecture.md",
+      from_dir_rel: "Architecture",
+      to_note_rel: "System Design.md",
+      to_dir_rel: "System Design",
+      new_title: "System Design",
+    });
+
+    const stateAfterMove = useVaultStore.getState();
+    expect(stateAfterMove.openTabs.map((t) => t.relPath)).toEqual([
+      "System Design.md",
+      "System Design/Storage & Sync.md",
+    ]);
+    expect(stateAfterMove.openTabs[0].title).toBe("System Design");
+    expect(stateAfterMove.favorites).toEqual([
+      "System Design.md",
+      "System Design/Storage & Sync.md",
+    ]);
+    expect(stateAfterMove.folderViewModes).toEqual({
+      "System Design": "table",
+      "System Design/Sub": "kanban",
+    });
+    expect(stateAfterMove.activeFolderView).toEqual({
+      folderRel: "System Design/Sub",
+      mode: "kanban",
+    });
+
+    // Deleting the renamed node with companion dir deletes BOTH .md and directory
+    const renamedNode = {
+      ...archNode,
+      id: "System Design",
+      slug: "System Design",
+      title: "System Design",
+      noteRelPath: "System Design.md",
+      childDirRel: "System Design",
+      hasCompanionDir: true,
+    };
+
+    await act(async () => {
+      await useVaultStore.getState().deletePageNode(renamedNode);
+    });
+
+    expect(deleteSpy).toHaveBeenCalledWith("System Design.md");
+    expect(deleteSpy).toHaveBeenCalledWith("System Design");
+    expect(useVaultStore.getState().openTabs).toHaveLength(0);
+    expect(useVaultStore.getState().favorites).toEqual([]);
+    expect(useVaultStore.getState().activeFolderView).toBeNull();
+    expect(setSettingSpy).toHaveBeenLastCalledWith(
+      "vault.vh-page.favorites",
+      "[]",
+    );
   });
 });

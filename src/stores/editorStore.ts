@@ -13,6 +13,7 @@ export interface StatusToast {
 
 export interface EditorUiState {
   theme: NotionTheme;
+  tabsEnabled: boolean;
   sidebarOpen: boolean;
   rightDrawerOpen: boolean;
   rightDrawerTab: RightDrawerTab;
@@ -21,9 +22,11 @@ export interface EditorUiState {
   headingsByTab: Record<string, TocHeading[]>;
   statusToast: StatusToast | null;
 
+  hydrateUiSettings: () => Promise<void>;
   hydrateTheme: () => Promise<void>;
   setTheme: (theme: NotionTheme) => Promise<void>;
   toggleTheme: () => Promise<void>;
+  setTabsEnabled: (enabled: boolean) => Promise<void>;
   setSidebarOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setRightDrawerOpen: (open: boolean) => void;
@@ -93,6 +96,7 @@ function applyThemeToDocument(theme: NotionTheme): void {
 
 export const useEditorStore = create<EditorUiState>((set, get) => ({
   theme: "light",
+  tabsEnabled: false,
   sidebarOpen: true,
   rightDrawerOpen: false,
   rightDrawerTab: "outline",
@@ -101,17 +105,29 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
   headingsByTab: {},
   statusToast: null,
 
-  hydrateTheme: async () => {
+  hydrateUiSettings: async () => {
     try {
-      const saved = await getGlobalSetting("ui.theme");
-      const next: NotionTheme = saved === "dark" ? "dark" : "light";
-      applyThemeToDocument(next);
-      if (get().theme !== next) {
-        set({ theme: next });
+      const [savedTheme, savedTabs] = await Promise.all([
+        getGlobalSetting("ui.theme"),
+        getGlobalSetting("ui.tabs_enabled"),
+      ]);
+      const nextTheme: NotionTheme = savedTheme === "dark" ? "dark" : "light";
+      const nextTabsEnabled = savedTabs === "true";
+      applyThemeToDocument(nextTheme);
+      const state = get();
+      if (
+        state.theme !== nextTheme ||
+        state.tabsEnabled !== nextTabsEnabled
+      ) {
+        set({ theme: nextTheme, tabsEnabled: nextTabsEnabled });
       }
     } catch {
       applyThemeToDocument("light");
     }
+  },
+
+  hydrateTheme: async () => {
+    await get().hydrateUiSettings();
   },
 
   setTheme: async (theme: NotionTheme) => {
@@ -127,6 +143,15 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
   toggleTheme: async () => {
     const next: NotionTheme = get().theme === "dark" ? "light" : "dark";
     await get().setTheme(next);
+  },
+
+  setTabsEnabled: async (enabled: boolean) => {
+    set({ tabsEnabled: enabled });
+    try {
+      await setGlobalSetting("ui.tabs_enabled", enabled ? "true" : "false");
+    } catch {
+      // Ignore persistence error outside Tauri
+    }
   },
 
   setSidebarOpen: (open: boolean) => set({ sidebarOpen: open }),
