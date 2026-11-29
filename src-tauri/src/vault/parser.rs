@@ -1,3 +1,4 @@
+use crate::vault::fs::VaultError;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -265,6 +266,593 @@ fn parse_yaml_frontmatter_to_json(fm_raw: &str) -> serde_json::Value {
         Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
         _ => serde_json::Value::Object(serde_json::Map::new()),
     }
+}
+
+struct FrontmatterSpans<'a> {
+    bom: &'a str,
+    eol: &'a str,
+    open_line: &'a str,
+    fm_inner: &'a str,
+    close_and_body: &'a str,
+}
+
+fn split_frontmatter_spans(raw: &str) -> Option<FrontmatterSpans<'_>> {
+    let bom_len = if raw.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let bom = &raw[..bom_len];
+    let input = &raw[bom_len..];
+
+    let first_nl = input.find('\n')?;
+    let first_line = &input[..first_nl];
+    if first_line.trim_end_matches('\r').trim_end() != "---" {
+        return None;
+    }
+
+    let eol = if first_line.ends_with('\r') {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let open_line = &input[..first_nl + 1];
+    let fm_start = first_nl + 1;
+    let mut pos = fm_start;
+
+    while pos < input.len() {
+        let (line_end, next_pos) = match input[pos..].find('\n') {
+            Some(rel) => (pos + rel, pos + rel + 1),
+            None => (input.len(), input.len()),
+        };
+        let line = &input[pos..line_end];
+        let trimmed = line.trim_end_matches('\r').trim_end();
+        if trimmed == "---" || trimmed == "..." {
+            return Some(FrontmatterSpans {
+                bom,
+                eol,
+                open_line,
+                fm_inner: &input[fm_start..pos],
+                close_and_body: &input[pos..],
+            });
+        }
+        if next_pos == pos {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    None
+}
+
+/// Non-destructively patch YAML Frontmatter on a Markdown note while preserving:
+/// - exact bytes of the note body after the closing `---` delimiter
+/// - unknown Frontmatter keys, key ordering, comments, and line endings (`\r\n` vs `\n`)
+/// - refuses destructive rewrites when existing YAML Frontmatter is malformed or non-mapping.
+pub fn patch_yaml_frontmatter(
+    raw: &str,
+    updates: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, VaultError> {
+    for key in updates.keys() {
+        if key.trim().is_empty() || key.contains(['\n', '\r', '\0']) {
+            return Err(VaultError::InvalidFrontmatter(format!(
+                "invalid frontmatter key: {key:?}"
+            )));
+        }
+    }
+
+    let Some(spans) = split_frontmatter_spans(raw) else {
+        let non_null: Vec<(&String, &serde_json::Value)> =
+            updates.iter().filter(|(_, v)| !v.is_null()).collect();
+        if non_null.is_empty() {
+            return Ok(raw.to_string());
+        }
+
+        let bom = if raw.starts_with('\u{feff}') {
+            "\u{feff}"
+        } else {
+            ""
+        };
+        let body = &raw[bom.len()..];
+        let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+
+        let mut yaml_entries = Vec::with_capacity(non_null.len());
+        for (k, v) in non_null {
+            yaml_entries.push(format_yaml_entry(k, v, eol)?);
+        }
+        let yaml_block = yaml_entries.join(eol);
+        let header = format!("{bom}---{eol}{yaml_block}{eol}---{eol}");
+
+        if body.is_empty() {
+            return Ok(header);
+        }
+        if body.starts_with("\r\n") || body.starts_with('\n') {
+            return Ok(format!("{header}{body}"));
+        }
+        return Ok(format!("{header}{eol}{body}"));
+    };
+
+    let fm_lf = spans.fm_inner.replace("\r\n", "\n");
+    let existing_map = parse_and_validate_yaml_mapping(&fm_lf)?;
+
+    if updates.is_empty() {
+        return Ok(raw.to_string());
+    }
+
+    let mut target_yml_updates: Vec<(&String, &serde_json::Value, serde_yml::Value)> =
+        Vec::with_capacity(updates.len());
+    let mut has_effective_change = false;
+
+    for (k, v) in updates {
+        let yml_v = json_to_yml(v)?;
+        if v.is_null() {
+            if existing_map.contains_key(k.as_str()) {
+                has_effective_change = true;
+            }
+        } else if existing_map.get(k.as_str()) != Some(&yml_v) {
+            has_effective_change = true;
+        }
+        target_yml_updates.push((k, v, yml_v));
+    }
+
+    if !has_effective_change {
+        return Ok(raw.to_string());
+    }
+
+    let patched_inner = if let Some(preserved) =
+        patch_fm_lines_preserving(&fm_lf, &existing_map, updates, &target_yml_updates, spans.eol)?
+    {
+        preserved
+    } else {
+        patch_fm_via_serde_yml(&existing_map, &target_yml_updates, spans.eol)?
+    };
+
+    Ok(format!(
+        "{}{}{}{}",
+        spans.bom, spans.open_line, patched_inner, spans.close_and_body
+    ))
+}
+
+fn parse_and_validate_yaml_mapping(fm_lf: &str) -> Result<serde_yml::Mapping, VaultError> {
+    if fm_lf.trim().is_empty() {
+        return Ok(serde_yml::Mapping::new());
+    }
+    let parsed: serde_yml::Value = serde_yml::from_str(fm_lf)
+        .map_err(|err| VaultError::InvalidFrontmatter(err.to_string()))?;
+    match parsed {
+        serde_yml::Value::Null => Ok(serde_yml::Mapping::new()),
+        serde_yml::Value::Mapping(map) => Ok(map),
+        _ => Err(VaultError::InvalidFrontmatter(
+            "YAML frontmatter must be a mapping".to_string(),
+        )),
+    }
+}
+
+fn json_to_yml(val: &serde_json::Value) -> Result<serde_yml::Value, VaultError> {
+    serde_yml::to_value(val).map_err(|err| VaultError::InvalidFrontmatter(err.to_string()))
+}
+
+fn is_yaml_reserved_word(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+    )
+}
+
+fn looks_like_yaml_number(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let trimmed = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("0x")
+        || trimmed.starts_with("0X")
+        || trimmed.starts_with("0o")
+        || trimmed.starts_with("0O")
+    {
+        return trimmed.len() > 2;
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    seen_digit
+}
+
+fn needs_yaml_quotes(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    if s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
+        return true;
+    }
+    if is_yaml_reserved_word(s) || looks_like_yaml_number(s) {
+        return true;
+    }
+    if matches!(
+        s.chars().next(),
+        Some(
+            '-' | '?' | ':' | ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>'
+                | '\'' | '"' | '%' | '@' | '`'
+        )
+    ) {
+        return true;
+    }
+    s.contains(": ") || s.ends_with(':') || s.contains(" #") || s.contains('"') || s.contains('?')
+}
+
+fn format_yaml_key(key: &str) -> String {
+    if !key.is_empty()
+        && !key.starts_with('-')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && !is_yaml_reserved_word(key)
+        && !looks_like_yaml_number(key)
+    {
+        key.to_string()
+    } else {
+        serde_json::to_string(key).unwrap_or_else(|_| format!("{key:?}"))
+    }
+}
+
+fn format_yaml_scalar(s: &str) -> String {
+    if needs_yaml_quotes(s) {
+        serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}"))
+    } else {
+        s.to_string()
+    }
+}
+
+fn is_simple_yaml_scalar_json(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+        serde_json::Value::String(s) => !s.contains('\n') && !s.contains('\r'),
+        _ => false,
+    }
+}
+
+fn format_yaml_entry(
+    key: &str,
+    val: &serde_json::Value,
+    eol: &str,
+) -> Result<String, VaultError> {
+    let ykey = format_yaml_key(key);
+    match val {
+        serde_json::Value::Null => Ok(format!("{ykey}: null")),
+        serde_json::Value::Bool(b) => Ok(format!("{ykey}: {b}")),
+        serde_json::Value::Number(n) => Ok(format!("{ykey}: {n}")),
+        serde_json::Value::String(s) => {
+            if s.contains('\n') || s.contains('\r') {
+                return serialize_single_entry_via_serde_yml(key, val, eol);
+            }
+            Ok(format!("{ykey}: {}", format_yaml_scalar(s)))
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                return Ok(format!("{ykey}: []"));
+            }
+            if arr.iter().all(is_simple_yaml_scalar_json) {
+                let mut out = format!("{ykey}:");
+                for item in arr {
+                    out.push_str(eol);
+                    out.push_str("  - ");
+                    match item {
+                        serde_json::Value::Null => out.push_str("null"),
+                        serde_json::Value::Bool(b) => out.push_str(&b.to_string()),
+                        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+                        serde_json::Value::String(s) => out.push_str(&format_yaml_scalar(s)),
+                        _ => unreachable!(),
+                    }
+                }
+                return Ok(out);
+            }
+            serialize_single_entry_via_serde_yml(key, val, eol)
+        }
+        serde_json::Value::Object(_) => serialize_single_entry_via_serde_yml(key, val, eol),
+    }
+}
+
+fn serialize_single_entry_via_serde_yml(
+    key: &str,
+    val: &serde_json::Value,
+    eol: &str,
+) -> Result<String, VaultError> {
+    let mut map = serde_yml::Mapping::new();
+    map.insert(key.to_string(), json_to_yml(val)?);
+    let dumped = serde_yml::to_string(&map)
+        .map_err(|err| VaultError::InvalidFrontmatter(err.to_string()))?;
+    let trimmed = dumped.trim_end_matches('\n');
+    Ok(if eol == "\r\n" {
+        trimmed.replace('\n', "\r\n")
+    } else {
+        trimmed.to_string()
+    })
+}
+
+enum FmSegment {
+    Trivia(Vec<String>),
+    Entry { key: String, lines: Vec<String> },
+}
+
+fn parse_top_level_yaml_key(line: &str) -> Option<String> {
+    if line.is_empty() {
+        return None;
+    }
+    let first = line.chars().next()?;
+    if matches!(
+        first,
+        ' ' | '\t' | '#' | '-' | '{' | '[' | '&' | '*' | '!' | '?' | '|' | '>' | ':'
+    ) {
+        return None;
+    }
+
+    if first == '"' {
+        let bytes = line.as_bytes();
+        let mut idx = 1usize;
+        let mut escaped = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let rest = line[idx + 1..].trim_start_matches([' ', '\t']);
+                if let Some(after_colon) = rest.strip_prefix(':') {
+                    if after_colon.is_empty() || after_colon.starts_with([' ', '\t']) {
+                        return serde_json::from_str::<String>(&line[..=idx]).ok();
+                    }
+                }
+                return None;
+            }
+            idx += 1;
+        }
+        return None;
+    }
+
+    if first == '\'' {
+        let mut idx = 1usize;
+        let mut unescaped = String::new();
+        while idx < line.len() {
+            let ch = line[idx..].chars().next()?;
+            idx += ch.len_utf8();
+            if ch == '\'' {
+                if line[idx..].starts_with('\'') {
+                    unescaped.push('\'');
+                    idx += 1;
+                } else {
+                    let rest = line[idx..].trim_start_matches([' ', '\t']);
+                    if let Some(after_colon) = rest.strip_prefix(':') {
+                        if after_colon.is_empty() || after_colon.starts_with([' ', '\t']) {
+                            return Some(unescaped);
+                        }
+                    }
+                    return None;
+                }
+            } else {
+                unescaped.push(ch);
+            }
+        }
+        return None;
+    }
+
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let next_is_sep = idx + 1 == bytes.len()
+                || bytes[idx + 1] == b' '
+                || bytes[idx + 1] == b'\t';
+            if next_is_sep {
+                let raw_key = line[..idx].trim_end_matches([' ', '\t']);
+                if raw_key.is_empty()
+                    || raw_key.contains(['#', '{', '}', '[', ']', '"', '\''])
+                {
+                    return None;
+                }
+                return Some(raw_key.to_string());
+            }
+        }
+    }
+
+    None
+}
+
+fn verify_patched_yaml_mapping(
+    candidate_lf: &str,
+    existing_map: &serde_yml::Mapping,
+    updates: &serde_json::Map<String, serde_json::Value>,
+    target_yml_updates: &[(&String, &serde_json::Value, serde_yml::Value)],
+) -> bool {
+    let Ok(new_map) = parse_and_validate_yaml_mapping(candidate_lf) else {
+        return false;
+    };
+
+    for (orig_k, orig_v) in existing_map {
+        if !updates.contains_key(orig_k.as_str()) && new_map.get(orig_k.as_str()) != Some(orig_v) {
+            return false;
+        }
+    }
+
+    for (k, raw_v, expected_yml) in target_yml_updates {
+        if raw_v.is_null() {
+            if new_map.contains_key(k.as_str()) {
+                return false;
+            }
+        } else if new_map.get(k.as_str()) != Some(expected_yml) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn patch_fm_lines_preserving(
+    fm_lf: &str,
+    existing_map: &serde_yml::Mapping,
+    updates: &serde_json::Map<String, serde_json::Value>,
+    target_yml_updates: &[(&String, &serde_json::Value, serde_yml::Value)],
+    eol: &str,
+) -> Result<Option<String>, VaultError> {
+    if fm_lf.trim_start().starts_with('{') {
+        return Ok(None);
+    }
+
+    let raw_lines: Vec<&str> = if fm_lf.is_empty() {
+        Vec::new()
+    } else if let Some(stripped) = fm_lf.strip_suffix('\n') {
+        stripped.split('\n').collect()
+    } else {
+        fm_lf.split('\n').collect()
+    };
+
+    let mut segments: Vec<FmSegment> = Vec::new();
+    let mut pending_trivia: Vec<String> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for line in raw_lines {
+        let trimmed = line.trim();
+        let is_blank_or_comment = trimmed.is_empty() || trimmed.starts_with('#');
+        if is_blank_or_comment {
+            pending_trivia.push(line.to_string());
+            continue;
+        }
+
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        let is_zero_indent_seq =
+            line == "-" || line.starts_with("- ") || line.starts_with("-\t");
+        if is_indented || is_zero_indent_seq {
+            let Some(FmSegment::Entry { lines, .. }) = segments.last_mut() else {
+                return Ok(None);
+            };
+            if !pending_trivia.is_empty() {
+                lines.append(&mut pending_trivia);
+            }
+            lines.push(line.to_string());
+            continue;
+        }
+
+        let Some(key) = parse_top_level_yaml_key(line) else {
+            return Ok(None);
+        };
+        if !seen_keys.insert(key.clone()) {
+            return Ok(None);
+        }
+        if !pending_trivia.is_empty() {
+            segments.push(FmSegment::Trivia(std::mem::take(&mut pending_trivia)));
+        }
+        segments.push(FmSegment::Entry {
+            key,
+            lines: vec![line.to_string()],
+        });
+    }
+
+    if !pending_trivia.is_empty() {
+        segments.push(FmSegment::Trivia(pending_trivia));
+    }
+
+    for (key, val, expected_yml) in target_yml_updates {
+        if val.is_null() {
+            segments.retain(|seg| !matches!(seg, FmSegment::Entry { key: k, .. } if k == *key));
+            continue;
+        }
+        if existing_map.get(key.as_str()) == Some(expected_yml) {
+            continue;
+        }
+
+        let formatted = format_yaml_entry(key, val, "\n")?;
+        let next_lines: Vec<String> = formatted.split('\n').map(ToString::to_string).collect();
+
+        if let Some(FmSegment::Entry { lines, .. }) = segments
+            .iter_mut()
+            .find(|seg| matches!(seg, FmSegment::Entry { key: k, .. } if k == *key))
+        {
+            *lines = next_lines;
+        } else {
+            let insert_pos = segments
+                .iter()
+                .rposition(|seg| matches!(seg, FmSegment::Entry { .. }))
+                .map_or(segments.len(), |idx| idx + 1);
+            segments.insert(
+                insert_pos,
+                FmSegment::Entry {
+                    key: (*key).clone(),
+                    lines: next_lines,
+                },
+            );
+        }
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for seg in segments {
+        match seg {
+            FmSegment::Trivia(mut lines) | FmSegment::Entry { mut lines, .. } => {
+                out_lines.append(&mut lines);
+            }
+        }
+    }
+
+    let candidate_lf = if out_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out_lines.join("\n"))
+    };
+
+    if !verify_patched_yaml_mapping(&candidate_lf, existing_map, updates, target_yml_updates) {
+        return Ok(None);
+    }
+
+    let out = if eol == "\r\n" {
+        candidate_lf.replace('\n', "\r\n")
+    } else {
+        candidate_lf
+    };
+    Ok(Some(out))
+}
+
+fn patch_fm_via_serde_yml(
+    existing_map: &serde_yml::Mapping,
+    target_yml_updates: &[(&String, &serde_json::Value, serde_yml::Value)],
+    eol: &str,
+) -> Result<String, VaultError> {
+    let mut map = existing_map.clone();
+    for (key, raw_val, yml_val) in target_yml_updates {
+        if raw_val.is_null() {
+            map.remove(key.as_str());
+        } else {
+            map.insert((*key).clone(), yml_val.clone());
+        }
+    }
+
+    if map.is_empty() {
+        return Ok(String::new());
+    }
+
+    let dumped = serde_yml::to_string(&map)
+        .map_err(|err| VaultError::InvalidFrontmatter(err.to_string()))?;
+    let normalized_lf = if dumped.ends_with('\n') {
+        dumped
+    } else {
+        format!("{dumped}\n")
+    };
+
+    Ok(if eol == "\r\n" {
+        normalized_lf.replace('\n', "\r\n")
+    } else {
+        normalized_lf
+    })
 }
 
 fn collect_frontmatter_tags(
@@ -635,5 +1223,101 @@ See [[target]] and [[dir/note|Alias]] for details. Also #backend inline tag.
         assert_eq!(meta.wikilinks[0].target, "folder/doc");
         assert_eq!(meta.wikilinks[0].section.as_deref(), Some("sec"));
         assert_eq!(meta.wikilinks[0].alias.as_deref(), Some("Label"));
+    }
+
+    #[test]
+    fn test_patch_note_frontmatter_preserves_body_and_unknown_keys() {
+        let original = concat!(
+            "---\n",
+            "title: Architecture Spec\n",
+            "author: dev\n",
+            "status: Todo\n",
+            "tags:\n",
+            "  - rust\n",
+            "  - tauri\n",
+            "---\n",
+            "\n",
+            "# Architecture Spec\n\n",
+            "```rust\n",
+            "fn main() {\n",
+            "    println!(\"status: should_not_change\");\n",
+            "}\n",
+            "```\n\n",
+            "Trailing paragraph with exact whitespace.  \n"
+        );
+        let original_after_close = original
+            .split_once("\n---\n")
+            .expect("has closing delimiter")
+            .1;
+
+        let mut updates = serde_json::Map::new();
+        updates.insert(
+            "status".to_string(),
+            serde_json::Value::String("In Progress".to_string()),
+        );
+
+        let patched = patch_yaml_frontmatter(original, &updates).expect("patch succeeds");
+        assert!(patched.contains("author: dev\n"));
+        assert!(patched.contains("status: In Progress\n") || patched.contains("status: \"In Progress\"\n"));
+
+        let title_pos = patched.find("title: Architecture Spec").unwrap();
+        let author_pos = patched.find("author: dev").unwrap();
+        let status_pos = patched.find("status:").unwrap();
+        let tags_pos = patched.find("tags:").unwrap();
+        assert!(title_pos < author_pos && author_pos < status_pos && status_pos < tags_pos);
+
+        let patched_after_close = patched
+            .split_once("\n---\n")
+            .expect("patched keeps closing delimiter")
+            .1;
+        assert_eq!(patched_after_close.as_bytes(), original_after_close.as_bytes());
+    }
+
+    #[test]
+    fn test_patch_yaml_frontmatter_refuses_malformed_and_preserves_crlf_and_comments() {
+        // Malformed YAML must fail without mutating anything
+        let malformed = "---\ntitle: [unclosed\nauthor: dev\n---\n\n# Body\n";
+        let mut updates = serde_json::Map::new();
+        updates.insert(
+            "status".to_string(),
+            serde_json::Value::String("Done".to_string()),
+        );
+        assert!(matches!(
+            patch_yaml_frontmatter(malformed, &updates),
+            Err(VaultError::InvalidFrontmatter(_))
+        ));
+
+        // Non-mapping frontmatter must fail
+        let scalar = "---\njust a string\n---\n\n# Body\n";
+        assert!(matches!(
+            patch_yaml_frontmatter(scalar, &updates),
+            Err(VaultError::InvalidFrontmatter(_))
+        ));
+
+        // CRLF + comments + flow array + deletion (null) + special char quoting
+        let crlf = "---\r\n# keep comment\r\nauthor: dev\r\ntags: [rust, tauri]\r\nstatus: Todo\r\nobsolete: yes\r\n---\r\n\r\nBody CRLF\r\n";
+        let mut crlf_updates = serde_json::Map::new();
+        crlf_updates.insert(
+            "status".to_string(),
+            serde_json::Value::String("Done".to_string()),
+        );
+        crlf_updates.insert(
+            "title".to_string(),
+            serde_json::Value::String("HTTP/2: Bench?".to_string()),
+        );
+        crlf_updates.insert("obsolete".to_string(), serde_json::Value::Null);
+
+        let patched_crlf = patch_yaml_frontmatter(crlf, &crlf_updates).unwrap();
+        assert!(!patched_crlf.contains("\n") || !patched_crlf.replace("\r\n", "").contains('\n'));
+        assert!(patched_crlf.contains("# keep comment\r\n"));
+        assert!(patched_crlf.contains("tags: [rust, tauri]\r\n"));
+        assert!(!patched_crlf.contains("obsolete"));
+        assert!(patched_crlf.contains("title: \"HTTP/2: Bench?\"\r\n"));
+        assert!(patched_crlf.ends_with("---\r\n\r\nBody CRLF\r\n"));
+
+        // Note without existing frontmatter gets clean frontmatter prepended
+        let plain = "# No Frontmatter\n\nBody text.\n";
+        let added = patch_yaml_frontmatter(plain, &updates).unwrap();
+        assert_eq!(added, "---\nstatus: Done\n---\n\n# No Frontmatter\n\nBody text.\n");
     }
 }

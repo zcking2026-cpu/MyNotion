@@ -25,6 +25,8 @@ pub enum VaultError {
     PathEscape(String),
     #[error("invalid vault path: {0}")]
     InvalidPath(String),
+    #[error("invalid YAML frontmatter: {0}")]
+    InvalidFrontmatter(String),
     #[error("entry not found: {0}")]
     NotFound(String),
     #[error("entry already exists: {0}")]

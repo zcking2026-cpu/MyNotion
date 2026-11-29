@@ -271,7 +271,13 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
             </button>
 
             {/* Folder View Switcher (Docs / Table / Kanban) */}
-            <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+            <div
+              className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
+                isFolderActive
+                  ? "opacity-100"
+                  : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+              }`}
+            >
               {VIEW_MODES.map(({ mode, label, Icon }) => (
                 <button
                   key={mode}

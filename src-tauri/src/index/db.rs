@@ -128,17 +128,62 @@ pub struct TaskItem {
     pub checked: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DatabaseFilter {
     pub field: String,
     pub op: String,
     pub value: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatabaseSort {
     pub field: String,
     pub direction: String,
+}
+
+fn default_option_color() -> String {
+    "gray".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectOptionSchema {
+    pub value: String,
+    #[serde(default = "default_option_color")]
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseColumnSchema {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub col_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SelectOptionSchema>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseViewSchema {
+    pub view: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_subfolders: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+    #[serde(default)]
+    pub columns: Vec<DatabaseColumnSchema>,
+    #[serde(default)]
+    pub filters: Vec<DatabaseFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<DatabaseSort>,
 }
 
 fn default_true() -> bool {

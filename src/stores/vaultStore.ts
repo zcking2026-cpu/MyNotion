@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { NoteSummary } from "../components/editor/types";
-import { parseFrontmatter } from "../lib/markdown";
+import { parseFrontmatter, patchFrontmatter } from "../lib/markdown";
 import { useEditorStore } from "./editorStore";
 import {
   applyMoveNote,
@@ -10,8 +10,11 @@ import {
   deleteVaultEntry as apiDeleteVaultEntry,
   getGlobalSetting,
   getRecentVaults,
+  isTauriRuntime,
   listVaultTree,
+  type NoteFileContent,
   openVault as apiOpenVault,
+  patchNoteFrontmatter as apiPatchNoteFrontmatter,
   planMoveNote,
   readNoteFile,
   type RecentVault,
@@ -20,6 +23,7 @@ import {
   type VaultInfo,
   type VaultTreeNode,
   type VaultWatchEvent,
+  type WriteReceipt,
   writeNoteFile,
 } from "../lib/tauri";
 
@@ -102,12 +106,15 @@ export interface VaultState {
   handleExternalFsEvent: (event: VaultWatchEvent) => Promise<void>;
 
   createNote: (dirRel: string, title: string, initialContent?: string) => Promise<OpenNoteTab>;
+  createDatabaseNote: (dirRel: string, title: string, initialContent: string) => Promise<NoteFileContent>;
+  patchNoteProperties: (relPath: string, updates: Record<string, unknown>) => Promise<WriteReceipt>;
   createFolder: (relPath: string) => Promise<string>;
   deleteEntry: (relPath: string) => Promise<void>;
   renameOrMoveEntry: (fromRel: string, toRel: string) => Promise<MoveEntryResult>;
   toggleFavorite: (relPath: string) => Promise<void>;
 
   setFolderViewMode: (folderRel: string, mode: FolderViewMode) => void;
+  syncFolderViewMode: (folderRel: string, mode: "table" | "kanban") => void;
   openFolderView: (folderRel: string, mode?: FolderViewMode) => void;
   closeFolderView: () => void;
 
@@ -359,6 +366,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           });
           return {
             openTabs: nextTabs,
+            lastFsSyncAt: now,
             notesCatalog: mergeNotesCatalog(
               state.tree,
               [],
@@ -1037,6 +1045,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           );
           return {
             openTabs: nextTabs,
+            lastFsSyncAt: Date.now(),
             notesCatalog: mergeNotesCatalog(
               state.tree,
               [],
@@ -1100,6 +1109,102 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
       return newTab;
+    },
+
+    createDatabaseNote: async (
+      dirRel: string,
+      title: string,
+      initialContent: string,
+    ) => {
+      const created = await apiCreateNoteFile(
+        normalizeVaultPath(dirRel),
+        title,
+        initialContent,
+      );
+      await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+      return created;
+    },
+
+    patchNoteProperties: async (
+      relPath: string,
+      updates: Record<string, unknown>,
+    ) => {
+      const normPath = normalizeVaultPath(relPath);
+      const receipt = await apiPatchNoteFrontmatter(normPath, updates);
+      const cleanRel = normalizeVaultPath(receipt.rel_path || normPath);
+
+      const tsUpdates: Record<string, unknown | undefined> = {};
+      for (const [k, v] of Object.entries(updates)) {
+        tsUpdates[k] = v === null ? undefined : v;
+      }
+
+      const openMatch = get().openTabs.find(
+        (t) => t.relPath.toLowerCase() === cleanRel.toLowerCase(),
+      );
+
+      let cleanDiskContent: string | null = null;
+      if (openMatch && !openMatch.isDirty && !openMatch.conflict && !openMatch.deletedOnDisk && isTauriRuntime()) {
+        try {
+          const fresh = await readNoteFile(cleanRel);
+          cleanDiskContent = fresh.content;
+        } catch {
+          cleanDiskContent = null;
+        }
+      }
+
+      set((state) => {
+        const nextTabs = state.openTabs.map((tab) => {
+          if (tab.relPath.toLowerCase() !== cleanRel.toLowerCase()) {
+            return tab;
+          }
+          if (!tab.isDirty && !tab.conflict && !tab.deletedOnDisk) {
+            const nextContent =
+              cleanDiskContent ?? patchFrontmatter(tab.content, tsUpdates);
+            const chrome = extractNoteChrome(tab.relPath, nextContent);
+            return {
+              ...tab,
+              title: chrome.title,
+              icon: chrome.icon,
+              cover: chrome.cover,
+              fullWidth: chrome.fullWidth,
+              content: nextContent,
+              savedContent: nextContent,
+              diskHash: receipt.hash,
+              diskMtimeMs: receipt.mtime_ms,
+              isDirty: false,
+            };
+          }
+          const nextContent = patchFrontmatter(tab.content, tsUpdates);
+          const nextSaved = patchFrontmatter(tab.savedContent, tsUpdates);
+          const chrome = extractNoteChrome(tab.relPath, nextContent);
+          return {
+            ...tab,
+            title: chrome.title,
+            icon: chrome.icon,
+            cover: chrome.cover,
+            fullWidth: chrome.fullWidth,
+            content: nextContent,
+            savedContent: nextSaved,
+            diskHash: receipt.hash,
+            diskMtimeMs: receipt.mtime_ms,
+          };
+        });
+
+        return {
+          openTabs: nextTabs,
+          notesCatalog: mergeNotesCatalog(
+            state.tree,
+            [],
+            nextTabs,
+            state.notesCatalog,
+          ),
+        };
+      });
+
+      if (get().vaultPath) {
+        await get().refreshNotesCatalog();
+      }
+      return receipt;
     },
 
     createFolder: async (relPath: string) => {
@@ -1331,6 +1436,20 @@ export const useVaultStore = create<VaultState>((set, get) => {
         },
         activeFolderView:
           mode === "documents" ? null : { folderRel: normFolder, mode },
+      }));
+    },
+
+    syncFolderViewMode: (folderRel: string, mode: "table" | "kanban") => {
+      const normFolder = normalizeVaultPath(folderRel);
+      set((state) => ({
+        folderViewModes: {
+          ...state.folderViewModes,
+          [normFolder]: mode,
+        },
+        activeFolderView:
+          state.activeFolderView && state.activeFolderView.folderRel === normFolder
+            ? { folderRel: normFolder, mode }
+            : state.activeFolderView,
       }));
     },
 

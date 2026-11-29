@@ -112,6 +112,83 @@ export interface BookmarkMetadata {
   fetched_offline_fallback: boolean;
 }
 
+export type DatabaseColumnType =
+  | "title"
+  | "text"
+  | "select"
+  | "multi_select"
+  | "date"
+  | "checkbox"
+  | "number";
+
+export type DatabaseOptionColor =
+  | "gray"
+  | "blue"
+  | "green"
+  | "amber"
+  | "red"
+  | "purple"
+  | "pink";
+
+export interface DatabaseSelectOption {
+  value: string;
+  color: DatabaseOptionColor;
+}
+
+export interface DatabaseColumnSchema {
+  key: string;
+  label: string;
+  type: DatabaseColumnType;
+  width?: number;
+  visible?: boolean;
+  options?: DatabaseSelectOption[];
+}
+
+export type DatabaseFilterOp =
+  | "eq"
+  | "neq"
+  | "contains"
+  | "is_empty"
+  | "is_not_empty";
+
+export interface DatabaseFilter {
+  field: string;
+  op: DatabaseFilterOp;
+  value?: unknown;
+}
+
+export interface DatabaseSort {
+  field: string;
+  direction: "asc" | "desc";
+}
+
+export interface DatabaseQuery {
+  source_folder: string;
+  include_subfolders: boolean;
+  filters: DatabaseFilter[];
+  sort: DatabaseSort | null;
+}
+
+export interface DatabaseRow {
+  rel_path: string;
+  title: string;
+  icon: string | null;
+  folder_rel: string;
+  tags: string[];
+  frontmatter: Record<string, unknown>;
+  mtime_ms: number;
+}
+
+export interface DatabaseViewSchema {
+  view: "table" | "kanban";
+  source?: string;
+  includeSubfolders?: boolean;
+  groupBy?: string;
+  columns: DatabaseColumnSchema[];
+  filters?: DatabaseFilter[];
+  sort?: DatabaseSort | null;
+}
+
 export type VaultWatchEvent =
   | { kind: "created"; rel_path: string; hash: string }
   | { kind: "modified"; rel_path: string; hash: string }
@@ -357,6 +434,60 @@ export async function setFoldState(relPath: string, collapsedIds: string[]): Pro
     return;
   }
   await invoke<void>("set_fold_state", { relPath, collapsedIds });
+}
+
+/**
+ * Non-destructively patch YAML Frontmatter properties on a note and re-index immediately.
+ */
+export async function patchNoteFrontmatter(
+  relPath: string,
+  updates: Record<string, unknown>,
+): Promise<WriteReceipt> {
+  if (!isTauriRuntime()) {
+    return {
+      rel_path: relPath,
+      hash: fallbackHash(`${relPath}:${JSON.stringify(updates)}`),
+      mtime_ms: Date.now(),
+    };
+  }
+  return invoke<WriteReceipt>("patch_note_frontmatter", { relPath, updates });
+}
+
+/**
+ * Query notes from AppData SQLite for folder-level or embedded Table/Kanban views.
+ */
+export async function queryDatabaseNotes(
+  query: DatabaseQuery,
+): Promise<DatabaseRow[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<DatabaseRow[]>("query_database_notes", { query });
+}
+
+/**
+ * Load a folder's persisted Database view schema from AppData SQLite.
+ */
+export async function getFolderViewSchema(
+  folderRel: string,
+): Promise<DatabaseViewSchema | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<DatabaseViewSchema | null>("get_folder_view_schema", { folderRel });
+}
+
+/**
+ * Persist a folder's Database view schema in AppData SQLite (`folder_views`).
+ */
+export async function saveFolderViewSchema(
+  folderRel: string,
+  schema: DatabaseViewSchema,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("save_folder_view_schema", { folderRel, schema });
 }
 
 export async function pickVaultFolder(options?: {

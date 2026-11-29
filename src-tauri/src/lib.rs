@@ -61,13 +61,14 @@ impl Default for AppState {
 pub mod commands {
     use crate::app_paths::{sha256_hex, AppPaths};
     use crate::index::{
-        BacklinkHit, RecentVault, SearchHit, SearchQuery, TaskFilter, TaskItem, VaultDb,
+        BacklinkHit, DatabaseQuery, DatabaseRow, DatabaseViewSchema, RecentVault, SearchHit,
+        SearchQuery, TaskFilter, TaskItem, VaultDb,
     };
     use crate::vault::{
         apply_move_plan, extract_note_meta, fetch_bookmark_metadata as fetch_bookmark_impl,
-        plan_move_or_rename, BookmarkError, BookmarkMetadata, MovePlan, MoveReceipt,
-        NoteFileContent, SavedAsset, SelfWriteTracker, VaultError, VaultFs, VaultTreeNode,
-        VaultWatchEvent, VaultWatcher, WriteReceipt,
+        patch_yaml_frontmatter, plan_move_or_rename, BookmarkError, BookmarkMetadata, MovePlan,
+        MoveReceipt, NoteFileContent, SavedAsset, SelfWriteTracker, VaultError, VaultFs,
+        VaultTreeNode, VaultWatchEvent, VaultWatcher, WriteReceipt,
     };
     use crate::{ActiveVault, AppState};
     use serde::Serialize;
@@ -309,6 +310,64 @@ pub mod commands {
         Ok(())
     }
 
+    /// Atomically patch YAML Frontmatter properties on a note without modifying body bytes
+    /// and immediately re-index the note in AppData SQLite.
+    #[tauri::command]
+    pub fn patch_note_frontmatter(
+        rel_path: String,
+        updates: serde_json::Map<String, serde_json::Value>,
+        state: State<'_, AppState>,
+    ) -> Result<WriteReceipt, VaultError> {
+        let (fs, db) = active_fs_and_db(&state)?;
+        patch_note_frontmatter_with_tracking_and_index(
+            &fs,
+            &db,
+            &state.self_writes,
+            &rel_path,
+            &updates,
+        )
+    }
+
+    /// Query indexed notes for folder-level or embedded Table/Kanban Database views.
+    #[tauri::command]
+    pub fn query_database_notes(
+        query: DatabaseQuery,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<DatabaseRow>, VaultError> {
+        Ok(active_db(&state)?.query_database_notes(query)?)
+    }
+
+    /// Read a folder's persisted Database view schema from AppData SQLite (`folder_views`).
+    #[tauri::command]
+    pub fn get_folder_view_schema(
+        folder_rel: String,
+        state: State<'_, AppState>,
+    ) -> Result<Option<DatabaseViewSchema>, VaultError> {
+        let raw = active_db(&state)?.get_folder_view_schema(&folder_rel)?;
+        match raw {
+            Some(json) => {
+                let parsed = serde_json::from_str::<DatabaseViewSchema>(&json)
+                    .map_err(|err| VaultError::Database(err.to_string()))?;
+                Ok(Some(parsed))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Persist a folder's Database view schema in AppData SQLite (`folder_views`).
+    #[tauri::command]
+    pub fn save_folder_view_schema(
+        folder_rel: String,
+        schema: DatabaseViewSchema,
+        state: State<'_, AppState>,
+    ) -> Result<(), String> {
+        let db = active_db(&state).map_err(|err| err.to_string())?;
+        let json = serde_json::to_string(&schema).map_err(|err| err.to_string())?;
+        db.save_folder_view_schema(&folder_rel, &json)
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
     fn active_fs(state: &AppState) -> Result<VaultFs, VaultError> {
         let guard = state
             .active_vault
@@ -419,6 +478,29 @@ pub mod commands {
         fs.write_note_atomic(rel_path, content)
     }
 
+    /// Patch YAML Frontmatter atomically with self-write tracking and immediate SQLite re-index.
+    pub fn patch_note_frontmatter_with_tracking_and_index(
+        fs: &VaultFs,
+        db: &VaultDb,
+        self_writes: &SelfWriteTracker,
+        rel_path: &str,
+        updates: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<WriteReceipt, VaultError> {
+        let note = fs.read_note(rel_path)?;
+        let patched = patch_yaml_frontmatter(&note.content, updates)?;
+        if patched == note.content {
+            return Ok(WriteReceipt {
+                rel_path: note.rel_path,
+                hash: note.hash,
+                mtime_ms: note.mtime_ms,
+            });
+        }
+        let receipt = write_note_with_tracking(fs, self_writes, &note.rel_path, &patched)?;
+        let meta = extract_note_meta(&receipt.rel_path, &patched);
+        db.index_note(&meta, &receipt.hash, receipt.mtime_ms)?;
+        Ok(receipt)
+    }
+
     /// Record all moved/updated self-write hashes before applying move plan, then update `VaultDb`.
     pub fn apply_move_with_tracking_and_index(
         fs: &VaultFs,
@@ -467,8 +549,9 @@ pub mod commands {
 pub use commands::{
     app_health, apply_move_note, create_folder, create_note_file, create_starter_vault,
     delete_vault_entry, extract_tasks, fetch_bookmark_metadata, get_backlinks, get_fold_state,
-    get_global_setting, get_recent_vaults, list_vault_tree, open_vault, plan_move_note,
-    read_note_file, save_vault_asset, search_notes, set_fold_state, set_global_setting,
+    get_folder_view_schema, get_global_setting, get_recent_vaults, list_vault_tree, open_vault,
+    patch_note_frontmatter, plan_move_note, query_database_notes, read_note_file,
+    save_folder_view_schema, save_vault_asset, search_notes, set_fold_state, set_global_setting,
     write_note_file, AppHealthInfo, VaultInfo,
 };
 
@@ -500,6 +583,10 @@ pub fn run() {
             commands::set_global_setting,
             commands::get_fold_state,
             commands::set_fold_state,
+            commands::patch_note_frontmatter,
+            commands::query_database_notes,
+            commands::get_folder_view_schema,
+            commands::save_folder_view_schema,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyNotion application");
@@ -588,5 +675,63 @@ mod tests {
         assert!(!has_sqlite_in_vault);
         assert!(app_dir.join("global").join("global.sqlite").is_file());
         assert!(vault_data_dir.join("index.sqlite").is_file());
+    }
+
+    #[test]
+    fn test_patch_note_frontmatter_tracks_self_write_and_updates_database_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let app_dir = tmp.path().join("appdata");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        let state = AppState::new(AppPaths::new(app_dir));
+        let fs = VaultFs::open(vault_dir).unwrap();
+        let vault_data_dir = state.app_paths.ensure_vault_dir(fs.root()).unwrap();
+        let db = VaultDb::open(&vault_data_dir.join("index.sqlite")).unwrap();
+
+        let initial = "---\ntitle: Sprint Task\nauthor: alice\nstatus: Todo\n---\n\n```ts\nconst status = \"unchanged\";\n```\n";
+        fs.write_note_atomic("work/task.md", initial).unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let mut updates = serde_json::Map::new();
+        updates.insert(
+            "status".to_string(),
+            serde_json::Value::String("Done".to_string()),
+        );
+        updates.insert(
+            "priority".to_string(),
+            serde_json::Value::String("High".to_string()),
+        );
+
+        let receipt = commands::patch_note_frontmatter_with_tracking_and_index(
+            &fs,
+            &db,
+            &state.self_writes,
+            "work/task.md",
+            &updates,
+        )
+        .unwrap();
+
+        assert!(state.self_writes.is_suppressed("work/task.md", &receipt.hash));
+
+        let rows = db
+            .query_database_notes(crate::index::DatabaseQuery {
+                source_folder: "work".to_string(),
+                include_subfolders: true,
+                filters: vec![crate::index::DatabaseFilter {
+                    field: "status".to_string(),
+                    op: "eq".to_string(),
+                    value: Some(serde_json::Value::String("Done".to_string())),
+                }],
+                sort: None,
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].frontmatter["author"], "alice");
+        assert_eq!(rows[0].frontmatter["status"], "Done");
+        assert_eq!(rows[0].frontmatter["priority"], "High");
+
+        let on_disk = fs.read_note("work/task.md").unwrap();
+        assert!(on_disk.content.ends_with("```ts\nconst status = \"unchanged\";\n```\n"));
     }
 }

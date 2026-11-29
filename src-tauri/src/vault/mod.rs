@@ -9,5 +9,8 @@ pub use fs::{
     NoteFileContent, SavedAsset, VaultError, VaultFs, VaultTreeNode, WriteReceipt,
 };
 pub use mover::{apply_move_plan, plan_move_or_rename, FilePatchPreview, MovePatchKind, MovePlan, MoveReceipt};
-pub use parser::{extract_note_meta, ParsedHeading, ParsedNoteMeta, ParsedTask, ParsedWikilink};
+pub use parser::{
+    extract_note_meta, patch_yaml_frontmatter, ParsedHeading, ParsedNoteMeta, ParsedTask,
+    ParsedWikilink,
+};
 pub use watcher::{SelfWriteTracker, VaultWatchEvent, VaultWatcher};

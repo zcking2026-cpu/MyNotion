@@ -1,12 +1,14 @@
 import {
   AlertCircle,
-  ArrowLeft,
   FilePlus,
   Search,
-  Table2,
   Trash2,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect } from "react";
+import {
+  EmbeddedDatabaseView,
+  FolderDatabaseView,
+} from "../database/DatabaseView";
 import { NotionEditor } from "../editor/NotionEditor";
 import { splitWikilinkTarget } from "../editor/extensions/WikilinkNode";
 import { resolveWikilinkNote } from "../editor/extensions/WikilinkNode";
@@ -65,7 +67,7 @@ export function WorkspaceLayout({
   );
   const restoreDeletedTab = useVaultStore((s) => s.restoreDeletedTab);
   const handleExternalFsEvent = useVaultStore((s) => s.handleExternalFsEvent);
-  const closeFolderView = useVaultStore((s) => s.closeFolderView);
+  const setFolderViewMode = useVaultStore((s) => s.setFolderViewMode);
 
   const sidebarOpen = useEditorStore((s) => s.sidebarOpen);
   const rightAiPanelOpen = useEditorStore((s) => s.rightAiPanelOpen);
@@ -243,7 +245,16 @@ export function WorkspaceLayout({
             onContentChange={(nextRaw) => markTabDirty(tab.id, nextRaw)}
             onOpenWikilink={(target) => handleOpenWikilink(target, pane)}
             onHeadingsChange={(headings) => setHeadingsForTab(tab.id, headings)}
-            renderDatabaseBlock={renderDatabaseBlock}
+            renderDatabaseBlock={
+              renderDatabaseBlock ??
+              ((configYaml, onChangeYaml) => (
+                <EmbeddedDatabaseView
+                  configYaml={configYaml}
+                  onChangeYaml={onChangeYaml}
+                  onOpenNote={(relPath) => void openNoteTab(relPath, { pane })}
+                />
+              ))
+            }
             onEditorReady={(editor) => registerTabEditor(tab.id, editor, pane)}
           />
         </div>
@@ -282,31 +293,18 @@ export function WorkspaceLayout({
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {activeFolderView && activeFolderView.mode !== "documents" ? (
-            <main className="flex min-w-0 flex-1 flex-col overflow-auto bg-[var(--mn-bg)]">
+            <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--mn-bg)]">
               {renderFolderDatabaseView ? (
                 renderFolderDatabaseView(activeFolderView.folderRel)
               ) : (
-                <div className="mx-auto flex max-w-2xl flex-col items-center justify-center px-6 py-16 text-center">
-                  <Table2 className="mb-3 h-10 w-10 text-[var(--mn-muted)]" />
-                  <h2 className="text-lg font-semibold">
-                    {activeFolderView.folderRel || "Vault Root"} ·{" "}
-                    {activeFolderView.mode === "kanban"
-                      ? "Kanban View"
-                      : "Table View"}
-                  </h2>
-                  <p className="mt-1 text-xs text-[var(--mn-muted)]">
-                    Database view slot ready for{" "}
-                    <code>{activeFolderView.folderRel || "."}</code>.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={closeFolderView}
-                    className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs hover:bg-[var(--mn-hover)]"
-                  >
-                    <ArrowLeft className="h-3.5 w-3.5" />
-                    <span>Back to Documents</span>
-                  </button>
-                </div>
+                <FolderDatabaseView
+                  folderRel={activeFolderView.folderRel}
+                  requestedMode={activeFolderView.mode}
+                  onOpenNote={(relPath) => void openNoteTab(relPath)}
+                  onBackToDocuments={() =>
+                    setFolderViewMode(activeFolderView.folderRel, "documents")
+                  }
+                />
               )}
             </main>
           ) : !primaryTab ? (

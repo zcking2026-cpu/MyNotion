@@ -1,0 +1,579 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as tauriApi from "../../../lib/tauri";
+import { useVaultStore } from "../../../stores/vaultStore";
+import { WorkspaceLayout } from "../../workspace/WorkspaceLayout";
+import { EmbeddedDatabaseView, FolderDatabaseView } from "../DatabaseView";
+import type { DatabaseViewSchema } from "../types";
+
+beforeAll(() => {
+  if (typeof globalThis.PointerEvent === "undefined") {
+    class MockPointerEvent extends MouseEvent {
+      pointerId: number;
+      pointerType: string;
+      isPrimary: boolean;
+      constructor(type: string, params: PointerEventInit = {}) {
+        super(type, { bubbles: true, cancelable: true, ...params });
+        this.pointerId = params.pointerId ?? 1;
+        this.pointerType = params.pointerType ?? "mouse";
+        this.isPrimary = params.isPrimary ?? true;
+      }
+    }
+    globalThis.PointerEvent = MockPointerEvent as unknown as typeof PointerEvent;
+  }
+});
+
+const SAMPLE_ROWS = [
+  {
+    rel_path: "work/alpha.md",
+    title: "Alpha Task",
+    icon: null,
+    folder_rel: "work",
+    tags: ["rust", "backend"],
+    frontmatter: {
+      title: "Alpha Task",
+      status: "Todo",
+      tags: ["rust", "backend"],
+    },
+    mtime_ms: 1000,
+  },
+  {
+    rel_path: "work/zeta.md",
+    title: "Zeta Design",
+    icon: null,
+    folder_rel: "work",
+    tags: ["ui"],
+    frontmatter: {
+      title: "Zeta Design",
+      status: "In Progress",
+      tags: ["ui"],
+    },
+    mtime_ms: 2000,
+  },
+  {
+    rel_path: "work/beta.md",
+    title: "Beta Sync",
+    icon: null,
+    folder_rel: "work",
+    tags: ["rust"],
+    frontmatter: {
+      title: "Beta Sync",
+      status: "Todo",
+      tags: ["rust"],
+    },
+    mtime_ms: 3000,
+  },
+];
+
+describe("DatabaseView Table and Kanban views", () => {
+  beforeEach(() => {
+    useVaultStore.getState().resetStore?.();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    useVaultStore.getState().resetStore?.();
+  });
+
+  it("test_adding_column_and_empty_kanban_lane_does_not_mutate_markdown_files", async () => {
+    const initialSchema: DatabaseViewSchema = {
+      view: "table",
+      groupBy: "status",
+      columns: [
+        { key: "title", label: "Title", type: "title" },
+        {
+          key: "status",
+          label: "Status",
+          type: "select",
+          options: [
+            { value: "Todo", color: "gray" },
+            { value: "In Progress", color: "blue" },
+            { value: "Done", color: "green" },
+          ],
+        },
+        { key: "tags", label: "Tags", type: "multi_select" },
+      ],
+      filters: [],
+      sort: null,
+    };
+
+    vi.spyOn(tauriApi, "getFolderViewSchema").mockResolvedValue(initialSchema);
+    const saveSchemaSpy = vi
+      .spyOn(tauriApi, "saveFolderViewSchema")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockResolvedValue(SAMPLE_ROWS);
+    const patchSpy = vi.spyOn(tauriApi, "patchNoteFrontmatter");
+
+    render(
+      <FolderDatabaseView
+        folderRel="work"
+        onOpenNote={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Alpha Task")).toBeTruthy();
+    });
+
+    // Add a new `priority` column in Table mode
+    fireEvent.click(screen.getByRole("button", { name: "Add column" }));
+    fireEvent.change(screen.getByLabelText("Column name"), {
+      target: { value: "priority" },
+    });
+    fireEvent.change(screen.getByLabelText("Column type"), {
+      target: { value: "select" },
+    });
+    await act(async () => {
+      fireEvent.submit(screen.getByLabelText("Column name").closest("form")!);
+    });
+
+    await waitFor(() => {
+      expect(saveSchemaSpy).toHaveBeenCalled();
+    });
+    const afterColSchema = saveSchemaSpy.mock.calls.at(-1)?.[1] as DatabaseViewSchema;
+    expect(afterColSchema.columns.some((c) => c.key === "priority")).toBe(true);
+    expect(patchSpy).toHaveBeenCalledTimes(0);
+
+    // Switch to Kanban mode and add an empty `Blocked` lane
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Kanban" }));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add lane" }));
+    fireEvent.change(screen.getByLabelText("Lane name"), {
+      target: { value: "Blocked" },
+    });
+    await act(async () => {
+      fireEvent.submit(screen.getByLabelText("Lane name").closest("form")!);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Blocked")).toBeTruthy();
+    });
+    const afterLaneSchema = saveSchemaSpy.mock.calls.at(-1)?.[1] as DatabaseViewSchema;
+    const statusCol = afterLaneSchema.columns.find((c) => c.key === "status");
+    expect(statusCol?.options?.some((opt) => opt.value === "Blocked")).toBe(true);
+    expect(patchSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("test_editing_table_cell_and_dragging_kanban_card_patches_only_target_note", async () => {
+    const schema: DatabaseViewSchema = {
+      view: "table",
+      groupBy: "status",
+      columns: [
+        { key: "title", label: "Title", type: "title" },
+        {
+          key: "status",
+          label: "Status",
+          type: "select",
+          options: [
+            { value: "Todo", color: "gray" },
+            { value: "In Progress", color: "blue" },
+            { value: "Done", color: "green" },
+          ],
+        },
+        { key: "priority", label: "Priority", type: "text" },
+      ],
+      filters: [],
+      sort: null,
+    };
+
+    let rowsState = SAMPLE_ROWS.map((r) => ({
+      ...r,
+      frontmatter: { ...r.frontmatter, priority: "Medium" },
+    }));
+
+    vi.spyOn(tauriApi, "getFolderViewSchema").mockResolvedValue(schema);
+    vi.spyOn(tauriApi, "saveFolderViewSchema").mockResolvedValue();
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockImplementation(async () => rowsState);
+    const patchSpy = vi
+      .spyOn(tauriApi, "patchNoteFrontmatter")
+      .mockImplementation(async (relPath, updates) => {
+        rowsState = rowsState.map((r) =>
+          r.rel_path === relPath
+            ? { ...r, frontmatter: { ...r.frontmatter, ...updates } }
+            : r,
+        );
+        return { rel_path: relPath, hash: "h-updated", mtime_ms: 5000 };
+      });
+
+    const { container } = render(
+      <FolderDatabaseView folderRel="work" onOpenNote={vi.fn()} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Alpha Task")).toBeTruthy();
+    });
+
+    // 1. Edit priority cell on Alpha Task only
+    const alphaPriorityInput = screen.getByLabelText("Priority for Alpha Task");
+    fireEvent.change(alphaPriorityInput, { target: { value: "Urgent" } });
+    await act(async () => {
+      fireEvent.blur(alphaPriorityInput);
+    });
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(patchSpy).toHaveBeenNthCalledWith(1, "work/alpha.md", {
+      priority: "Urgent",
+    });
+
+    // 2. Switch to Kanban and drag Beta Sync card into the Done lane
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Kanban" }));
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-lane-key="Done"]')).toBeTruthy();
+    });
+
+    // Provide deterministic geometry in jsdom so @dnd-kit pointer drag detects the Done lane
+    const laneEls = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-lane-key]"),
+    );
+    laneEls.forEach((el, idx) => {
+      const x = idx * 300;
+      el.getBoundingClientRect = () =>
+        ({
+          left: x,
+          top: 0,
+          right: x + 260,
+          bottom: 500,
+          width: 260,
+          height: 500,
+          x,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+    });
+    const betaCard = container.querySelector<HTMLElement>(
+      '[data-card-rel="work/beta.md"]',
+    )!;
+    betaCard.getBoundingClientRect = () =>
+      ({
+        left: 10,
+        top: 60,
+        right: 250,
+        bottom: 140,
+        width: 240,
+        height: 80,
+        x: 10,
+        y: 60,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const doneLane = container.querySelector<HTMLElement>(
+      '[data-lane-key="Done"]',
+    )!;
+    const doneCenterX = doneLane.getBoundingClientRect().left + 100;
+
+    await act(async () => {
+      fireEvent.pointerDown(betaCard, {
+        button: 0,
+        isPrimary: true,
+        clientX: 40,
+        clientY: 80,
+        pointerId: 1,
+      });
+    });
+    await act(async () => {
+      // First move > 5px activates PointerSensor distance constraint
+      fireEvent.pointerMove(document, {
+        isPrimary: true,
+        clientX: 60,
+        clientY: 80,
+        pointerId: 1,
+      });
+    });
+    await act(async () => {
+      // Second move positions dragged card over the Done lane
+      fireEvent.pointerMove(document, {
+        isPrimary: true,
+        clientX: doneCenterX,
+        clientY: 120,
+        pointerId: 1,
+      });
+    });
+    await act(async () => {
+      fireEvent.pointerUp(document, {
+        button: 0,
+        isPrimary: true,
+        clientX: doneCenterX,
+        clientY: 120,
+        pointerId: 1,
+      });
+    });
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(patchSpy).toHaveBeenNthCalledWith(2, "work/beta.md", {
+      status: "Done",
+    });
+  });
+
+  it("test_filter_and_sort_narrow_displayed_rows", async () => {
+    const schema: DatabaseViewSchema = {
+      view: "table",
+      groupBy: "status",
+      columns: [
+        { key: "title", label: "Title", type: "title" },
+        { key: "status", label: "Status", type: "select" },
+        { key: "tags", label: "Tags", type: "multi_select" },
+      ],
+      filters: [],
+      sort: null,
+    };
+
+    vi.spyOn(tauriApi, "getFolderViewSchema").mockResolvedValue(schema);
+    vi.spyOn(tauriApi, "saveFolderViewSchema").mockResolvedValue();
+    const querySpy = vi
+      .spyOn(tauriApi, "queryDatabaseNotes")
+      .mockImplementation(async (q) => {
+        let out = [...SAMPLE_ROWS];
+        for (const f of q.filters) {
+          if (f.field === "tags" && f.op === "eq" && typeof f.value === "string") {
+            const needle = f.value.toLowerCase();
+            out = out.filter((r) =>
+              r.tags.some((t) => t.toLowerCase() === needle),
+            );
+          }
+        }
+        if (q.sort?.field === "title") {
+          const dir = q.sort.direction === "desc" ? -1 : 1;
+          out.sort((a, b) => a.title.localeCompare(b.title) * dir);
+        }
+        return out;
+      });
+
+    const { container } = render(
+      <FolderDatabaseView folderRel="work" onOpenNote={vi.fn()} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Zeta Design")).toBeTruthy();
+    });
+
+    // Apply tag == "rust" filter
+    fireEvent.click(screen.getByRole("button", { name: "Add filter" }));
+    fireEvent.change(screen.getByLabelText("Filter field"), {
+      target: { value: "tags" },
+    });
+    fireEvent.change(screen.getByLabelText("Filter operator"), {
+      target: { value: "eq" },
+    });
+    fireEvent.change(screen.getByLabelText("Filter value"), {
+      target: { value: "rust" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Apply filter" }));
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("Zeta Design")).toBeNull();
+    });
+    expect(screen.getByText("Alpha Task")).toBeTruthy();
+    expect(screen.getByText("Beta Sync")).toBeTruthy();
+
+    // Sort by title descending -> Beta Sync before Alpha Task
+    fireEvent.change(screen.getByLabelText("Sort field"), {
+      target: { value: "title" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Sort direction" }));
+    });
+
+    await waitFor(() => {
+      const rows = Array.from(
+        container.querySelectorAll<HTMLElement>("[data-row-rel]"),
+      ).map((el) => el.getAttribute("data-row-rel"));
+      expect(rows).toEqual(["work/beta.md", "work/alpha.md"]);
+    });
+
+    expect(querySpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        source_folder: "work",
+        filters: [{ field: "tags", op: "eq", value: "rust" }],
+        sort: { field: "title", direction: "desc" },
+      }),
+    );
+  });
+
+  it("test_new_card_in_kanban_lane_creates_note_with_prefilled_property_and_syncs_open_tab", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-db",
+      app_data_dir: "D:/appdata/vh-db",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      {
+        rel_path: "work",
+        name: "work",
+        is_dir: true,
+        mtime_ms: 1000,
+        children: [
+          {
+            rel_path: "work/alpha.md",
+            name: "alpha.md",
+            is_dir: false,
+            mtime_ms: 1000,
+            children: [],
+          },
+        ],
+      },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "work/alpha.md",
+      content: "---\ntitle: Alpha Task\nstatus: Todo\n---\n\nOriginal body\n",
+      hash: "h-a1",
+      mtime_ms: 1000,
+    });
+    vi.spyOn(tauriApi, "getFolderViewSchema").mockResolvedValue({
+      view: "kanban",
+      groupBy: "status",
+      columns: [
+        { key: "title", label: "Title", type: "title" },
+        {
+          key: "status",
+          label: "Status",
+          type: "select",
+          options: [
+            { value: "Todo", color: "gray" },
+            { value: "Blocked", color: "red" },
+          ],
+        },
+        { key: "done", label: "Done", type: "checkbox" },
+      ],
+      filters: [],
+      sort: null,
+    });
+    vi.spyOn(tauriApi, "saveFolderViewSchema").mockResolvedValue();
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockResolvedValue([
+      {
+        rel_path: "work/alpha.md",
+        title: "Alpha Task",
+        icon: null,
+        folder_rel: "work",
+        tags: [],
+        frontmatter: { title: "Alpha Task", status: "Todo", done: false },
+        mtime_ms: 1000,
+      },
+    ]);
+
+    const createNoteSpy = vi
+      .spyOn(tauriApi, "createNoteFile")
+      .mockResolvedValue({
+        rel_path: "work/Fix CI.md",
+        content: "---\ntitle: Fix CI\nstatus: Blocked\n---\n\n",
+        hash: "h-ci",
+        mtime_ms: 2000,
+      });
+    const patchSpy = vi
+      .spyOn(tauriApi, "patchNoteFrontmatter")
+      .mockResolvedValue({
+        rel_path: "work/alpha.md",
+        hash: "h-a2",
+        mtime_ms: 3000,
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+
+    // Make open tab dirty with unsaved body edit before patching via DatabaseView
+    const openTab = useVaultStore.getState().openTabs[0];
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(
+          openTab.id,
+          "---\ntitle: Alpha Task\nstatus: Todo\n---\n\nUnsaved body edit\n",
+        );
+    });
+
+    // Patch frontmatter via vaultStore.patchNoteProperties -> preserves dirty body edit!
+    await act(async () => {
+      await useVaultStore
+        .getState()
+        .patchNoteProperties("work/alpha.md", { status: "Blocked" });
+    });
+
+    expect(patchSpy).toHaveBeenCalledWith("work/alpha.md", { status: "Blocked" });
+    const syncedTab = useVaultStore.getState().openTabs[0];
+    expect(syncedTab.isDirty).toBe(true);
+    expect(syncedTab.content).toContain("status: Blocked");
+    expect(syncedTab.content).toContain("Unsaved body edit");
+
+    // Switch folder "work" to Kanban in Sidebar via WorkspaceLayout
+    render(<WorkspaceLayout />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "work Kanban view" }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "New card in Blocked" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "New card in Blocked" }));
+    fireEvent.change(screen.getByLabelText("New card title in Blocked"), {
+      target: { value: "Fix CI" },
+    });
+    await act(async () => {
+      fireEvent.submit(
+        screen.getByLabelText("New card title in Blocked").closest("form")!,
+      );
+    });
+
+    await waitFor(() => {
+      expect(createNoteSpy).toHaveBeenCalledWith(
+        "work",
+        "Fix CI",
+        expect.stringContaining("status: Blocked"),
+      );
+    });
+    // Creating a card in Kanban keeps the user inside the Kanban view
+    expect(useVaultStore.getState().activeFolderView?.folderRel).toBe("work");
+  });
+
+  it("test_embedded_database_block_parses_yaml_and_updates_yaml_without_patching_notes", async () => {
+    const initialYaml = [
+      'source: "."',
+      "view: table",
+      "groupBy: status",
+      "columns:",
+      "  - title",
+      "  - status",
+      "  - tags",
+    ].join("\n");
+
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockResolvedValue(SAMPLE_ROWS);
+    const patchSpy = vi.spyOn(tauriApi, "patchNoteFrontmatter");
+    const onChangeYaml = vi.fn();
+
+    render(
+      <EmbeddedDatabaseView
+        configYaml={initialYaml}
+        onChangeYaml={onChangeYaml}
+        onOpenNote={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Alpha Task")).toBeTruthy();
+    });
+
+    // Switch embedded block from Table to Kanban -> updates block YAML only, 0 note patches
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Kanban" }));
+    });
+
+    expect(onChangeYaml).toHaveBeenCalledTimes(1);
+    const updatedYaml = onChangeYaml.mock.calls[0]?.[0] as string;
+    expect(updatedYaml).toContain("view: kanban");
+    expect(updatedYaml).toContain('source: "."');
+    expect(patchSpy).toHaveBeenCalledTimes(0);
+  });
+});
