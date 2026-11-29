@@ -1,0 +1,22 @@
+[package]
+name = "mynotion"
+version = "0.1.0"
+description = "MyNotion - Local Notion-style Markdown workspace with AI Agent and MCP"
+authors = ["MyNotion"]
+edition = "2021"
+
+[lib]
+name = "mynotion_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+tauri = { version = "2.13", features = [] }
+tauri-plugin-dialog = { version = "2.8", default-features = false, features = ["xdg-portal"] }
+tauri-plugin-opener = "2.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
