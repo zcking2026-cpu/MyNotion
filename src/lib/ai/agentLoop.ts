@@ -571,9 +571,30 @@ async function executeToolInvocation(options: {
 
   try {
     if (vaultDef) {
-      if (prepareAffectedPathsBeforeTool && candidatePaths.length > 0) {
+      let effectivePaths = candidatePaths;
+      let resolvedDiffs = fallbackDiffs;
+
+      if (
+        rec.name === "move_or_rename_note" &&
+        (!fallbackDiffs || fallbackDiffs.length === 0)
+      ) {
+        if (prepareAffectedPathsBeforeTool && effectivePaths.length > 0) {
+          const prePrep = await prepareAffectedPathsBeforeTool(
+            effectivePaths,
+            true,
+          );
+          if (!prePrep.ok) {
+            throw new Error(prePrep.error ?? blockedMessage);
+          }
+        }
+        const preview = await executeVaultToolFn(rec.name, args, true);
+        effectivePaths = extractCandidatePathsFromTool(rec.name, args, preview);
+        resolvedDiffs = preview.diffs;
+      }
+
+      if (prepareAffectedPathsBeforeTool && effectivePaths.length > 0) {
         const prep = await prepareAffectedPathsBeforeTool(
-          candidatePaths,
+          effectivePaths,
           vaultDef.mutating,
         );
         if (!prep.ok) {
@@ -585,7 +606,7 @@ async function executeToolInvocation(options: {
       rec.isError = false;
       rec.summary = res.summary;
       rec.diffs =
-        res.diffs.length > 0 ? res.diffs : (fallbackDiffs ?? res.diffs);
+        res.diffs.length > 0 ? res.diffs : (resolvedDiffs ?? res.diffs);
       rec.affectedPaths = res.affected_paths;
       rec.snapshotId = res.snapshot_id;
       rec.resultText = serializeVaultToolOutput(res);
@@ -1156,6 +1177,11 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
           ...assistantMsg,
           toolCalls: records.map((t) => ({ ...t })),
         });
+        for (const rec of records) {
+          if (rec.resultText !== undefined) {
+            await onToolResult?.(assistantMsg, { ...rec });
+          }
+        }
         onStatusChange?.("idle");
         return {
           status: "aborted",

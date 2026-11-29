@@ -618,8 +618,9 @@ export function AgentPanel({
                         />
                         <button
                           type="submit"
+                          disabled={isBusy}
                           aria-label="Save session title"
-                          className="rounded p-0.5 text-emerald-600 hover:bg-emerald-500/10"
+                          className="rounded p-0.5 text-emerald-600 hover:bg-emerald-500/10 disabled:opacity-45"
                         >
                           <Check className="h-3 w-3" />
                         </button>
@@ -628,30 +629,33 @@ export function AgentPanel({
                       <>
                         <button
                           type="button"
+                          disabled={isBusy}
                           onClick={() => {
                             void selectSession(sess.id);
                             setHistoryOpen(false);
                           }}
-                          className="min-w-0 flex-1 truncate text-left text-[11px]"
+                          className="min-w-0 flex-1 truncate text-left text-[11px] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           {sess.title}
                         </button>
                         <button
                           type="button"
+                          disabled={isBusy}
                           onClick={() => {
                             setRenamingSessionId(sess.id);
                             setRenameDraft(sess.title);
                           }}
                           aria-label={`Rename ${sess.title}`}
-                          className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-surface)] hover:text-[var(--mn-text)]"
+                          className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-surface)] hover:text-[var(--mn-text)] disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           <Pencil className="h-3 w-3" />
                         </button>
                         <button
                           type="button"
+                          disabled={isBusy}
                           onClick={() => void deleteSession(sess.id)}
                           aria-label={`Delete ${sess.title}`}
-                          className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-red-500/10 hover:text-red-600"
+                          className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-red-500/10 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>

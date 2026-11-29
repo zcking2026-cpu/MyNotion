@@ -783,4 +783,474 @@ describe("AgentPanel, ContextPicker, ToolApprovalCard & Chat Persistence", () =>
     expect(onReject).toHaveBeenCalledTimes(1);
     expect(onApprove).not.toHaveBeenCalled();
   });
+
+  it("protects dirty/conflicted tabs on undoToolSnapshot, reloads create_note overwrite reverts, and never clobbers buffers in syncAfterAiMutation", async () => {
+    vi.spyOn(tauriApi, "chatUpdateMessage").mockImplementation(async (id, json) => ({
+      id,
+      session_id: "sess-undo",
+      seq: 1,
+      role: "assistant",
+      content_json: json,
+      created_at: Date.now(),
+    }));
+
+    // 1. Conflicted tab blocks undoToolSnapshot BEFORE calling revertAiSnapshot
+    const revertSpy = vi.spyOn(tauriApi, "revertAiSnapshot").mockResolvedValue(["notes/a.md"]);
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      openTabs: [
+        {
+          id: "tab-a",
+          relPath: "notes/a.md",
+          title: "A",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "local edit",
+          savedContent: "saved",
+          diskHash: "h-saved",
+          diskMtimeMs: 1000,
+          isDirty: true,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: {
+            diskContent: "disk newer",
+            diskHash: "h-disk",
+            diskMtimeMs: 2000,
+            detectedAt: 2000,
+          },
+          deletedOnDisk: false,
+        },
+      ],
+    });
+
+    useAiStore.setState({
+      activeVaultKey: "hash-a",
+      activeSessionId: "sess-undo",
+      messagesBySession: {
+        "sess-undo": [
+          {
+            id: "msg-undo-1",
+            sessionId: "sess-undo",
+            seq: 1,
+            role: "assistant",
+            text: "",
+            createdAt: 1000,
+            toolCalls: [
+              {
+                id: "tc-undo-1",
+                name: "edit_note",
+                source: "vault",
+                args: { rel_path: "notes/a.md" },
+                rawArguments: '{"rel_path":"notes/a.md"}',
+                mutating: true,
+                status: "applied",
+                snapshotId: "snap-1",
+                affectedPaths: ["notes/a.md"],
+                diffs: [
+                  {
+                    rel_path: "notes/a.md",
+                    previous_rel_path: null,
+                    kind: "edit",
+                    unified_diff: "--- a/notes/a.md\n+++ b/notes/a.md\n@@ -1 +1 @@\n-old\n+new\n",
+                    additions: 1,
+                    deletions: 1,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await expect(
+      useAiStore
+        .getState()
+        .undoToolSnapshot("sess-undo", "msg-undo-1", "tc-undo-1", "snap-1"),
+    ).rejects.toThrow(/conflict/i);
+    expect(revertSpy).not.toHaveBeenCalled();
+
+    // 2. Dirty (non-conflicted) tab flushes cleanly before revertAiSnapshot and reloads reverted content (no stale autosave overwrite)
+    vi.useFakeTimers();
+    const writeSpy = vi.spyOn(tauriApi, "writeNoteFile").mockResolvedValue({
+      rel_path: "notes/a.md",
+      hash: "h-flushed",
+      mtime_ms: 2500,
+    });
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "notes/a.md",
+      content: "reverted original content",
+      hash: "h-orig",
+      mtime_ms: 3000,
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+
+    useVaultStore.setState({
+      openTabs: [
+        {
+          id: "tab-a",
+          relPath: "notes/a.md",
+          title: "A",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "saved",
+          savedContent: "saved",
+          diskHash: "h-saved",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+    });
+
+    // Trigger markTabDirty so an 800ms autosave timer is scheduled
+    useVaultStore.getState().markTabDirty("tab-a", "user typed after ai");
+    expect(useVaultStore.getState().openTabs[0]?.isDirty).toBe(true);
+
+    await useAiStore
+      .getState()
+      .undoToolSnapshot("sess-undo", "msg-undo-1", "tc-undo-1", "snap-1");
+
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(revertSpy).toHaveBeenCalledWith("snap-1");
+    expect(useVaultStore.getState().openTabs[0]?.isDirty).toBe(false);
+    expect(useVaultStore.getState().openTabs[0]?.content).toBe(
+      "reverted original content",
+    );
+
+    // Advance past 800ms autosave window — autosave MUST NOT fire and overwrite reverted disk
+    await act(async () => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+
+    // 3. Reverting create_note with overwrite: true (diff kind: "edit") reloads open tab instead of closing it
+    revertSpy.mockResolvedValueOnce(["notes/overwritten.md"]);
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValueOnce({
+      rel_path: "notes/overwritten.md",
+      content: "original pre-overwrite content",
+      hash: "h-pre-ow",
+      mtime_ms: 4000,
+    });
+
+    useVaultStore.setState({
+      openTabs: [
+        {
+          id: "tab-ow",
+          relPath: "notes/overwritten.md",
+          title: "Overwritten",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "new overwritten content",
+          savedContent: "new overwritten content",
+          diskHash: "h-ow",
+          diskMtimeMs: 3500,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-ow",
+    });
+
+    useAiStore.setState({
+      messagesBySession: {
+        "sess-undo": [
+          {
+            id: "msg-ow",
+            sessionId: "sess-undo",
+            seq: 2,
+            role: "assistant",
+            text: "",
+            createdAt: 2000,
+            toolCalls: [
+              {
+                id: "tc-ow",
+                name: "create_note",
+                source: "vault",
+                args: { rel_path: "notes/overwritten.md", overwrite: true },
+                rawArguments: '{"rel_path":"notes/overwritten.md","overwrite":true}',
+                mutating: true,
+                status: "applied",
+                snapshotId: "snap-ow",
+                affectedPaths: ["notes/overwritten.md"],
+                diffs: [
+                  {
+                    rel_path: "notes/overwritten.md",
+                    previous_rel_path: null,
+                    kind: "edit",
+                    unified_diff: "--- a/notes/overwritten.md\n+++ b/notes/overwritten.md\n",
+                    additions: 1,
+                    deletions: 1,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    await useAiStore
+      .getState()
+      .undoToolSnapshot("sess-undo", "msg-ow", "tc-ow", "snap-ow");
+
+    expect(useVaultStore.getState().openTabs).toHaveLength(1);
+    expect(useVaultStore.getState().openTabs[0]?.content).toBe(
+      "original pre-overwrite content",
+    );
+
+    // 4. syncAfterAiMutation movedFromTo never clobbers dirty user buffer or existing conflict
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValueOnce({
+      rel_path: "old-place.md",
+      content: "disk content at old-place",
+      hash: "h-old-place",
+      mtime_ms: 5000,
+    });
+    useVaultStore.setState({
+      openTabs: [
+        {
+          id: "tab-dirty-move",
+          relPath: "new-place.md",
+          title: "Moved",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "unsaved user edits",
+          savedContent: "disk content",
+          diskHash: "h-new-place",
+          diskMtimeMs: 4500,
+          isDirty: true,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+    });
+
+    await useVaultStore.getState().syncAfterAiMutation({
+      affectedPaths: ["old-place.md"],
+      movedFromTo: { fromRel: "new-place.md", toRel: "old-place.md" },
+    });
+
+    const preservedTab = useVaultStore.getState().openTabs[0]!;
+    expect(preservedTab.relPath).toBe("old-place.md");
+    expect(preservedTab.content).toBe("unsaved user edits");
+    expect(preservedTab.isDirty).toBe(true);
+    expect(preservedTab.conflict?.diskContent).toBe("disk content at old-place");
+  });
+
+  it("guards concurrent sendPrompt, Stop-then-resend, mid-run Vault switch, History disabled while busy, and closeVault abort", async () => {
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([TEST_PROVIDER]);
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "chatListSessions").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "chatListMessages").mockResolvedValue([]);
+
+    let releaseCreateSession: ((s: tauriApi.ChatSessionRecord) => void) | null = null;
+    const createSessionSpy = vi
+      .spyOn(tauriApi, "chatCreateSession")
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            releaseCreateSession = resolve;
+          }),
+      );
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sid, role, json, id) => ({
+        id: id ?? `msg-${Date.now()}-${Math.random()}`,
+        session_id: sid,
+        seq: 1,
+        role,
+        content_json: json,
+        created_at: Date.now(),
+      }),
+    );
+
+    const streamCalls: string[] = [];
+    const abortSpy = vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
+    let streamCounter = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      streamCounter += 1;
+      const myStream = `stream-race-${streamCounter}`;
+      streamCalls.push(String(req.messages.at(-1)?.content ?? ""));
+      if (streamCounter === 2) {
+        queueMicrotask(() => {
+          onEvent({ type: "text_delta", text: "Second run completed" });
+          onEvent({ type: "done", stop_reason: "stop" });
+        });
+      }
+      // Stream 1 & Stream 3 stay open until aborted
+      return myStream;
+    });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+      activeVaultKey: "hash-a",
+    });
+
+    // 1. Overlapping concurrent sendPrompt calls before createSession resolves: only 1 runs!
+    const p1 = useAiStore.getState().sendPrompt({ text: "First prompt" });
+    const p2 = useAiStore.getState().sendPrompt({ text: "Duplicate prompt" });
+    expect(useAiStore.getState().agentStatus).toBe("streaming");
+    expect(createSessionSpy).toHaveBeenCalledTimes(1);
+
+    releaseCreateSession!({
+      id: "sess-race-1",
+      title: "First prompt",
+      provider_id: "prov-openai",
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    await p2;
+
+    await vi.waitFor(() => {
+      expect(streamCalls).toHaveLength(1);
+    });
+
+    // 2. Stop-then-immediate-resend: Run 1 abort must not clobber Run 2
+    useAiStore.getState().stopAgentTurn();
+    const pResend = useAiStore.getState().sendPrompt({ text: "Second prompt" });
+    await Promise.all([p1, pResend]);
+
+    expect(abortSpy).toHaveBeenCalledWith("stream-race-1");
+    expect(streamCalls).toEqual(["First prompt", "Second prompt"]);
+    const raceMsgs = useAiStore.getState().messagesBySession["sess-race-1"] ?? [];
+    expect(raceMsgs.some((m) => m.text === "Second run completed")).toBe(true);
+    expect(useAiStore.getState().agentStatus).toBe("idle");
+
+    // 3. History drawer disables switch/rename/delete while busy
+    useAiStore.setState({
+      sessions: [
+        {
+          id: "sess-race-1",
+          title: "Chat One",
+          provider_id: "prov-openai",
+          created_at: 1000,
+          updated_at: 2000,
+        },
+        {
+          id: "sess-race-2",
+          title: "Chat Two",
+          provider_id: "prov-openai",
+          created_at: 900,
+          updated_at: 1000,
+        },
+      ],
+      activeSessionId: "sess-race-1",
+      agentStatus: "streaming",
+    });
+
+    render(<AgentPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "Toggle chat history" }));
+    const histSwitchBtn = screen.getByRole("button", {
+      name: "Chat Two",
+    }) as HTMLButtonElement;
+    const histRenameBtn = screen.getByRole("button", {
+      name: "Rename Chat Two",
+    }) as HTMLButtonElement;
+    const histDeleteBtn = screen.getByRole("button", {
+      name: "Delete Chat Two",
+    }) as HTMLButtonElement;
+    expect(histSwitchBtn.disabled).toBe(true);
+    expect(histRenameBtn.disabled).toBe(true);
+    expect(histDeleteBtn.disabled).toBe(true);
+    cleanup();
+
+    // 4. Mid-run Vault switch (Vault A -> Vault B) aborts Vault A run & isolates Vault B state
+    createSessionSpy.mockResolvedValue({
+      id: "sess-race-a",
+      title: "Vault A Run",
+      provider_id: "prov-openai",
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    const vaultBSessions: tauriApi.ChatSessionRecord[] = [
+      {
+        id: "sess-b-only",
+        title: "Vault B Fresh",
+        provider_id: "prov-openai",
+        created_at: 5000,
+        updated_at: 5000,
+      },
+    ];
+    vi.spyOn(tauriApi, "chatListSessions").mockResolvedValue(vaultBSessions);
+    vi.spyOn(tauriApi, "chatListMessages").mockResolvedValue([
+      {
+        id: "msg-b-1",
+        session_id: "sess-b-only",
+        seq: 1,
+        role: "assistant",
+        content_json: JSON.stringify({ text: "Vault B intact" }),
+        created_at: 5000,
+      },
+    ]);
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+      activeVaultKey: "hash-a",
+      agentStatus: "idle",
+      activeSessionId: "sess-race-1",
+    });
+
+    const vaultAPromise = useAiStore.getState().sendPrompt({ text: "Hung on Vault A" });
+    await vi.waitFor(() => {
+      expect(streamCalls).toHaveLength(3);
+    });
+    expect(useAiStore.getState().agentStatus).toBe("streaming");
+
+    await useAiStore.getState().syncVaultContext("hash-b");
+    await vaultAPromise;
+    expect(abortSpy).toHaveBeenCalledWith("stream-race-3");
+    expect(useAiStore.getState().activeVaultKey).toBe("hash-b");
+    expect(useAiStore.getState().activeSessionId).toBe("sess-b-only");
+    expect(useAiStore.getState().messagesBySession["sess-race-1"]).toBeUndefined();
+    expect(useAiStore.getState().messagesBySession["sess-b-only"]?.[0]?.text).toBe(
+      "Vault B intact",
+    );
+    expect(useAiStore.getState().agentStatus).toBe("idle");
+
+    // 5. closeVault via WorkspaceLayout unmount aborts active run & clears state
+    useVaultStore.setState({
+      vaultPath: "D:/VaultB",
+      vaultHash: "hash-b",
+    });
+    const { unmount } = render(<WorkspaceLayout />);
+    const vaultBHungPromise = useAiStore
+      .getState()
+      .sendPrompt({ text: "Hung before closeVault" });
+    await vi.waitFor(() => {
+      expect(streamCalls).toHaveLength(4);
+    });
+    expect(useAiStore.getState().agentStatus).toBe("streaming");
+
+    unmount();
+    await vaultBHungPromise;
+    expect(abortSpy).toHaveBeenCalledWith("stream-race-4");
+    expect(useAiStore.getState().agentStatus).toBe("idle");
+    expect(useAiStore.getState().activeVaultKey).toBeNull();
+  });
 });

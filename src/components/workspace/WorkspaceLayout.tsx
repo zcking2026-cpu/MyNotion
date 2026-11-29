@@ -131,8 +131,17 @@ export function WorkspaceLayout({
 
   const aiVaultKey = vaultHash ?? vaultPath ?? null;
   useEffect(() => {
-    void syncVaultContext(aiVaultKey);
+    if (useAiStore.getState().activeVaultKey !== aiVaultKey) {
+      void syncVaultContext(aiVaultKey);
+    }
   }, [aiVaultKey, syncVaultContext]);
+
+  // Abort active AI turns and clear vault chat state if WorkspaceLayout unmounts (e.g., on closeVault)
+  useEffect(() => {
+    return () => {
+      void useAiStore.getState().syncVaultContext(null);
+    };
+  }, []);
 
   // Subscribe to Rust filesystem watcher events
   useEffect(() => {

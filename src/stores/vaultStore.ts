@@ -1569,7 +1569,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     syncAfterAiMutation: async (options: SyncAfterAiMutationOptions) => {
       const { affectedPaths, movedFromTo, deletedPaths = [] } = options;
 
-      // 1. Remap moved/renamed open tab if applicable
+      // 1. Remap moved/renamed open tab if applicable (never silently discard dirty edits or conflicts)
       if (movedFromTo) {
         const fromLower = normalizeVaultPath(movedFromTo.fromRel).toLowerCase();
         const toClean = normalizeVaultPath(movedFromTo.toRel);
@@ -1581,29 +1581,48 @@ export const useVaultStore = create<VaultState>((set, get) => {
           try {
             const fresh = await readNoteFile(toClean);
             const finalRel = normalizeVaultPath(fresh.rel_path || toClean);
-            const chrome = extractNoteChrome(finalRel, fresh.content);
+            const hasUnsafeBuffer =
+              matchingMoveTab.isDirty ||
+              matchingMoveTab.conflict !== null ||
+              matchingMoveTab.deletedOnDisk;
+
             set((state) => {
-              const nextTabs = state.openTabs.map((t) =>
-                t.id === matchingMoveTab.id
-                  ? {
-                      ...t,
-                      relPath: finalRel,
-                      title: chrome.title,
-                      icon: chrome.icon,
-                      cover: chrome.cover,
-                      fullWidth: chrome.fullWidth,
-                      content: fresh.content,
-                      savedContent: fresh.content,
+              const nextTabs = state.openTabs.map((t) => {
+                if (t.id !== matchingMoveTab.id) {
+                  return t;
+                }
+                if (hasUnsafeBuffer) {
+                  // Preserve local dirty buffer / existing conflict state without overwriting content
+                  return {
+                    ...t,
+                    relPath: finalRel,
+                    conflict: t.conflict ?? {
+                      diskContent: fresh.content,
                       diskHash: fresh.hash,
                       diskMtimeMs: fresh.mtime_ms,
-                      isDirty: false,
-                      isSaving: false,
-                      saveError: null,
-                      conflict: null,
-                      deletedOnDisk: false,
-                    }
-                  : t,
-              );
+                      detectedAt: Date.now(),
+                    },
+                  };
+                }
+                const chrome = extractNoteChrome(finalRel, fresh.content);
+                return {
+                  ...t,
+                  relPath: finalRel,
+                  title: chrome.title,
+                  icon: chrome.icon,
+                  cover: chrome.cover,
+                  fullWidth: chrome.fullWidth,
+                  content: fresh.content,
+                  savedContent: fresh.content,
+                  diskHash: fresh.hash,
+                  diskMtimeMs: fresh.mtime_ms,
+                  isDirty: false,
+                  isSaving: false,
+                  saveError: null,
+                  conflict: null,
+                  deletedOnDisk: false,
+                };
+              });
               const nextFavorites = state.favorites.map((fav) =>
                 fav.toLowerCase() === fromLower ? finalRel : fav,
               );
@@ -1629,7 +1648,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           continue;
         }
         clearTimerForTab(tab.id);
-        if (!tab.isDirty) {
+        if (!tab.isDirty && tab.conflict === null && !tab.deletedOnDisk) {
           await get().closeTab(tab.id);
         } else {
           set((state) => ({
@@ -1640,7 +1659,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
       }
 
-      // 3. Reload clean open tabs for all other affected paths (or handle removed files on revert)
+      // 3. Reload clean open tabs for all other affected paths; halt autosave & flag conflict on dirty tabs
       const movedTargetLower = movedFromTo
         ? normalizeVaultPath(movedFromTo.toRel).toLowerCase()
         : null;
@@ -1656,7 +1675,38 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (!tab) {
           continue;
         }
-        if (tab.isDirty || tab.conflict || tab.deletedOnDisk) {
+        if (tab.conflict || tab.deletedOnDisk) {
+          clearTimerForTab(tab.id);
+          continue;
+        }
+        if (tab.isDirty) {
+          clearTimerForTab(tab.id);
+          try {
+            const diskNote = await readNoteFile(tab.relPath);
+            if (diskNote.hash !== tab.diskHash) {
+              set((state) => ({
+                openTabs: state.openTabs.map((t) =>
+                  t.id === tab.id
+                    ? {
+                        ...t,
+                        conflict: {
+                          diskContent: diskNote.content,
+                          diskHash: diskNote.hash,
+                          diskMtimeMs: diskNote.mtime_ms,
+                          detectedAt: Date.now(),
+                        },
+                      }
+                    : t,
+                ),
+              }));
+            }
+          } catch {
+            set((state) => ({
+              openTabs: state.openTabs.map((t) =>
+                t.id === tab.id ? { ...t, deletedOnDisk: true } : t,
+              ),
+            }));
+          }
           continue;
         }
         try {

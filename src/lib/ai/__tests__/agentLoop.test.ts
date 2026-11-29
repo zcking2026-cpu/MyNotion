@@ -452,4 +452,197 @@ describe("agentLoop state machine", () => {
       title: "Bug",
     });
   });
+
+  it("checks backlink-updated open tabs via preview_only before always_allow move_or_rename_note", async () => {
+    const moveToolDef: VaultToolDefinition = {
+      name: "move_or_rename_note",
+      description: "Move or rename a note",
+      parameters: {
+        type: "object",
+        properties: { from_rel: { type: "string" }, to_rel: { type: "string" } },
+        required: ["from_rel", "to_rel"],
+      },
+      mutating: true,
+      default_policy: "ask",
+    };
+
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([moveToolDef]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("always_allow");
+
+    const previewResult: VaultToolResult = {
+      tool_name: "move_or_rename_note",
+      mutating: true,
+      preview_only: true,
+      applied: false,
+      summary: "Preview move 'old.md' -> 'new.md' (2 file(s))",
+      data: { from_rel: "old.md", to_rel: "new.md" },
+      diffs: [
+        {
+          rel_path: "new.md",
+          previous_rel_path: "old.md",
+          kind: "move",
+          unified_diff: "",
+          additions: 0,
+          deletions: 0,
+        },
+        {
+          rel_path: "ref-conflict.md",
+          previous_rel_path: null,
+          kind: "edit",
+          unified_diff: "--- a/ref-conflict.md\n+++ b/ref-conflict.md\n@@ -1 +1 @@\n-[[old]]\n+[[new]]\n",
+          additions: 1,
+          deletions: 1,
+        },
+      ],
+      snapshot_id: null,
+      affected_paths: ["new.md", "ref-conflict.md"],
+    };
+
+    const execSpy = vi
+      .spyOn(tauriApi, "executeVaultTool")
+      .mockResolvedValue(previewResult);
+
+    let turn = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      turn += 1;
+      if (turn === 1) {
+        queueMicrotask(() => {
+          onEvent({
+            type: "tool_call_start",
+            id: "call-move-1",
+            name: "move_or_rename_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "call-move-1",
+            args_delta: JSON.stringify({ from_rel: "old.md", to_rel: "new.md" }),
+          });
+          onEvent({ type: "tool_call_end", id: "call-move-1" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "move-s1";
+      }
+      const toolMsg = req.messages.find((m) => m.tool_call_id === "call-move-1");
+      expect(toolMsg?.is_error).toBe(true);
+      expect(toolMsg?.content).toContain("ref-conflict.md");
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Blocked due to conflicted ref-conflict.md." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "move-s2";
+    });
+
+    const seenPreparePaths: string[][] = [];
+    const prepareAffectedPathsBeforeTool = vi.fn(async (paths: string[]) => {
+      seenPreparePaths.push(paths);
+      if (paths.includes("ref-conflict.md")) {
+        return {
+          ok: false,
+          error: "Open tab(s) [ref-conflict.md] have unresolved disk conflicts.",
+        };
+      }
+      return { ok: true };
+    });
+
+    const res = await runAgentTurn({
+      sessionId: "sess-move-allow",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "Rename old.md to new.md" }],
+      requestApproval: vi.fn(),
+      prepareAffectedPathsBeforeTool,
+    });
+
+    expect(res.status).toBe("completed");
+    // Only preview_only=true ran; preview_only=false was blocked by ref-conflict.md check!
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    expect(execSpy).toHaveBeenCalledWith(
+      "move_or_rename_note",
+      { from_rel: "old.md", to_rel: "new.md" },
+      true,
+    );
+    expect(seenPreparePaths.some((p) => p.includes("ref-conflict.md"))).toBe(true);
+  });
+
+  it("persists onToolResult for earlier applied tools when a subsequent tool in the same turn is aborted", async () => {
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([
+      SEARCH_TOOL_DEF,
+      EDIT_TOOL_DEF,
+    ]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockImplementation(async (id) =>
+      id === "search_notes" ? "always_allow" : "ask",
+    );
+
+    vi.spyOn(tauriApi, "executeVaultTool").mockImplementation(
+      async (name, _args, previewOnly) => {
+        if (name === "search_notes") {
+          return {
+            tool_name: "search_notes",
+            mutating: false,
+            preview_only: false,
+            applied: false,
+            summary: "Found 1 hit",
+            data: { hits: [{ rel_path: "a.md" }], count: 1 },
+            diffs: [],
+            snapshot_id: null,
+            affected_paths: [],
+          };
+        }
+        return {
+          tool_name: "edit_note",
+          mutating: true,
+          preview_only: Boolean(previewOnly),
+          applied: false,
+          summary: "Preview edit to 'a.md'",
+          data: { rel_path: "a.md" },
+          diffs: [],
+          snapshot_id: null,
+          affected_paths: ["a.md"],
+        };
+      },
+    );
+
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({ type: "tool_call_start", id: "tc-search-1", name: "search_notes" });
+        onEvent({
+          type: "tool_call_args_delta",
+          id: "tc-search-1",
+          args_delta: '{"query":"a"}',
+        });
+        onEvent({ type: "tool_call_end", id: "tc-search-1" });
+
+        onEvent({ type: "tool_call_start", id: "tc-edit-2", name: "edit_note" });
+        onEvent({
+          type: "tool_call_args_delta",
+          id: "tc-edit-2",
+          args_delta: '{"rel_path":"a.md","old_text":"x","new_text":"y"}',
+        });
+        onEvent({ type: "tool_call_end", id: "tc-edit-2" });
+        onEvent({ type: "done", stop_reason: "tool_calls" });
+      });
+      return "partial-abort-stream";
+    });
+
+    const persistedToolIds: string[] = [];
+    const controller = new AbortController();
+
+    const turnPromise = runAgentTurn({
+      sessionId: "sess-partial",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "Search and edit" }],
+      signal: controller.signal,
+      requestApproval: () =>
+        new Promise((_resolve) => {
+          // Abort while waiting on tc-edit-2 after tc-search-1 already applied
+          queueMicrotask(() => controller.abort());
+        }),
+      onToolResult: (_msg, tc) => {
+        persistedToolIds.push(`${tc.id}:${tc.status}`);
+      },
+    });
+
+    const outcome = await turnPromise;
+    expect(outcome.status).toBe("aborted");
+    expect(persistedToolIds).toEqual(["tc-search-1:applied"]);
+  });
 });

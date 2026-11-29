@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { WelcomeScreen } from "./components/workspace/WelcomeScreen";
 import { WorkspaceLayout } from "./components/workspace/WorkspaceLayout";
+import { useAiStore } from "./stores/aiStore";
 import { useEditorStore } from "./stores/editorStore";
 import { useVaultStore } from "./stores/vaultStore";
 
@@ -11,6 +12,12 @@ export default function App() {
   useEffect(() => {
     void hydrateTheme();
   }, [hydrateTheme]);
+
+  useEffect(() => {
+    if (!vaultPath) {
+      void useAiStore.getState().syncVaultContext(null);
+    }
+  }, [vaultPath]);
 
   if (!vaultPath) {
     return <WelcomeScreen />;

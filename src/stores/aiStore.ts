@@ -3,6 +3,7 @@ import {
   type ApprovalDecision,
   buildLlmHistoryFromMessages,
   type ExternalToolExecutionOutput,
+  extractCandidatePathsFromTool,
   type PendingApprovalRequest,
   runAgentTurn,
 } from "../lib/ai/agentLoop";
@@ -68,6 +69,7 @@ export interface SendAgentPromptOptions {
 let activeAbortController: AbortController | null = null;
 let pendingApprovalResolver: ((decision: ApprovalDecision) => void) | null = null;
 let vaultSyncGeneration = 0;
+let activeRunGeneration = 0;
 let localMsgSeq = 0;
 
 function nextLocalId(prefix: string): string {
@@ -554,6 +556,7 @@ export const useAiStore = create<AiState>((set, get) => ({
 
   syncVaultContext: async (vaultKey: string | null) => {
     vaultSyncGeneration += 1;
+    activeRunGeneration += 1;
     const myGen = vaultSyncGeneration;
     get().stopAgentTurn();
 
@@ -730,100 +733,124 @@ export const useAiStore = create<AiState>((set, get) => ({
       return;
     }
 
-    set({ chatError: null, activeTurnNotice: null });
+    // Claim the run lock & AbortController synchronously BEFORE any await
+    // so concurrent sendPrompt calls cannot overlap and stopAgentTurn/syncVaultContext can abort immediately.
+    const myVaultGen = vaultSyncGeneration;
+    const myRunGen = ++activeRunGeneration;
+    const controller = new AbortController();
+    activeAbortController = controller;
+    let myApprovalResolver: ((decision: ApprovalDecision) => void) | null = null;
+
+    const isRunCurrent = () =>
+      activeRunGeneration === myRunGen &&
+      vaultSyncGeneration === myVaultGen &&
+      !controller.signal.aborted;
 
     let sessionId = get().activeSessionId;
-    if (!sessionId) {
-      const created = await get().createSession(
-        deriveSessionTitleFromPrompt(cleanText),
-      );
-      sessionId = created.id;
-    } else {
-      const currentSession = get().sessions.find((s) => s.id === sessionId);
-      const existingMsgs = get().messagesBySession[sessionId] ?? [];
-      if (
-        currentSession &&
-        currentSession.title === "New Chat" &&
-        existingMsgs.length === 0
-      ) {
-        void get()
-          .renameSession(sessionId, deriveSessionTitleFromPrompt(cleanText))
-          .catch(() => {});
-      }
-    }
 
-    const { llmContent, currentNotePath } = await resolveContextTextBlocks(options);
-    const priorMessages = get().messagesBySession[sessionId] ?? [];
-
-    const userMsg: AgentChatMessage = {
-      id: nextLocalId("msg-user"),
-      sessionId,
-      seq: priorMessages.length + 1,
-      role: "user",
-      text: cleanText,
-      llmContent,
-      attachments: options.attachments ?? [],
-      includeCurrentNote: Boolean(options.includeCurrentNote),
-      currentNotePath,
-      createdAt: Date.now(),
-    };
+    set({
+      chatError: null,
+      activeTurnNotice: null,
+      agentStatus: "streaming",
+      activeRunSessionId: sessionId,
+      pendingApproval: null,
+    });
 
     try {
+      if (!sessionId) {
+        const created = await get().createSession(
+          deriveSessionTitleFromPrompt(cleanText),
+        );
+        if (!isRunCurrent()) {
+          return;
+        }
+        sessionId = created.id;
+        set({ activeRunSessionId: sessionId });
+      } else {
+        const currentSession = get().sessions.find((s) => s.id === sessionId);
+        const existingMsgs = get().messagesBySession[sessionId] ?? [];
+        if (
+          currentSession &&
+          currentSession.title === "New Chat" &&
+          existingMsgs.length === 0
+        ) {
+          void get()
+            .renameSession(sessionId, deriveSessionTitleFromPrompt(cleanText))
+            .catch(() => {});
+        }
+      }
+
+      const { llmContent, currentNotePath } =
+        await resolveContextTextBlocks(options);
+      if (!isRunCurrent()) {
+        return;
+      }
+
+      const priorMessages = get().messagesBySession[sessionId] ?? [];
+
+      const userMsg: AgentChatMessage = {
+        id: nextLocalId("msg-user"),
+        sessionId,
+        seq: priorMessages.length + 1,
+        role: "user",
+        text: cleanText,
+        llmContent,
+        attachments: options.attachments ?? [],
+        includeCurrentNote: Boolean(options.includeCurrentNote),
+        currentNotePath,
+        createdAt: Date.now(),
+      };
+
       const persisted = await chatAppendMessage(
         sessionId,
         "user",
         serializeAgentMessageContent(userMsg),
         userMsg.id,
       );
+      if (!isRunCurrent()) {
+        return;
+      }
       userMsg.id = persisted.id;
       userMsg.seq = persisted.seq;
       userMsg.createdAt = persisted.created_at;
-    } catch (err) {
-      set({
-        chatError: err instanceof Error ? err.message : String(err),
-      });
-      return;
-    }
 
-    const nextMessagesWithUser = [...priorMessages, userMsg];
-    set((state) => ({
-      messagesBySession: {
-        ...state.messagesBySession,
-        [sessionId!]: nextMessagesWithUser,
-      },
-      sessions: state.sessions
-        .map((s) =>
-          s.id === sessionId ? { ...s, updated_at: userMsg.createdAt } : s,
-        )
-        .sort((a, b) => b.updated_at - a.updated_at),
-    }));
+      const nextMessagesWithUser = [...priorMessages, userMsg];
+      set((state) => ({
+        messagesBySession: {
+          ...state.messagesBySession,
+          [sessionId!]: nextMessagesWithUser,
+        },
+        sessions: state.sessions
+          .map((s) =>
+            s.id === sessionId ? { ...s, updated_at: userMsg.createdAt } : s,
+          )
+          .sort((a, b) => b.updated_at - a.updated_at),
+      }));
 
-    const controller = new AbortController();
-    activeAbortController = controller;
-    set({
-      agentStatus: "streaming",
-      activeRunSessionId: sessionId,
-    });
+      const llmHistory = buildLlmHistoryFromMessages(nextMessagesWithUser);
 
-    const llmHistory = buildLlmHistoryFromMessages(nextMessagesWithUser);
+      const upsertAssistantInStore = (msg: AgentChatMessage) => {
+        if (
+          activeRunGeneration !== myRunGen ||
+          vaultSyncGeneration !== myVaultGen
+        ) {
+          return;
+        }
+        set((state) => {
+          const list = state.messagesBySession[sessionId!] ?? [];
+          const exists = list.some((m) => m.id === msg.id);
+          const updatedList = exists
+            ? list.map((m) => (m.id === msg.id ? msg : m))
+            : [...list, msg];
+          return {
+            messagesBySession: {
+              ...state.messagesBySession,
+              [sessionId!]: updatedList,
+            },
+          };
+        });
+      };
 
-    const upsertAssistantInStore = (msg: AgentChatMessage) => {
-      set((state) => {
-        const list = state.messagesBySession[sessionId!] ?? [];
-        const exists = list.some((m) => m.id === msg.id);
-        const updatedList = exists
-          ? list.map((m) => (m.id === msg.id ? msg : m))
-          : [...list, msg];
-        return {
-          messagesBySession: {
-            ...state.messagesBySession,
-            [sessionId!]: updatedList,
-          },
-        };
-      });
-    };
-
-    try {
       const outcome = await runAgentTurn({
         sessionId,
         providerId,
@@ -832,18 +859,47 @@ export const useAiStore = create<AiState>((set, get) => ({
         externalTools: options.externalTools,
         executeExternalTool: options.executeExternalTool,
         onStatusChange: (status) => {
+          if (
+            activeRunGeneration !== myRunGen ||
+            vaultSyncGeneration !== myVaultGen
+          ) {
+            return;
+          }
+          if (controller.signal.aborted && status !== "idle") {
+            return;
+          }
           set({
             agentStatus: status,
-            pendingApproval: status === "awaiting_approval" ? get().pendingApproval : null,
+            pendingApproval:
+              status === "awaiting_approval" ? get().pendingApproval : null,
           });
         },
         onAssistantMessageStart: (msg) => {
+          if (
+            activeRunGeneration !== myRunGen ||
+            vaultSyncGeneration !== myVaultGen
+          ) {
+            return;
+          }
           upsertAssistantInStore(msg);
         },
         onAssistantMessageUpdate: (msg) => {
+          if (
+            activeRunGeneration !== myRunGen ||
+            vaultSyncGeneration !== myVaultGen ||
+            controller.signal.aborted
+          ) {
+            return;
+          }
           upsertAssistantInStore(msg);
         },
         onAssistantMessageComplete: async (msg) => {
+          if (
+            activeRunGeneration !== myRunGen ||
+            vaultSyncGeneration !== myVaultGen
+          ) {
+            return;
+          }
           upsertAssistantInStore(msg);
           const hasPersistable =
             msg.text.trim().length > 0 ||
@@ -859,6 +915,12 @@ export const useAiStore = create<AiState>((set, get) => ({
               serializeAgentMessageContent(msg),
               msg.id,
             );
+            if (
+              activeRunGeneration !== myRunGen ||
+              vaultSyncGeneration !== myVaultGen
+            ) {
+              return;
+            }
             upsertAssistantInStore({
               ...msg,
               id: saved.id,
@@ -870,7 +932,11 @@ export const useAiStore = create<AiState>((set, get) => ({
           }
         },
         onToolResult: async (_assistantMsg, toolCall) => {
-          if (toolCall.resultText === undefined) {
+          if (
+            activeRunGeneration !== myRunGen ||
+            vaultSyncGeneration !== myVaultGen ||
+            toolCall.resultText === undefined
+          ) {
             return;
           }
           const toolMsg: AgentChatMessage = {
@@ -891,6 +957,12 @@ export const useAiStore = create<AiState>((set, get) => ({
               serializeAgentMessageContent(toolMsg),
               toolMsg.id,
             );
+            if (
+              activeRunGeneration !== myRunGen ||
+              vaultSyncGeneration !== myVaultGen
+            ) {
+              return;
+            }
             set((state) => ({
               messagesBySession: {
                 ...state.messagesBySession,
@@ -910,6 +982,9 @@ export const useAiStore = create<AiState>((set, get) => ({
           }
         },
         prepareAffectedPathsBeforeTool: async (paths, isMutating) => {
+          if (vaultSyncGeneration !== myVaultGen) {
+            return { ok: false, error: "Vault switched during AI turn." };
+          }
           if (!isMutating && paths.length === 0) {
             return { ok: true };
           }
@@ -919,14 +994,28 @@ export const useAiStore = create<AiState>((set, get) => ({
             .prepareTabsForAiMutation(paths, { flushAllDirty });
         },
         syncAfterMutation: async ({ toolName, args, result }) => {
+          if (vaultSyncGeneration !== myVaultGen) {
+            return;
+          }
           const syncOpts = buildSyncOptionsAfterTool(toolName, args, result);
           await useVaultStore.getState().syncAfterAiMutation(syncOpts);
         },
         requestApproval: (req) => {
+          if (
+            controller.signal.aborted ||
+            activeRunGeneration !== myRunGen ||
+            vaultSyncGeneration !== myVaultGen
+          ) {
+            return Promise.resolve({ action: "abort" });
+          }
           const currentMsgs = get().messagesBySession[sessionId!] ?? [];
           const owningAssistant = [...currentMsgs]
             .reverse()
-            .find((m) => m.role === "assistant" && m.toolCalls?.some((t) => t.id === req.toolCallId));
+            .find(
+              (m) =>
+                m.role === "assistant" &&
+                m.toolCalls?.some((t) => t.id === req.toolCallId),
+            );
           set({
             agentStatus: "awaiting_approval",
             pendingApproval: {
@@ -936,29 +1025,50 @@ export const useAiStore = create<AiState>((set, get) => ({
             },
           });
           return new Promise<ApprovalDecision>((resolve) => {
+            myApprovalResolver = resolve;
             pendingApprovalResolver = resolve;
           });
         },
       });
 
-      if (outcome.notice) {
-        set({ activeTurnNotice: outcome.notice });
+      if (
+        activeRunGeneration === myRunGen &&
+        vaultSyncGeneration === myVaultGen
+      ) {
+        if (outcome.notice) {
+          set({ activeTurnNotice: outcome.notice });
+        }
+        if (outcome.status === "error" && outcome.error) {
+          set({ chatError: outcome.error });
+        }
       }
-      if (outcome.status === "error" && outcome.error) {
-        set({ chatError: outcome.error });
+    } catch (err) {
+      if (
+        activeRunGeneration === myRunGen &&
+        vaultSyncGeneration === myVaultGen &&
+        !controller.signal.aborted
+      ) {
+        set({
+          chatError: err instanceof Error ? err.message : String(err),
+        });
       }
     } finally {
       if (activeAbortController === controller) {
         activeAbortController = null;
       }
-      if (pendingApprovalResolver) {
+      if (myApprovalResolver && pendingApprovalResolver === myApprovalResolver) {
         pendingApprovalResolver = null;
       }
-      set({
-        agentStatus: "idle",
-        activeRunSessionId: null,
-        pendingApproval: null,
-      });
+      if (
+        activeRunGeneration === myRunGen &&
+        vaultSyncGeneration === myVaultGen
+      ) {
+        set({
+          agentStatus: "idle",
+          activeRunSessionId: null,
+          pendingApproval: null,
+        });
+      }
     }
   },
 
@@ -994,9 +1104,33 @@ export const useAiStore = create<AiState>((set, get) => ({
     toolCallId: string,
     snapshotId: string,
   ) => {
+    const myVaultGen = vaultSyncGeneration;
     const list = get().messagesBySession[sessionId] ?? [];
     const targetMsg = list.find((m) => m.id === messageId);
     const targetTool = targetMsg?.toolCalls?.find((t) => t.id === toolCallId);
+
+    const candidatePaths = targetTool
+      ? extractCandidatePathsFromTool(targetTool.name, targetTool.args, {
+          affected_paths: targetTool.affectedPaths ?? [],
+          diffs: targetTool.diffs ?? [],
+        })
+      : [];
+
+    if (candidatePaths.length > 0) {
+      const prep = await useVaultStore
+        .getState()
+        .prepareTabsForAiMutation(candidatePaths);
+      if (!prep.ok) {
+        throw new Error(
+          prep.error ??
+            "Resolve open tab conflicts or unsaved changes before undoing.",
+        );
+      }
+    }
+
+    if (vaultSyncGeneration !== myVaultGen) {
+      return;
+    }
 
     const revertedPaths = await revertAiSnapshot(snapshotId);
 
@@ -1018,7 +1152,17 @@ export const useAiStore = create<AiState>((set, get) => ({
         movedFromTo = { fromRel: currentDest, toRel: originalSrc };
       }
     } else if (targetTool?.name === "create_note") {
-      deletedPaths = revertedPaths;
+      const diffKind = targetTool.diffs?.[0]?.kind;
+      const isPureCreate =
+        diffKind === "create" ||
+        (diffKind === undefined && targetTool.args?.overwrite !== true);
+      if (isPureCreate) {
+        deletedPaths = revertedPaths;
+      }
+    }
+
+    if (vaultSyncGeneration !== myVaultGen) {
+      return;
     }
 
     await useVaultStore.getState().syncAfterAiMutation({
@@ -1026,6 +1170,10 @@ export const useAiStore = create<AiState>((set, get) => ({
       movedFromTo,
       deletedPaths,
     });
+
+    if (vaultSyncGeneration !== myVaultGen) {
+      return;
+    }
 
     if (targetMsg) {
       const updatedMsg: AgentChatMessage = {
@@ -1059,6 +1207,7 @@ export const useAiStore = create<AiState>((set, get) => ({
 
   resetStore: () => {
     vaultSyncGeneration += 1;
+    activeRunGeneration += 1;
     if (pendingApprovalResolver) {
       const resolve = pendingApprovalResolver;
       pendingApprovalResolver = null;
