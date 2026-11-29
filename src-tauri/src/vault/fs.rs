@@ -1,0 +1,913 @@
+pub use crate::app_paths::{sha256_hex, strip_windows_verbatim};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering as CmpOrdering;
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const FORBIDDEN_FILENAME_CHARS: &[char] = &[':', '/', '\\', '?', '*', '<', '>', '|', '"'];
+
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+#[derive(Debug, Error)]
+pub enum VaultError {
+    #[error("vault root does not exist or is not a directory: {0}")]
+    InvalidRoot(String),
+    #[error("path escapes vault root: {0}")]
+    PathEscape(String),
+    #[error("invalid vault path: {0}")]
+    InvalidPath(String),
+    #[error("entry not found: {0}")]
+    NotFound(String),
+    #[error("entry already exists: {0}")]
+    AlreadyExists(String),
+    #[error("no vault is currently open")]
+    NoActiveVault,
+    #[error("file watcher error: {0}")]
+    Watcher(String),
+    #[error("failed to move entry to system trash: {0}")]
+    Trash(String),
+    #[error("filesystem I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl Serialize for VaultError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteFileContent {
+    pub rel_path: String,
+    pub content: String,
+    pub hash: String,
+    pub mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteReceipt {
+    pub rel_path: String,
+    pub hash: String,
+    pub mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAsset {
+    pub asset_rel_path: String,
+    pub markdown_rel_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultTreeNode {
+    pub rel_path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub mtime_ms: i64,
+    pub children: Vec<VaultTreeNode>,
+}
+
+/// Path-sandboxed Vault filesystem controller.
+#[derive(Debug, Clone)]
+pub struct VaultFs {
+    root: PathBuf,
+}
+
+impl VaultFs {
+    /// Open an existing directory as a Vault, canonicalizing its root path.
+    pub fn open(root: PathBuf) -> Result<Self, VaultError> {
+        let meta = std::fs::metadata(&root)
+            .map_err(|_| VaultError::InvalidRoot(root.display().to_string()))?;
+        if !meta.is_dir() {
+            return Err(VaultError::InvalidRoot(root.display().to_string()));
+        }
+        let canonical = std::fs::canonicalize(&root)?;
+        Ok(Self {
+            root: strip_windows_verbatim(&canonical),
+        })
+    }
+
+    /// Return the canonicalized Vault root path (without Windows `\\?\` prefix).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Resolve a vault-relative path safely inside `self.root`, normalizing `\` to `/`,
+    /// rejecting `..`, drive/root prefixes, NTFS streams (`:`), and symlinks/junctions
+    /// whose canonical target escapes the Vault root.
+    pub fn resolve_safe(&self, rel_path: &str) -> Result<(PathBuf, String), VaultError> {
+        if rel_path.contains('\0') {
+            return Err(VaultError::InvalidPath(
+                "path contains NUL byte".to_string(),
+            ));
+        }
+
+        let replaced = rel_path.replace('\\', "/");
+        if replaced.starts_with('/') {
+            return Err(VaultError::PathEscape(rel_path.to_string()));
+        }
+
+        for comp in Path::new(&replaced).components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => {
+                    return Err(VaultError::PathEscape(rel_path.to_string()));
+                }
+                Component::ParentDir => {
+                    return Err(VaultError::PathEscape(rel_path.to_string()));
+                }
+                Component::CurDir | Component::Normal(_) => {}
+            }
+        }
+
+        let mut segments = Vec::new();
+        for seg in replaced.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." || seg.contains(':') {
+                return Err(VaultError::PathEscape(rel_path.to_string()));
+            }
+            segments.push(seg);
+        }
+
+        let mut abs = self.root.clone();
+        for seg in &segments {
+            abs.push(seg);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(_) => {
+                    let canon = std::fs::canonicalize(&abs)
+                        .map_err(|_| VaultError::PathEscape(rel_path.to_string()))?;
+                    let clean_canon = strip_windows_verbatim(&canon);
+                    if !clean_canon.starts_with(&self.root) {
+                        return Err(VaultError::PathEscape(rel_path.to_string()));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // Remaining components do not exist yet; syntax validation above
+                    // guarantees they stay strictly below the verified ancestor.
+                }
+                Err(err) => return Err(VaultError::Io(err)),
+            }
+        }
+
+        Ok((abs, segments.join("/")))
+    }
+
+    fn resolve_non_empty(&self, rel_path: &str) -> Result<(PathBuf, String), VaultError> {
+        let (abs, norm) = self.resolve_safe(rel_path)?;
+        if norm.is_empty() {
+            return Err(VaultError::InvalidPath(
+                "vault-relative path cannot be empty".to_string(),
+            ));
+        }
+        Ok((abs, norm))
+    }
+
+    /// Read a UTF-8 Markdown note and compute its SHA-256 digest and mtime.
+    pub fn read_note(&self, rel_path: &str) -> Result<NoteFileContent, VaultError> {
+        let (abs, norm) = self.resolve_non_empty(rel_path)?;
+        let bytes = std::fs::read(&abs).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                VaultError::NotFound(norm.clone())
+            } else {
+                VaultError::Io(err)
+            }
+        })?;
+        let content = String::from_utf8(bytes).map_err(|err| {
+            VaultError::InvalidPath(format!("note '{norm}' is not valid UTF-8: {err}"))
+        })?;
+        let hash = sha256_hex(content.as_bytes());
+        let meta = std::fs::metadata(&abs)?;
+        let mtime_ms = metadata_mtime_ms(&meta);
+
+        Ok(NoteFileContent {
+            rel_path: norm,
+            content,
+            hash,
+            mtime_ms,
+        })
+    }
+
+    /// Atomically write UTF-8 note contents via a same-directory temp file and rename.
+    pub fn write_note_atomic(
+        &self,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<WriteReceipt, VaultError> {
+        let (abs, norm) = self.resolve_non_empty(rel_path)?;
+        let mtime_ms = write_bytes_atomic(&abs, content.as_bytes())?;
+        let hash = sha256_hex(content.as_bytes());
+        Ok(WriteReceipt {
+            rel_path: norm,
+            hash,
+            mtime_ms,
+        })
+    }
+
+    /// Create a directory (and any missing parents) safely inside the Vault.
+    pub fn create_folder(&self, rel_path: &str) -> Result<String, VaultError> {
+        let (abs, norm) = self.resolve_non_empty(rel_path)?;
+        std::fs::create_dir_all(&abs)?;
+        Ok(norm)
+    }
+
+    /// Sanitize a note title into a Windows/macOS/Linux-safe filename stem (without `.md`).
+    pub fn sanitize_filename(title: &str) -> String {
+        let mut mapped = String::with_capacity(title.len());
+        let mut last_was_dash = false;
+        let mut last_was_space = false;
+
+        for ch in title.chars() {
+            if FORBIDDEN_FILENAME_CHARS.contains(&ch) || ch.is_control() {
+                if !last_was_dash {
+                    mapped.push('-');
+                    last_was_dash = true;
+                    last_was_space = false;
+                }
+            } else if ch.is_whitespace() {
+                if !last_was_space {
+                    mapped.push(' ');
+                    last_was_space = true;
+                    last_was_dash = false;
+                }
+            } else {
+                mapped.push(ch);
+                last_was_dash = false;
+                last_was_space = false;
+            }
+        }
+
+        let trimmed = mapped.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-');
+        let mut stem: String = trimmed.chars().take(120).collect();
+        stem = stem
+            .trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-')
+            .to_string();
+
+        if stem.is_empty() {
+            return "Untitled".to_string();
+        }
+
+        let upper_base = stem
+            .split('.')
+            .next()
+            .unwrap_or(&stem)
+            .to_ascii_uppercase();
+        if WINDOWS_RESERVED_STEMS.contains(&upper_base.as_str()) {
+            stem.push_str("-note");
+        }
+
+        stem
+    }
+
+    /// Allocate a collision-free `.md` path under `dir_rel` derived from `title`,
+    /// appending `-2.md`, `-3.md`, etc. when an existing entry occupies the slot.
+    pub fn allocate_unique_note_path(
+        &self,
+        dir_rel: &str,
+        title: &str,
+    ) -> Result<String, VaultError> {
+        let (dir_abs, dir_norm) = self.resolve_safe(dir_rel)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&dir_abs) {
+            if !meta.is_dir() {
+                return Err(VaultError::InvalidPath(format!(
+                    "target folder '{dir_norm}' is not a directory"
+                )));
+            }
+        }
+
+        let mut stem = Self::sanitize_filename(title);
+        if stem.to_ascii_lowercase().ends_with(".md") && stem.len() > 3 {
+            let without_ext = stem[..stem.len() - 3]
+                .trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-')
+                .to_string();
+            if !without_ext.is_empty() {
+                stem = without_ext;
+            }
+        }
+
+        let mut candidate_index: usize = 1;
+        loop {
+            let filename = if candidate_index == 1 {
+                format!("{stem}.md")
+            } else {
+                format!("{stem}-{candidate_index}.md")
+            };
+            let candidate_abs = dir_abs.join(&filename);
+            if std::fs::symlink_metadata(&candidate_abs).is_err() {
+                return Ok(if dir_norm.is_empty() {
+                    filename
+                } else {
+                    format!("{dir_norm}/{filename}")
+                });
+            }
+            candidate_index += 1;
+        }
+    }
+
+    /// Save binary image/media asset bytes into Vault-root `assets/` and return both
+    /// the vault-relative path and depth-adjusted Markdown link relative to `note_rel_path`.
+    pub fn save_asset(
+        &self,
+        note_rel_path: &str,
+        bytes: &[u8],
+        ext: &str,
+    ) -> Result<SavedAsset, VaultError> {
+        let (_, note_norm) = self.resolve_non_empty(note_rel_path)?;
+        let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if clean_ext.is_empty()
+            || clean_ext.len() > 16
+            || !clean_ext.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Err(VaultError::InvalidPath(format!(
+                "invalid asset extension: {ext}"
+            )));
+        }
+
+        let short_hash = &sha256_hex(bytes)[..12];
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+
+        let mut suffix_idx = 0usize;
+        let (asset_abs, asset_rel_path) = loop {
+            let filename = if suffix_idx == 0 {
+                format!("{ts_ms}-{short_hash}.{clean_ext}")
+            } else {
+                format!("{ts_ms}-{short_hash}-{suffix_idx}.{clean_ext}")
+            };
+            let candidate_rel = format!("assets/{filename}");
+            let (candidate_abs, candidate_norm) = self.resolve_non_empty(&candidate_rel)?;
+            match std::fs::symlink_metadata(&candidate_abs) {
+                Ok(_) => {
+                    if let Ok(existing) = std::fs::read(&candidate_abs) {
+                        if existing == bytes {
+                            break (candidate_abs, candidate_norm);
+                        }
+                    }
+                    suffix_idx += 1;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    break (candidate_abs, candidate_norm);
+                }
+                Err(err) => return Err(VaultError::Io(err)),
+            }
+        };
+
+        write_bytes_atomic(&asset_abs, bytes)?;
+
+        let depth = note_norm.split('/').count().saturating_sub(1);
+        let markdown_rel_path = format!("{}{}", "../".repeat(depth), asset_rel_path);
+
+        Ok(SavedAsset {
+            asset_rel_path,
+            markdown_rel_path,
+        })
+    }
+
+    /// Move a Vault entry into the operating system's Trash / Recycle Bin.
+    pub fn delete_to_trash(&self, rel_path: &str) -> Result<(), VaultError> {
+        let (abs, norm) = self.resolve_non_empty(rel_path)?;
+        if std::fs::symlink_metadata(&abs).is_err() {
+            return Err(VaultError::NotFound(norm));
+        }
+        trash::delete(&abs).map_err(|err| VaultError::Trash(err.to_string()))
+    }
+
+    /// List folders and `.md` notes inside the Vault as a nested sorted tree.
+    pub fn list_tree(&self) -> Result<Vec<VaultTreeNode>, VaultError> {
+        self.collect_tree_children(&self.root, "")
+    }
+
+    /// Collect all vault-relative `.md` paths (sorted POSIX strings) for indexing.
+    pub fn list_md_files(&self) -> Result<Vec<String>, VaultError> {
+        let tree = self.list_tree()?;
+        let mut files = Vec::new();
+        flatten_tree_files(&tree, &mut files);
+        Ok(files)
+    }
+
+    fn collect_tree_children(
+        &self,
+        dir_abs: &Path,
+        dir_rel: &str,
+    ) -> Result<Vec<VaultTreeNode>, VaultError> {
+        let mut nodes = Vec::new();
+        let entries = std::fs::read_dir(dir_abs)?;
+
+        for entry_res in entries {
+            let entry = entry_res?;
+            let name = entry.file_name().to_string_lossy().to_string();
+
+            // Skip hidden entries (.git, .DS_Store, transient .mynotion-tmp-* files)
+            // and the Vault-root assets folder.
+            if name.starts_with('.') || (dir_rel.is_empty() && name == "assets") {
+                continue;
+            }
+
+            let child_rel = if dir_rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir_rel}/{name}")
+            };
+
+            // Verify every traversed entry stays inside the Vault sandbox.
+            let Ok((safe_abs, safe_rel)) = self.resolve_non_empty(&child_rel) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&safe_abs) else {
+                continue;
+            };
+
+            let is_dir = meta.is_dir();
+            if !is_dir && !is_markdown_filename(&name) {
+                continue;
+            }
+
+            let children = if is_dir {
+                self.collect_tree_children(&safe_abs, &safe_rel)?
+            } else {
+                Vec::new()
+            };
+
+            nodes.push(VaultTreeNode {
+                rel_path: safe_rel,
+                name,
+                is_dir,
+                mtime_ms: metadata_mtime_ms(&meta),
+                children,
+            });
+        }
+
+        nodes.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+            (true, false) => CmpOrdering::Less,
+            (false, true) => CmpOrdering::Greater,
+            _ => a
+                .name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name)),
+        });
+
+        Ok(nodes)
+    }
+
+    /// Create a directory (if missing) and populate 3 sample Markdown notes
+    /// demonstrating Notion blocks, wikilinks, and YAML Frontmatter databases.
+    pub fn create_starter_vault(dir: PathBuf) -> Result<Self, VaultError> {
+        std::fs::create_dir_all(&dir)?;
+        let vault = Self::open(dir)?;
+
+        let starter_notes: &[(&str, &str)] = &[
+            (
+                "Welcome to MyNotion.md",
+                r#"---
+title: Welcome to MyNotion
+icon: "📝"
+tags:
+  - guide
+  - getting-started
+status: In Progress
+priority: High
+---
+
+# Welcome to MyNotion
+
+> [!tip] Local-First Markdown Vault
+> Every note is a plain `.md` file stored directly inside your chosen folder. Images live in `assets/`, and all indexes stay cleanly in AppData.
+
+## Rich Notion Blocks
+
+<details>
+<summary>Toggle block: What works out of the box?</summary>
+
+- Slash commands (`/`) for headings, callouts, toggles, columns, math, and Mermaid
+- Inline AI & Vault-aware Agent with Diff approval cards
+- `[[Architecture Notes]]` and `[[Project Tracker|Database Tracker]]` wikilinks
+
+</details>
+
+:::columns
+:::column
+### Tasks Checklist
+- [x] Create your local Markdown vault
+- [ ] Explore [[Architecture Notes]]
+- [ ] Open [[Project Tracker]] in Table or Kanban view
+:::
+:::column
+### Code & Math
+```ts title="hello.ts"
+export function greet(vault: string): string {
+  return `Hello, ${vault}!`;
+}
+```
+Inline math: $E = mc^2$.
+:::
+:::
+
+```mermaid
+flowchart LR
+  Markdown[".md Files"] --> Editor["Notion Block Editor"]
+  Markdown --> Index["SQLite FTS5 Index"]
+  Index --> Agent["AI Agent + MCP"]
+```
+"#,
+            ),
+            (
+                "Architecture Notes.md",
+                r#"---
+title: "Architecture: Local Storage & Sync"
+icon: "🧱"
+tags:
+  - architecture
+  - rust
+status: Done
+priority: Medium
+---
+
+# Architecture Notes
+
+Linked from [[Welcome to MyNotion]].
+
+## Key Guarantees
+
+| Component | Storage Location | Purpose |
+|---|---|---|
+| Notes | `<vault>/*.md` | Human-readable Git-friendly notes |
+| Images | `<vault>/assets/` | Relative asset links |
+| Index | AppData `vaults/<hash>` | FTS5 search, backlinks, and view schemas |
+
+$$
+\text{Vault ID} = \text{SHA256}(\text{canonical\_vault\_path})
+$$
+
+```rust title="sandbox.rs"
+// Every vault path is canonicalized and checked against the vault root.
+pub fn is_safe_subpath(root: &std::path::Path, target: &std::path::Path) -> bool {
+    target.starts_with(root)
+}
+```
+"#,
+            ),
+            (
+                "Project Tracker.md",
+                r#"---
+title: Project Tracker
+icon: "📊"
+tags:
+  - database
+  - planning
+status: Todo
+priority: High
+---
+
+# Project Tracker
+
+Track notes across your vault using YAML Frontmatter properties (`status`, `priority`, `tags`) or switch any folder to Table / Kanban view.
+
+```database
+source: "."
+view: table
+groupBy: status
+columns:
+  - title
+  - status
+  - priority
+  - tags
+sort:
+  field: priority
+  direction: desc
+```
+
+Related pages: [[Welcome to MyNotion]] and [[Architecture Notes]].
+"#,
+            ),
+        ];
+
+        for (rel_path, content) in starter_notes {
+            let (abs, _) = vault.resolve_non_empty(rel_path)?;
+            if std::fs::symlink_metadata(&abs).is_err() {
+                vault.write_note_atomic(rel_path, content)?;
+            }
+        }
+
+        Ok(vault)
+    }
+}
+
+fn flatten_tree_files(nodes: &[VaultTreeNode], out: &mut Vec<String>) {
+    for node in nodes {
+        if node.is_dir {
+            flatten_tree_files(&node.children, out);
+        } else {
+            out.push(node.rel_path.clone());
+        }
+    }
+}
+
+pub fn is_markdown_filename(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+fn metadata_mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn write_bytes_atomic(abs: &Path, bytes: &[u8]) -> Result<i64, VaultError> {
+    let parent = abs.parent().ok_or_else(|| {
+        VaultError::InvalidPath(format!("missing parent directory for {}", abs.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".mynotion-tmp-{}-{seq}.tmp", std::process::id()));
+
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(VaultError::Io(err));
+        }
+    }
+
+    let mut rename_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp_path, abs) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == ErrorKind::PermissionDenied
+                    && attempt < 3 =>
+            {
+                rename_err = Some(err);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                rename_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    if let Some(err) = rename_err {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(VaultError::Io(err));
+    }
+
+    let meta = std::fs::metadata(abs)?;
+    Ok(metadata_mtime_ms(&meta))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_paths::AppPaths;
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    fn create_dir_junction_or_symlink(link: &std::path::Path, target: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mklink /J");
+            assert!(
+                status.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("create symlink");
+        }
+    }
+
+    #[test]
+    fn test_sandbox_rejects_traversal_and_normalizes_windows_paths() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.md"), "top secret").unwrap();
+
+        let vault = VaultFs::open(vault_dir.clone()).unwrap();
+
+        let (abs, norm) = vault.resolve_safe("dir\\sub\\a.md").unwrap();
+        assert_eq!(norm, "dir/sub/a.md");
+        assert!(abs.starts_with(vault.root()));
+
+        assert!(matches!(
+            vault.resolve_safe("../outside.md"),
+            Err(VaultError::PathEscape(_))
+        ));
+        assert!(matches!(
+            vault.resolve_safe("dir/../../outside.md"),
+            Err(VaultError::PathEscape(_))
+        ));
+        assert!(matches!(
+            vault.resolve_safe("C:\\outside.md"),
+            Err(VaultError::PathEscape(_))
+        ));
+        assert!(matches!(
+            vault.resolve_safe("/outside.md"),
+            Err(VaultError::PathEscape(_))
+        ));
+
+        let junction_path = vault_dir.join("escape_link");
+        create_dir_junction_or_symlink(&junction_path, &outside_dir);
+
+        assert!(matches!(
+            vault.resolve_safe("escape_link"),
+            Err(VaultError::PathEscape(_))
+        ));
+        assert!(matches!(
+            vault.resolve_safe("escape_link/secret.md"),
+            Err(VaultError::PathEscape(_))
+        ));
+    }
+
+    #[test]
+    fn test_atomic_write_and_hash_receipt() {
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+
+        let body = "---\ntitle: \"测试笔记\"\n---\n\n# Hello Rust\n";
+        let receipt = vault.write_note_atomic("notes/hello.md", body).unwrap();
+        assert_eq!(receipt.rel_path, "notes/hello.md");
+        assert_eq!(receipt.hash.len(), 64);
+        assert!(receipt.mtime_ms > 0);
+
+        let disk_bytes = std::fs::read(vault.root().join("notes").join("hello.md")).unwrap();
+        assert_eq!(disk_bytes, body.as_bytes());
+
+        let dir_entries: Vec<String> = std::fs::read_dir(vault.root().join("notes"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(dir_entries, vec!["hello.md".to_string()]);
+
+        let read_back = vault.read_note("notes/hello.md").unwrap();
+        assert_eq!(read_back.content, body);
+        assert_eq!(read_back.hash, receipt.hash);
+        assert_eq!(read_back.rel_path, "notes/hello.md");
+    }
+
+    #[test]
+    fn test_sanitize_filename_windows_chars_and_collisions() {
+        let sanitized = VaultFs::sanitize_filename("HTTP/2 vs gRPC: 性能对比?");
+        for illegal in [':', '/', '\\', '?', '*', '<', '>', '|', '"'] {
+            assert!(
+                !sanitized.contains(illegal),
+                "sanitized '{sanitized}' still contains '{illegal}'"
+            );
+        }
+        assert!(sanitized.contains("性能对比"));
+        assert!(!sanitized.is_empty());
+
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+
+        let p1 = vault
+            .allocate_unique_note_path("docs", "HTTP/2 vs gRPC: 性能对比?")
+            .unwrap();
+        assert!(p1.starts_with("docs/") && p1.ends_with(".md"));
+        vault.write_note_atomic(&p1, "# First").unwrap();
+
+        let p2 = vault
+            .allocate_unique_note_path("docs", "HTTP/2 vs gRPC: 性能对比?")
+            .unwrap();
+        assert_ne!(p2, p1);
+        assert!(p2.starts_with("docs/") && p2.ends_with("-2.md"));
+        vault.write_note_atomic(&p2, "# Second").unwrap();
+
+        let p3 = vault
+            .allocate_unique_note_path("docs", "HTTP/2 vs gRPC: 性能对比?")
+            .unwrap();
+        assert!(p3.ends_with("-3.md"));
+    }
+
+    #[test]
+    fn test_save_asset_computes_depth_relative_path() {
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+        let saved = vault
+            .save_asset("backend/rust/note.md", &png_bytes, "png")
+            .unwrap();
+        assert!(saved.asset_rel_path.starts_with("assets/"));
+        assert!(saved.asset_rel_path.ends_with(".png"));
+        assert!(saved.markdown_rel_path.starts_with("../../assets/"));
+        assert_eq!(
+            saved.markdown_rel_path,
+            format!("../../{}", saved.asset_rel_path)
+        );
+
+        let disk_asset = vault.root().join(&saved.asset_rel_path);
+        assert!(disk_asset.is_file());
+        assert_eq!(std::fs::read(&disk_asset).unwrap(), png_bytes);
+
+        let saved_root = vault.save_asset("note.md", &png_bytes, ".PNG").unwrap();
+        assert_eq!(saved_root.markdown_rel_path, saved_root.asset_rel_path);
+    }
+
+    #[test]
+    fn test_appdata_isolation_never_writes_inside_vault() {
+        let tmp = tempdir().unwrap();
+        let vault_root = tmp.path().join("my-vault");
+        let app_data_root = tmp.path().join("appdata");
+        std::fs::create_dir_all(&vault_root).unwrap();
+
+        let vault = VaultFs::open(vault_root.clone()).unwrap();
+        vault.write_note_atomic("intro.md", "# Intro").unwrap();
+
+        let app_paths = AppPaths::new(app_data_root.clone());
+        let global_dir = app_paths.ensure_global_dir().unwrap();
+        let vault_data_dir = app_paths.ensure_vault_dir(vault.root()).unwrap();
+
+        assert_eq!(global_dir, app_data_root.join("global"));
+        assert!(global_dir.is_dir());
+
+        let raw_canon = std::fs::canonicalize(&vault_root).unwrap();
+        assert_eq!(vault_data_dir, app_paths.vault_dir(&raw_canon));
+        let hash_segment = vault_data_dir.file_name().unwrap().to_string_lossy();
+        assert_eq!(hash_segment.len(), 64);
+        assert!(vault_data_dir.starts_with(app_data_root.join("vaults")));
+        assert!(vault_data_dir.is_dir());
+
+        let vault_entries: Vec<PathBuf> = std::fs::read_dir(&vault_root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(vault_entries, vec![vault_root.join("intro.md")]);
+    }
+
+    #[test]
+    fn test_starter_vault_list_tree_create_folder_and_trash() {
+        let tmp = tempdir().unwrap();
+        let starter_dir = tmp.path().join("starter");
+
+        let vault = VaultFs::create_starter_vault(starter_dir).unwrap();
+        let md_files = vault.list_md_files().unwrap();
+        assert_eq!(md_files.len(), 3);
+        assert!(md_files.contains(&"Welcome to MyNotion.md".to_string()));
+        assert!(md_files.contains(&"Architecture Notes.md".to_string()));
+        assert!(md_files.contains(&"Project Tracker.md".to_string()));
+
+        // Hidden entries and root assets/ must be excluded from list_tree.
+        std::fs::create_dir_all(vault.root().join(".git")).unwrap();
+        std::fs::write(vault.root().join(".git").join("HEAD"), "ref: refs/heads/main").unwrap();
+        std::fs::create_dir_all(vault.root().join("assets")).unwrap();
+        std::fs::write(vault.root().join("assets").join("pic.png"), [1, 2, 3]).unwrap();
+
+        let created_dir = vault.create_folder("projects\\rust").unwrap();
+        assert_eq!(created_dir, "projects/rust");
+
+        let tree = vault.list_tree().unwrap();
+        assert!(tree[0].is_dir);
+        assert_eq!(tree[0].name, "projects");
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].rel_path, "projects/rust");
+        assert!(!tree.iter().any(|n| n.name == ".git" || n.name == "assets"));
+
+        vault.write_note_atomic("projects/rust/temp.md", "# Temp").unwrap();
+        vault.delete_to_trash("projects/rust/temp.md").unwrap();
+        assert!(matches!(
+            vault.read_note("projects/rust/temp.md"),
+            Err(VaultError::NotFound(_))
+        ));
+    }
+}
