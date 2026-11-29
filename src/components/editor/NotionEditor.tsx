@@ -1,0 +1,464 @@
+import { EditorContent, useEditor } from "@tiptap/react";
+import "katex/dist/katex.min.css";
+import { FileText, Upload } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  parseMarkdownToTiptap,
+  serializeTiptapToMarkdown,
+} from "../../lib/markdown";
+import { getFoldState, saveVaultAsset, setFoldState } from "../../lib/tauri";
+import { BubbleMenuBar } from "./BubbleMenuBar";
+import { DragHandleMenu } from "./DragHandleMenu";
+import {
+  createNotionExtensions,
+  HEADING_FOLD_PLUGIN_KEY,
+} from "./extensions";
+import type { WikilinkSuggestionState } from "./extensions/WikilinkNode";
+import {
+  createSlashCommandExtension,
+  SlashMenu,
+  type SlashMenuState,
+} from "./SlashMenu";
+import type { NotionEditorProps } from "./types";
+
+export type {
+  InlineAiTrigger,
+  NoteSummary,
+  NotionEditorProps,
+  TocHeading,
+} from "./types";
+
+interface WikilinkSuggestPopoverProps {
+  state: WikilinkSuggestionState | null;
+  selectedIndex: number;
+  onSelectIndex: (idx: number) => void;
+}
+
+function WikilinkSuggestPopover({
+  state,
+  selectedIndex,
+  onSelectIndex,
+}: WikilinkSuggestPopoverProps) {
+  const [coords, setCoords] = useState<{ left: number; top: number }>({
+    left: 24,
+    top: 80,
+  });
+
+  useEffect(() => {
+    if (!state?.active || !state.clientRect) {
+      return;
+    }
+    try {
+      const rect = state.clientRect();
+      if (rect) {
+        setCoords({
+          left: Math.min(Math.max(12, rect.left), Math.max(12, window.innerWidth - 280)),
+          top: Math.min(Math.max(12, rect.bottom + 6), Math.max(12, window.innerHeight - 260)),
+        });
+      }
+    } catch {
+      // Ignore layout errors in jsdom.
+    }
+  }, [state]);
+
+  if (!state?.active) {
+    return null;
+  }
+
+  return (
+    <div
+      role="listbox"
+      aria-label="Wikilink suggestions"
+      style={{ position: "fixed", left: coords.left, top: coords.top }}
+      className="z-50 max-h-64 w-72 overflow-y-auto rounded-lg border border-stone-200 bg-white p-1.5 shadow-xl"
+    >
+      {state.items.length === 0 ? (
+        <div className="px-3 py-2 text-xs text-stone-400">
+          No matching notes for &ldquo;[[{state.query}&rdquo;
+        </div>
+      ) : (
+        state.items.map((item, idx) => (
+          <button
+            key={item.note.relPath}
+            type="button"
+            onMouseEnter={() => onSelectIndex(idx)}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => state.selectItem(item)}
+            className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left ${
+              idx === selectedIndex
+                ? "bg-stone-100 text-stone-900"
+                : "text-stone-700 hover:bg-stone-50"
+            }`}
+          >
+            {item.note.icon ? (
+              <span className="text-sm">{item.note.icon}</span>
+            ) : (
+              <FileText className="h-3.5 w-3.5 shrink-0 text-stone-400" />
+            )}
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-xs font-medium">
+                {item.displayLabel}
+              </span>
+              <span className="block truncate text-[11px] text-stone-400">
+                {item.subtitle}
+              </span>
+            </span>
+          </button>
+        ))
+      )}
+    </div>
+  );
+}
+
+export function NotionEditor({
+  notePath,
+  initialRaw,
+  notesCatalog = [],
+  onContentChange,
+  onOpenWikilink,
+  onTriggerInlineAi,
+  onHeadingsChange,
+  renderDatabaseBlock,
+  onEditorReady,
+  readOnly = false,
+  className = "",
+}: NotionEditorProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const notePathRef = useRef(notePath);
+  const notesCatalogRef = useRef(notesCatalog);
+  const onContentChangeRef = useRef(onContentChange);
+  const onOpenWikilinkRef = useRef(onOpenWikilink);
+  const onTriggerInlineAiRef = useRef(onTriggerInlineAi);
+  const onHeadingsChangeRef = useRef(onHeadingsChange);
+  const renderDatabaseBlockRef = useRef(renderDatabaseBlock);
+  const onEditorReadyRef = useRef(onEditorReady);
+
+  const originalRawRef = useRef(initialRaw);
+  const lastEmittedRawRef = useRef(initialRaw);
+  const loadedNotePathRef = useRef(notePath);
+  const isExternalSyncRef = useRef(false);
+
+  notePathRef.current = notePath;
+  notesCatalogRef.current = notesCatalog;
+  onContentChangeRef.current = onContentChange;
+  onOpenWikilinkRef.current = onOpenWikilink;
+  onTriggerInlineAiRef.current = onTriggerInlineAi;
+  onHeadingsChangeRef.current = onHeadingsChange;
+  renderDatabaseBlockRef.current = renderDatabaseBlock;
+  onEditorReadyRef.current = onEditorReady;
+
+  const [slashState, setSlashState] = useState<SlashMenuState | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const slashStateRef = useRef<SlashMenuState | null>(null);
+  const slashIndexRef = useRef(0);
+
+  const [wikilinkState, setWikilinkState] =
+    useState<WikilinkSuggestionState | null>(null);
+  const [wikilinkIndex, setWikilinkIndex] = useState(0);
+  const wikilinkStateRef = useRef<WikilinkSuggestionState | null>(null);
+  const wikilinkIndexRef = useRef(0);
+
+  const [imageModalOpen, setImageModalOpen] = useState(false);
+  const [imageUrlDraft, setImageUrlDraft] = useState("");
+
+  slashStateRef.current = slashState;
+  slashIndexRef.current = slashIndex;
+  wikilinkStateRef.current = wikilinkState;
+  wikilinkIndexRef.current = wikilinkIndex;
+
+  const initialDoc = useMemo(
+    () => parseMarkdownToTiptap(initialRaw).doc,
+    // Intentionally computed once for initial editor mount; subsequent syncs go through setContent.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const extensions = useMemo(() => {
+    const slashExtension = createSlashCommandExtension({
+      onStateChange: (next) => {
+        setSlashState(next);
+        setSlashIndex(0);
+      },
+      onKeyDown: (event) => {
+        const current = slashStateRef.current;
+        if (!current?.active || current.items.length === 0) {
+          return false;
+        }
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setSlashIndex((prev) => (prev + 1) % current.items.length);
+          return true;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setSlashIndex(
+            (prev) => (prev - 1 + current.items.length) % current.items.length,
+          );
+          return true;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          const item = current.items[slashIndexRef.current] ?? current.items[0];
+          if (item) {
+            current.selectItem(item);
+          }
+          return true;
+        }
+        return false;
+      },
+      onTriggerInlineAi: () => onTriggerInlineAiRef.current,
+      onRequestImageInsert: () => setImageModalOpen(true),
+    });
+
+    return createNotionExtensions({
+      getNotePath: () => notePathRef.current,
+      getNotesCatalog: () => notesCatalogRef.current,
+      onOpenWikilink: (target) => onOpenWikilinkRef.current?.(target),
+      onWikilinkSuggestionChange: (next) => {
+        setWikilinkState(next);
+        setWikilinkIndex(0);
+      },
+      onWikilinkSuggestionKeyDown: (event) => {
+        const current = wikilinkStateRef.current;
+        if (!current?.active || current.items.length === 0) {
+          return false;
+        }
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setWikilinkIndex((prev) => (prev + 1) % current.items.length);
+          return true;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setWikilinkIndex(
+            (prev) => (prev - 1 + current.items.length) % current.items.length,
+          );
+          return true;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          const item =
+            current.items[wikilinkIndexRef.current] ?? current.items[0];
+          if (item) {
+            current.selectItem(item);
+          }
+          return true;
+        }
+        return false;
+      },
+      getRenderDatabaseBlock: () => renderDatabaseBlockRef.current,
+      onFoldChange: (collapsedIds) => {
+        void setFoldState(notePathRef.current, collapsedIds);
+      },
+      onHeadingsChange: (headings) => {
+        onHeadingsChangeRef.current?.(headings);
+      },
+      slashExtension,
+    });
+  }, []);
+
+  const editor = useEditor({
+    extensions,
+    content: initialDoc,
+    editable: !readOnly,
+    immediatelyRender: true,
+    onCreate: ({ editor: created }) => {
+      onEditorReadyRef.current?.(created);
+    },
+    onDestroy: () => {
+      onEditorReadyRef.current?.(null);
+    },
+    onUpdate: ({ editor: updated, transaction }) => {
+      if (isExternalSyncRef.current || !transaction.docChanged) {
+        return;
+      }
+      const nextRaw = serializeTiptapToMarkdown(
+        updated.getJSON(),
+        originalRawRef.current,
+      );
+      lastEmittedRawRef.current = nextRaw;
+      originalRawRef.current = nextRaw;
+      onContentChangeRef.current(nextRaw);
+    },
+  });
+
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) {
+      return;
+    }
+    editor.setEditable(!readOnly, false);
+  }, [editor, readOnly]);
+
+  // Sync note switches or external reloads without triggering onContentChange.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) {
+      return;
+    }
+    const noteChanged = loadedNotePathRef.current !== notePath;
+    const rawChangedExternally = initialRaw !== lastEmittedRawRef.current;
+    if (!noteChanged && !rawChangedExternally) {
+      return;
+    }
+
+    loadedNotePathRef.current = notePath;
+    originalRawRef.current = initialRaw;
+    lastEmittedRawRef.current = initialRaw;
+
+    isExternalSyncRef.current = true;
+    try {
+      const parsed = parseMarkdownToTiptap(initialRaw);
+      editor.commands.setContent(parsed.doc, { emitUpdate: false });
+      if (noteChanged) {
+        editor.view.dispatch(
+          editor.state.tr.setMeta(HEADING_FOLD_PLUGIN_KEY, {
+            setIds: [],
+          }),
+        );
+      }
+    } finally {
+      isExternalSyncRef.current = false;
+    }
+  }, [editor, notePath, initialRaw]);
+
+  // Hydrate persisted outline heading folds for the active notePath.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) {
+      return;
+    }
+    let cancelled = false;
+    void getFoldState(notePath)
+      .then((collapsedIds) => {
+        if (cancelled || editor.isDestroyed) {
+          return;
+        }
+        editor.view.dispatch(
+          editor.state.tr.setMeta(HEADING_FOLD_PLUGIN_KEY, {
+            setIds: collapsedIds,
+          }),
+        );
+      })
+      .catch(() => {
+        // Ignore IPC errors outside Tauri runtime.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [editor, notePath]);
+
+  const handleInsertImageUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = imageUrlDraft.trim();
+    if (trimmed && editor) {
+      editor.chain().focus().setImage({ src: trimmed }).run();
+    }
+    setImageUrlDraft("");
+    setImageModalOpen(false);
+  };
+
+  const handleUploadImageFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file || !editor) {
+      return;
+    }
+    try {
+      const ext = file.name.split(".").pop()?.toLowerCase() || "png";
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const saved = await saveVaultAsset(notePathRef.current, bytes, ext);
+      if (!editor.isDestroyed) {
+        editor
+          .chain()
+          .focus()
+          .setImage({ src: saved.markdown_rel_path, alt: file.name })
+          .run();
+      }
+    } catch {
+      // Ignore asset upload failure without breaking modal state.
+    } finally {
+      setImageModalOpen(false);
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className={`mynotion-editor-root relative w-full ${className}`}
+    >
+      <DragHandleMenu
+        editor={editor}
+        notePath={notePath}
+        containerRef={containerRef}
+        onTriggerInlineAi={onTriggerInlineAi}
+      />
+
+      <BubbleMenuBar editor={editor} onTriggerInlineAi={onTriggerInlineAi} />
+
+      <EditorContent
+        editor={editor}
+        className="mynotion-prose min-h-[320px] pl-12 pr-6 py-4 focus:outline-none"
+      />
+
+      <SlashMenu
+        state={slashState}
+        selectedIndex={slashIndex}
+        onSelectIndex={setSlashIndex}
+      />
+
+      <WikilinkSuggestPopover
+        state={wikilinkState}
+        selectedIndex={wikilinkIndex}
+        onSelectIndex={setWikilinkIndex}
+      />
+
+      {imageModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20">
+          <div className="w-80 rounded-xl border border-stone-200 bg-white p-4 shadow-2xl">
+            <h3 className="mb-2 text-sm font-semibold text-stone-900">
+              Insert Image
+            </h3>
+            <form onSubmit={handleInsertImageUrl} className="space-y-2">
+              <input
+                type="url"
+                placeholder="Paste image URL or relative path..."
+                value={imageUrlDraft}
+                onChange={(e) => setImageUrlDraft(e.target.value)}
+                className="w-full rounded border border-stone-200 px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-stone-200 px-2.5 py-1 text-xs text-stone-700 hover:bg-stone-50">
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Upload File</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => void handleUploadImageFile(e)}
+                  />
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setImageModalOpen(false)}
+                    className="rounded px-2.5 py-1 text-xs text-stone-500 hover:bg-stone-100"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded bg-stone-900 px-3 py-1 text-xs font-medium text-white hover:bg-stone-800"
+                  >
+                    Embed
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default NotionEditor;

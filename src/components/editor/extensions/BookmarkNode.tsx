@@ -1,0 +1,306 @@
+import { mergeAttributes, Node } from "@tiptap/core";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { NodeViewWrapper, ReactNodeViewRenderer, type ReactNodeViewProps } from "@tiptap/react";
+import { ExternalLink, Globe, RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { fetchBookmarkMetadata } from "../../../lib/tauri";
+
+declare module "@tiptap/core" {
+  interface Commands<ReturnType> {
+    bookmark: {
+      insertBookmark: (url?: string) => ReturnType;
+    };
+  }
+}
+
+function getHostnameLabel(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function BookmarkNodeView({ node, updateAttributes, editor }: ReactNodeViewProps) {
+  const url = String(node.attrs.url ?? "");
+  const title = typeof node.attrs.title === "string" ? node.attrs.title : null;
+  const description =
+    typeof node.attrs.description === "string" ? node.attrs.description : null;
+  const favicon = typeof node.attrs.favicon === "string" ? node.attrs.favicon : null;
+
+  const [draftUrl, setDraftUrl] = useState(url);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [faviconBroken, setFaviconBroken] = useState(false);
+
+  const hydrateUrl = async (targetUrl: string): Promise<void> => {
+    const trimmed = targetUrl.trim();
+    if (!trimmed) {
+      return;
+    }
+    setLoading(true);
+    setErrorMsg(null);
+    setFaviconBroken(false);
+    try {
+      const meta = await fetchBookmarkMetadata(trimmed);
+      updateAttributes({
+        url: meta.url || trimmed,
+        title: meta.title || getHostnameLabel(trimmed),
+        description: meta.description ?? null,
+        favicon: meta.favicon ?? null,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+      updateAttributes({
+        url: trimmed,
+        title: getHostnameLabel(trimmed),
+        description: null,
+        favicon: null,
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (!url) {
+    return (
+      <NodeViewWrapper
+        className="mynotion-bookmark-card my-2 rounded-lg border border-stone-200 bg-stone-50 p-3"
+        data-type="bookmark"
+      >
+        <form
+          contentEditable={false}
+          className="flex items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void hydrateUrl(draftUrl);
+          }}
+        >
+          <Globe className="h-4 w-4 shrink-0 text-stone-400" />
+          <input
+            type="url"
+            aria-label="Bookmark URL"
+            placeholder="https://example.com..."
+            value={draftUrl}
+            readOnly={!editor.isEditable}
+            onChange={(e) => setDraftUrl(e.target.value)}
+            className="min-w-0 flex-1 rounded border border-stone-200 bg-white px-2.5 py-1 text-xs text-stone-800 focus:border-blue-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={loading || !draftUrl.trim()}
+            className="rounded bg-stone-900 px-3 py-1 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+          >
+            {loading ? "Fetching..." : "Create Bookmark"}
+          </button>
+        </form>
+      </NodeViewWrapper>
+    );
+  }
+
+  return (
+    <NodeViewWrapper
+      className="mynotion-bookmark-card my-2 rounded-lg border border-stone-200 bg-white transition-colors hover:bg-stone-50/70"
+      data-type="bookmark"
+    >
+      <div
+        className="flex items-center justify-between gap-3 p-3"
+        contentEditable={false}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            {favicon && !faviconBroken ? (
+              <img
+                src={favicon}
+                alt=""
+                className="h-4 w-4 shrink-0 rounded-sm object-contain"
+                onError={() => setFaviconBroken(true)}
+              />
+            ) : (
+              <Globe className="h-4 w-4 shrink-0 text-stone-400" />
+            )}
+            <span className="truncate text-sm font-medium text-stone-900">
+              {title || getHostnameLabel(url)}
+            </span>
+          </div>
+          {description && (
+            <p className="mt-1 line-clamp-2 text-xs text-stone-500">{description}</p>
+          )}
+          <div className="mt-1.5 flex items-center gap-2 text-[11px] text-stone-400">
+            <span className="truncate">{url}</span>
+            {errorMsg && (
+              <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">
+                Offline card
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {editor.isEditable && (
+            <button
+              type="button"
+              aria-label="Refresh bookmark metadata"
+              disabled={loading}
+              onClick={() => void hydrateUrl(url)}
+              className="rounded p-1.5 text-stone-500 hover:bg-stone-200/60 hover:text-stone-800 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            </button>
+          )}
+          {/^https?:\/\//i.test(url.trim()) && (
+            <a
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Open bookmark URL"
+              className="rounded p-1.5 text-stone-500 hover:bg-stone-200/60 hover:text-stone-800"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          )}
+        </div>
+      </div>
+    </NodeViewWrapper>
+  );
+}
+
+const STANDALONE_URL_RE = /^https?:\/\/[^\s<>"]+$/i;
+const BOOKMARK_PASTE_KEY = new PluginKey("bookmarkUrlPaste");
+
+export const BookmarkNode = Node.create({
+  name: "bookmark",
+  group: "block",
+  atom: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      url: { default: "" },
+      title: { default: null },
+      description: { default: null },
+      favicon: { default: null },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'div[data-type="bookmark"]' }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return [
+      "div",
+      mergeAttributes(HTMLAttributes, { "data-type": "bookmark" }),
+    ];
+  },
+
+  addCommands() {
+    return {
+      insertBookmark:
+        (url = "") =>
+        ({ commands, editor }) => {
+          const trimmed = url.trim();
+          const inserted = commands.insertContent({
+            type: this.name,
+            attrs: {
+              url: trimmed,
+              title: trimmed ? getHostnameLabel(trimmed) : null,
+              description: null,
+              favicon: null,
+            },
+          });
+          if (inserted && trimmed) {
+            void fetchBookmarkMetadata(trimmed)
+              .then((meta) => {
+                if (editor.isDestroyed) {
+                  return;
+                }
+                const { doc } = editor.state;
+                doc.descendants((n, pos) => {
+                  if (n.type.name === this.name && n.attrs.url === trimmed) {
+                    editor.view.dispatch(
+                      editor.state.tr.setNodeMarkup(pos, undefined, {
+                        url: meta.url || trimmed,
+                        title: meta.title || getHostnameLabel(trimmed),
+                        description: meta.description ?? null,
+                        favicon: meta.favicon ?? null,
+                      }),
+                    );
+                    return false;
+                  }
+                  return true;
+                });
+              })
+              .catch(() => {
+                // Keep offline fallback card cleanly.
+              });
+          }
+          return inserted;
+        },
+    };
+  },
+
+  addProseMirrorPlugins() {
+    const nodeType = this.type;
+    return [
+      new Plugin({
+        key: BOOKMARK_PASTE_KEY,
+        props: {
+          handlePaste: (view, event) => {
+            const plain = event.clipboardData?.getData("text/plain")?.trim() ?? "";
+            if (!STANDALONE_URL_RE.test(plain)) {
+              return false;
+            }
+            const { state } = view;
+            const { selection } = state;
+            if (!selection.empty) {
+              return false;
+            }
+            const parent = selection.$from.parent;
+            if (parent.type.name !== "paragraph" || parent.textContent.trim().length > 0) {
+              return false;
+            }
+            event.preventDefault();
+            const from = selection.$from.before();
+            const to = selection.$from.after();
+            const node = nodeType.create({
+              url: plain,
+              title: getHostnameLabel(plain),
+              description: null,
+              favicon: null,
+            });
+            view.dispatch(state.tr.replaceWith(from, to, node));
+            void fetchBookmarkMetadata(plain)
+              .then((meta) => {
+                if (this.editor.isDestroyed) {
+                  return;
+                }
+                this.editor.state.doc.descendants((n, pos) => {
+                  if (n.type.name === nodeType.name && n.attrs.url === plain) {
+                    this.editor.view.dispatch(
+                      this.editor.state.tr.setNodeMarkup(pos, undefined, {
+                        url: meta.url || plain,
+                        title: meta.title || getHostnameLabel(plain),
+                        description: meta.description ?? null,
+                        favicon: meta.favicon ?? null,
+                      }),
+                    );
+                    return false;
+                  }
+                  return true;
+                });
+              })
+              .catch(() => {
+                // Keep offline card on SSRF rejection or network failure.
+              });
+            return true;
+          },
+        },
+      }),
+    ];
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(BookmarkNodeView);
+  },
+});
