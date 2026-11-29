@@ -25,11 +25,20 @@ pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Normalize a canonical vault root path into a stable cross-call key for hashing.
+/// Normalize a canonical path into a stable cross-call key for hashing and cycle/cache lookups.
+/// Strips Windows verbatim prefixes, converts `\` to `/`, and lowercases on Windows.
 pub fn canonical_vault_key(canonical_vault: &Path) -> String {
-    strip_windows_verbatim(canonical_vault)
+    let normalized = strip_windows_verbatim(canonical_vault)
         .to_string_lossy()
-        .replace('\\', "/")
+        .replace('\\', "/");
+    #[cfg(windows)]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
 }
 
 /// Resolves AppData directories strictly outside any user Vault directory:
@@ -116,5 +125,24 @@ impl AppPaths {
         let dir = self.vault_dir(canonical_vault);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vault_dir_key_normalizes_verbatim_and_windows_case() {
+        let paths = AppPaths::new(PathBuf::from("appdata"));
+        let standard = Path::new(r"C:\Users\Dev\MyVault");
+        let verbatim = Path::new(r"\\?\C:\Users\Dev\MyVault");
+        assert_eq!(paths.vault_dir(standard), paths.vault_dir(verbatim));
+
+        #[cfg(windows)]
+        {
+            let lower = Path::new(r"c:\users\dev\myvault");
+            assert_eq!(paths.vault_dir(standard), paths.vault_dir(lower));
+        }
     }
 }

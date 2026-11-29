@@ -20,21 +20,33 @@ pub struct SelfWriteTracker {
 }
 
 impl SelfWriteTracker {
+    fn normalize_key(rel_path: &str) -> String {
+        let posix = rel_path.replace('\\', "/");
+        #[cfg(windows)]
+        {
+            posix.to_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            posix
+        }
+    }
+
     /// Record an internal write for `rel_path` with content `hash`.
     /// Call this BEFORE writing/renaming on disk to prevent watcher races.
     pub fn record(&self, rel_path: &str, hash: &str) {
-        let norm = rel_path.replace('\\', "/");
+        let key = Self::normalize_key(rel_path);
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         Self::prune_expired(&mut map);
-        map.insert(norm, (hash.to_string(), Instant::now()));
+        map.insert(key, (hash.to_string(), Instant::now()));
     }
 
     /// Return true if `(rel_path, hash)` matches a non-expired internal write.
     pub fn is_suppressed(&self, rel_path: &str, hash: &str) -> bool {
-        let norm = rel_path.replace('\\', "/");
+        let key = Self::normalize_key(rel_path);
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         Self::prune_expired(&mut map);
-        map.get(&norm)
+        map.get(&key)
             .is_some_and(|(recorded_hash, _)| recorded_hash == hash)
     }
 
@@ -449,6 +461,65 @@ mod tests {
             removed,
             VaultWatchEvent::Removed {
                 rel_path: "sub/new.md".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_watcher_suppresses_self_write_with_windows_case_mismatch() {
+        let tracker = SelfWriteTracker::default();
+        tracker.record("Notes\\Todo.md", "abc123");
+        #[cfg(windows)]
+        assert!(tracker.is_suppressed("notes/todo.md", "abc123"));
+
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        vault
+            .write_note_atomic("Notes/Todo.md", "# Initial")
+            .unwrap();
+
+        let self_writes = Arc::new(SelfWriteTracker::default());
+        let (tx, rx) = mpsc::channel::<VaultWatchEvent>();
+        let _watcher = VaultWatcher::start(
+            vault.root().to_path_buf(),
+            self_writes.clone(),
+            Box::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )
+        .unwrap();
+
+        std::thread::sleep(Duration::from_millis(50));
+
+        let updated = "# Self Write Via Different Case\n";
+        let updated_hash = sha256_hex(updated.as_bytes());
+        #[cfg(windows)]
+        let write_rel = "notes\\todo.md";
+        #[cfg(not(windows))]
+        let write_rel = "Notes/Todo.md";
+
+        self_writes.record(write_rel, &updated_hash);
+        vault.write_note_atomic(write_rel, updated).unwrap();
+
+        let spurious = rx.recv_timeout(Duration::from_millis(450));
+        assert!(
+            spurious.is_err(),
+            "expected case-insensitive self-write suppression on Windows, got {:?}",
+            spurious.ok()
+        );
+
+        let external = "# External Edit\n";
+        let external_hash = sha256_hex(external.as_bytes());
+        std::fs::write(vault.root().join("Notes").join("Todo.md"), external).unwrap();
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected external Modified event");
+        assert_eq!(
+            ev,
+            VaultWatchEvent::Modified {
+                rel_path: "Notes/Todo.md".to_string(),
+                hash: external_hash,
             }
         );
     }

@@ -1,6 +1,7 @@
-pub use crate::app_paths::{sha256_hex, strip_windows_verbatim};
+pub use crate::app_paths::{canonical_vault_key, sha256_hex, strip_windows_verbatim};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as CmpOrdering;
+use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,26 +142,40 @@ impl VaultFs {
         }
 
         let mut abs = self.root.clone();
+        let mut resolved_segments = Vec::with_capacity(segments.len());
         for seg in &segments {
             abs.push(seg);
             match std::fs::symlink_metadata(&abs) {
-                Ok(_) => {
+                Ok(sym_meta) => {
                     let canon = std::fs::canonicalize(&abs)
                         .map_err(|_| VaultError::PathEscape(rel_path.to_string()))?;
                     let clean_canon = strip_windows_verbatim(&canon);
                     if !clean_canon.starts_with(&self.root) {
                         return Err(VaultError::PathEscape(rel_path.to_string()));
                     }
+                    if !sym_meta.file_type().is_symlink() {
+                        if let Some(actual_name) =
+                            clean_canon.file_name().and_then(|name| name.to_str())
+                        {
+                            // Sync existing segment casing with on-disk canonical casing (e.g. NTFS).
+                            abs.pop();
+                            abs.push(actual_name);
+                            resolved_segments.push(actual_name.to_string());
+                            continue;
+                        }
+                    }
+                    resolved_segments.push((*seg).to_string());
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     // Remaining components do not exist yet; syntax validation above
                     // guarantees they stay strictly below the verified ancestor.
+                    resolved_segments.push((*seg).to_string());
                 }
                 Err(err) => return Err(VaultError::Io(err)),
             }
         }
 
-        Ok((abs, segments.join("/")))
+        Ok((abs, resolved_segments.join("/")))
     }
 
     fn resolve_non_empty(&self, rel_path: &str) -> Result<(PathBuf, String), VaultError> {
@@ -386,7 +401,9 @@ impl VaultFs {
 
     /// List folders and `.md` notes inside the Vault as a nested sorted tree.
     pub fn list_tree(&self) -> Result<Vec<VaultTreeNode>, VaultError> {
-        self.collect_tree_children(&self.root, "")
+        let mut visited_dirs = HashSet::new();
+        visited_dirs.insert(canonical_vault_key(&self.root));
+        self.collect_tree_children(&self.root, "", &mut visited_dirs)
     }
 
     /// Collect all vault-relative `.md` paths (sorted POSIX strings) for indexing.
@@ -401,6 +418,7 @@ impl VaultFs {
         &self,
         dir_abs: &Path,
         dir_rel: &str,
+        visited_dirs: &mut HashSet<String>,
     ) -> Result<Vec<VaultTreeNode>, VaultError> {
         let mut nodes = Vec::new();
         let entries = std::fs::read_dir(dir_abs)?;
@@ -425,17 +443,32 @@ impl VaultFs {
             let Ok((safe_abs, safe_rel)) = self.resolve_non_empty(&child_rel) else {
                 continue;
             };
+            let Ok(sym_meta) = std::fs::symlink_metadata(&safe_abs) else {
+                continue;
+            };
             let Ok(meta) = std::fs::metadata(&safe_abs) else {
                 continue;
             };
 
             let is_dir = meta.is_dir();
-            if !is_dir && !is_markdown_filename(&name) {
+            if is_dir {
+                // Skip directory symlinks/junctions and already-visited canonical dirs
+                // to prevent infinite recursion or duplicate indexing.
+                if sym_meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Ok(canon_dir) = std::fs::canonicalize(&safe_abs) else {
+                    continue;
+                };
+                if !visited_dirs.insert(canonical_vault_key(&canon_dir)) {
+                    continue;
+                }
+            } else if !is_markdown_filename(&name) {
                 continue;
             }
 
             let children = if is_dir {
-                self.collect_tree_children(&safe_abs, &safe_rel)?
+                self.collect_tree_children(&safe_abs, &safe_rel, visited_dirs)?
             } else {
                 Vec::new()
             };
@@ -909,5 +942,30 @@ mod tests {
             vault.read_note("projects/rust/temp.md"),
             Err(VaultError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn test_list_tree_skips_in_vault_junction_loop_without_overflow() {
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        vault
+            .write_note_atomic("Notes/Hello.md", "# Hello")
+            .unwrap();
+        vault.create_folder("Notes/Sub").unwrap();
+
+        let sub_dir = vault.root().join("Notes").join("Sub");
+        let loop_to_root = sub_dir.join("loop_to_root");
+        let loop_to_parent = sub_dir.join("loop_to_parent");
+        create_dir_junction_or_symlink(&loop_to_root, vault.root());
+        create_dir_junction_or_symlink(&loop_to_parent, &vault.root().join("Notes"));
+
+        let files = vault.list_md_files().unwrap();
+        assert_eq!(files, vec!["Notes/Hello.md".to_string()]);
+
+        #[cfg(windows)]
+        {
+            let (_, norm) = vault.resolve_safe("notes\\hello.md").unwrap();
+            assert_eq!(norm, "Notes/Hello.md");
+        }
     }
 }
