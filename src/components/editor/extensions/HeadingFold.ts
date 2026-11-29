@@ -251,11 +251,19 @@ export const HeadingFold = Extension.create<HeadingFoldOptions>({
           },
         },
         view: (initialView) => {
-          const initialState = HEADING_FOLD_PLUGIN_KEY.getState(initialView.state);
-          const initialIds = initialState?.collapsedIds ?? new Set<string>();
-          options.onHeadingsChange?.(
-            extractHeadingsWithFold(initialView.state.doc, initialIds),
-          );
+          let viewDestroyed = false;
+          queueMicrotask(() => {
+            if (viewDestroyed || editor.isDestroyed) {
+              return;
+            }
+            const initialState = HEADING_FOLD_PLUGIN_KEY.getState(
+              initialView.state,
+            );
+            const initialIds = initialState?.collapsedIds ?? new Set<string>();
+            options.onHeadingsChange?.(
+              extractHeadingsWithFold(initialView.state.doc, initialIds),
+            );
+          });
 
           return {
             update: (view, prevState) => {
@@ -276,6 +284,9 @@ export const HeadingFold = Extension.create<HeadingFoldOptions>({
                   extractHeadingsWithFold(view.state.doc, nextFold.collapsedIds),
                 );
               }
+            },
+            destroy: () => {
+              viewDestroyed = true;
             },
           };
         },

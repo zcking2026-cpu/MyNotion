@@ -8,7 +8,13 @@ import {
   parseMarkdownToTiptap,
   serializeTiptapToMarkdown,
 } from "../../lib/markdown";
-import { getFoldState, saveVaultAsset, setFoldState } from "../../lib/tauri";
+import {
+  getFoldState,
+  isSafeAssetReference,
+  resolveSafeUploadImageExtension,
+  saveVaultAsset,
+  setFoldState,
+} from "../../lib/tauri";
 import { InlineAiPopover } from "../ai/InlineAiPopover";
 import { BubbleMenuBar } from "./BubbleMenuBar";
 import { DragHandleMenu } from "./DragHandleMenu";
@@ -16,6 +22,7 @@ import {
   createNotionExtensions,
   HEADING_FOLD_PLUGIN_KEY,
 } from "./extensions";
+import type { ImageEnhancedStorage } from "./extensions/ImageEnhanced";
 import type {
   WikilinkStorage,
   WikilinkSuggestionState,
@@ -122,6 +129,7 @@ function WikilinkSuggestPopover({
 
 export function NotionEditor({
   notePath,
+  vaultPath = null,
   initialRaw,
   notesCatalog = [],
   onContentChange,
@@ -135,6 +143,7 @@ export function NotionEditor({
 }: NotionEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const notePathRef = useRef(notePath);
+  const vaultPathRef = useRef(vaultPath);
   const notesCatalogRef = useRef(notesCatalog);
   const onContentChangeRef = useRef(onContentChange);
   const onOpenWikilinkRef = useRef(onOpenWikilink);
@@ -150,6 +159,7 @@ export function NotionEditor({
   const userToggledFoldForNoteRef = useRef<string | null>(null);
 
   notePathRef.current = notePath;
+  vaultPathRef.current = vaultPath;
   notesCatalogRef.current = notesCatalog;
   onContentChangeRef.current = onContentChange;
   onOpenWikilinkRef.current = onOpenWikilink;
@@ -171,6 +181,7 @@ export function NotionEditor({
 
   const [imageModalOpen, setImageModalOpen] = useState(false);
   const [imageUrlDraft, setImageUrlDraft] = useState("");
+  const [imageUrlError, setImageUrlError] = useState<string | null>(null);
   const [standaloneInlineAi, setStandaloneInlineAi] = useState<{
     trigger: InlineAiTrigger;
     anchorRect: { left: number; top: number; bottom: number } | null;
@@ -242,11 +253,15 @@ export function NotionEditor({
         return false;
       },
       onTriggerInlineAi: () => handleInlineAiTriggerRef.current,
-      onRequestImageInsert: () => setImageModalOpen(true),
+      onRequestImageInsert: () => {
+        setImageUrlError(null);
+        setImageModalOpen(true);
+      },
     });
 
     return createNotionExtensions({
       getNotePath: () => notePathRef.current,
+      getVaultPath: () => vaultPathRef.current ?? null,
       getNotesCatalog: () => notesCatalogRef.current,
       onOpenWikilink: (target) => onOpenWikilinkRef.current?.(target),
       onWikilinkSuggestionChange: (next) => {
@@ -336,6 +351,15 @@ export function NotionEditor({
     storage.wikilink?.refreshAll();
   }, [editor, notesCatalog]);
 
+  // Refresh live image node views whenever vaultPath or notePath changes.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) {
+      return;
+    }
+    const storage = editor.storage as unknown as { image?: ImageEnhancedStorage };
+    storage.image?.refreshAll();
+  }, [editor, vaultPath, notePath]);
+
   // Sync note switches (with fresh EditorState/history) or external reloads (addToHistory: false).
   useEffect(() => {
     if (!editor || editor.isDestroyed) {
@@ -359,6 +383,7 @@ export function NotionEditor({
       setWikilinkIndex(0);
       setImageModalOpen(false);
       setImageUrlDraft("");
+      setImageUrlError(null);
       setStandaloneInlineAi(null);
     }
 
@@ -420,10 +445,21 @@ export function NotionEditor({
   const handleInsertImageUrl = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = imageUrlDraft.trim();
-    if (trimmed && editor) {
+    if (!trimmed) {
+      setImageUrlError("Enter an image URL or vault-relative path.");
+      return;
+    }
+    if (!isSafeAssetReference(trimmed, notePathRef.current)) {
+      setImageUrlError(
+        "Only https://, http://, raster data:image/*, or vault-relative paths are allowed.",
+      );
+      return;
+    }
+    if (editor) {
       editor.chain().focus().setImage({ src: trimmed }).run();
     }
     setImageUrlDraft("");
+    setImageUrlError(null);
     setImageModalOpen(false);
   };
 
@@ -434,9 +470,16 @@ export function NotionEditor({
     if (!file || !editor) {
       return;
     }
+    const ext = resolveSafeUploadImageExtension(file);
+    if (!ext) {
+      setImageUrlError(
+        "Unsupported image type. Only PNG, JPG, GIF, WebP, AVIF, and BMP are allowed.",
+      );
+      e.target.value = "";
+      return;
+    }
     const capturedNotePath = notePathRef.current;
     try {
-      const ext = file.name.split(".").pop()?.toLowerCase() || "png";
       const bytes = new Uint8Array(await file.arrayBuffer());
       const saved = await saveVaultAsset(capturedNotePath, bytes, ext);
       if (!editor.isDestroyed && notePathRef.current === capturedNotePath) {
@@ -446,10 +489,12 @@ export function NotionEditor({
           .setImage({ src: saved.markdown_rel_path, alt: file.name })
           .run();
       }
-    } catch {
-      // Ignore asset upload failure without breaking modal state.
-    } finally {
+      setImageUrlError(null);
       setImageModalOpen(false);
+    } catch (err) {
+      setImageUrlError(err instanceof Error ? err.message : String(err));
+    } finally {
+      e.target.value = "";
     }
   };
 
@@ -524,9 +569,19 @@ export function NotionEditor({
                 aria-label="Image URL or relative path"
                 placeholder="Paste image URL or relative path..."
                 value={imageUrlDraft}
-                onChange={(e) => setImageUrlDraft(e.target.value)}
+                onChange={(e) => {
+                  setImageUrlDraft(e.target.value);
+                  if (imageUrlError) {
+                    setImageUrlError(null);
+                  }
+                }}
                 className="w-full rounded border border-stone-200 px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
               />
+              {imageUrlError && (
+                <p role="alert" className="text-[11px] text-red-600">
+                  {imageUrlError}
+                </p>
+              )}
               <div className="flex items-center justify-between gap-2">
                 <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-stone-200 px-2.5 py-1 text-xs text-stone-700 hover:bg-stone-50">
                   <Upload className="h-3.5 w-3.5" />
@@ -541,7 +596,10 @@ export function NotionEditor({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setImageModalOpen(false)}
+                    onClick={() => {
+                      setImageUrlError(null);
+                      setImageModalOpen(false);
+                    }}
                     className="rounded px-2.5 py-1 text-xs text-stone-500 hover:bg-stone-100"
                   >
                     Cancel

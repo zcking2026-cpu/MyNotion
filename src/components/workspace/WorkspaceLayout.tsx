@@ -277,7 +277,7 @@ export function WorkspaceLayout({
     [],
   );
 
-  // Close active Inline AI popover if its tab closes or vault switches.
+  // Close active Inline AI popover if its tab closes, vault switches, or folder Database view opens.
   useEffect(() => {
     if (!inlineAiSession) {
       return;
@@ -285,10 +285,12 @@ export function WorkspaceLayout({
     const tabStillVisible =
       inlineAiSession.tabId === activeTabId ||
       inlineAiSession.tabId === splitTabId;
-    if (!tabStillVisible || !vaultPath) {
+    const inFolderDbView =
+      Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
+    if (!tabStillVisible || !vaultPath || inFolderDbView) {
       setInlineAiSession(null);
     }
-  }, [activeTabId, inlineAiSession, splitTabId, vaultPath]);
+  }, [activeFolderView, activeTabId, inlineAiSession, splitTabId, vaultPath]);
 
   const primaryTab = openTabs.find((t) => t.id === activeTabId) ?? null;
   const splitTab = openTabs.find((t) => t.id === splitTabId) ?? null;
@@ -359,6 +361,7 @@ export function WorkspaceLayout({
         <div className={editorWidthClass}>
           <NotionEditor
             notePath={tab.relPath}
+            vaultPath={vaultPath}
             initialRaw={tab.content}
             notesCatalog={notesCatalog}
             onContentChange={(nextRaw) => markTabDirty(tab.id, nextRaw)}

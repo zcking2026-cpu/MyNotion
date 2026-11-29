@@ -107,7 +107,7 @@ pub mod commands {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use tauri::ipc::Channel;
-    use tauri::{AppHandle, Emitter, State};
+    use tauri::{AppHandle, Emitter, Manager, State};
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
     pub struct AppHealthInfo {
@@ -880,6 +880,24 @@ pub mod commands {
             .ok_or(VaultError::NoActiveVault)
     }
 
+    /// Grant Tauri's asset protocol dynamic read access to `vault_root` recursively.
+    /// Note: Tauri 2.13's `Scope::forbid_directory` permanently overrides any later `allow_directory`
+    /// with no `unforbid`/`clear` API, so previously opened vaults are intentionally not forbidden
+    /// in order to preserve switching back via Recent Vaults.
+    pub fn allow_vault_asset_scope<R: tauri::Runtime>(
+        app: &AppHandle<R>,
+        vault_root: &std::path::Path,
+    ) -> Result<(), VaultError> {
+        app.asset_protocol_scope()
+            .allow_directory(vault_root, true)
+            .map_err(|err| {
+                VaultError::Io(std::io::Error::other(format!(
+                    "failed to grant asset protocol scope for {}: {err}",
+                    vault_root.display()
+                )))
+            })
+    }
+
     fn activate_vault(
         state: &AppState,
         app: &AppHandle,
@@ -899,6 +917,8 @@ pub mod commands {
 
         let db = VaultDb::open(&app_data_dir.join("index.sqlite"))?;
         db.reindex_all(&fs)?;
+
+        allow_vault_asset_scope(app, fs.root())?;
 
         let root_path_str = fs.root().to_string_lossy().to_string();
         state
@@ -1337,5 +1357,59 @@ mod tests {
 
         // Shutdown helper runs cleanly without panic
         state.mcp.shutdown_sync();
+    }
+
+    #[test]
+    fn test_asset_protocol_config_and_dynamic_vault_scope_switching() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_a = tmp.path().join("vault_a");
+        let vault_b = tmp.path().join("vault_b");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(vault_a.join("assets")).unwrap();
+        std::fs::create_dir_all(vault_b.join("assets")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let img_a = vault_a.join("assets").join("pic.png");
+        let img_b = vault_b.join("assets").join("banner.png");
+        let img_out = outside.join("secret.png");
+        std::fs::write(&img_a, [1, 2, 3]).unwrap();
+        std::fs::write(&img_b, [4, 5, 6]).unwrap();
+        std::fs::write(&img_out, [7, 8, 9]).unwrap();
+
+        let conf_json: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            conf_json["app"]["security"]["assetProtocol"]["enable"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            conf_json["app"]["security"]["assetProtocol"]["scope"],
+            serde_json::json!([])
+        );
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::generate_context!())
+            .expect("mock tauri app should build with tauri.conf.json");
+
+        assert!(
+            !app.asset_protocol_scope().is_allowed(&img_a),
+            "static assetProtocol scope must start empty"
+        );
+        assert!(!app.asset_protocol_scope().is_allowed(&img_out));
+
+        let fs_a = VaultFs::open(vault_a).unwrap();
+        commands::allow_vault_asset_scope(app.handle(), fs_a.root()).unwrap();
+        assert!(app.asset_protocol_scope().is_allowed(&img_a));
+        assert!(!app.asset_protocol_scope().is_allowed(&img_b));
+        assert!(!app.asset_protocol_scope().is_allowed(&img_out));
+
+        // Switching to Vault B allows Vault B assets while keeping Vault A switchable back
+        let fs_b = VaultFs::open(vault_b).unwrap();
+        commands::allow_vault_asset_scope(app.handle(), fs_b.root()).unwrap();
+        assert!(app.asset_protocol_scope().is_allowed(&img_b));
+        assert!(!app.asset_protocol_scope().is_allowed(&img_out));
+
+        commands::allow_vault_asset_scope(app.handle(), fs_a.root()).unwrap();
+        assert!(app.asset_protocol_scope().is_allowed(&img_a));
     }
 }

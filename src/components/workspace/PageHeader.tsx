@@ -14,6 +14,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { parseFrontmatter, patchFrontmatter } from "../../lib/markdown";
 import {
   isSafeAssetReference,
+  resolveSafeUploadImageExtension,
   resolveVaultAssetSrc,
   saveVaultAsset,
 } from "../../lib/tauri";
@@ -257,15 +258,24 @@ export function PageHeader({ tab }: PageHeaderProps) {
     if (!file) {
       return;
     }
+    const ext = resolveSafeUploadImageExtension(file);
+    if (!ext) {
+      setCoverError(
+        "Unsupported image type. Only PNG, JPG, GIF, WebP, AVIF, and BMP are allowed.",
+      );
+      e.target.value = "";
+      return;
+    }
     try {
-      const ext = file.name.split(".").pop()?.toLowerCase() || "png";
       const bytes = new Uint8Array(await file.arrayBuffer());
       const saved = await saveVaultAsset(tab.relPath, bytes, ext);
+      setCoverError(null);
       applyFrontmatterPatch({ cover: saved.markdown_rel_path });
-    } catch {
-      // Ignore failed cover upload cleanly
-    } finally {
       setCoverMenuOpen(false);
+    } catch (err) {
+      setCoverError(err instanceof Error ? err.message : String(err));
+    } finally {
+      e.target.value = "";
     }
   };
 

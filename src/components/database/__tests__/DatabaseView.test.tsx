@@ -8,7 +8,7 @@ import {
   EmbeddedDatabaseView,
   FolderDatabaseView,
 } from "../DatabaseView";
-import type { DatabaseViewSchema } from "../types";
+import { applyClientFilterAndSort, type DatabaseViewSchema } from "../types";
 
 beforeAll(() => {
   if (typeof globalThis.PointerEvent === "undefined") {
@@ -789,6 +789,194 @@ describe("DatabaseView Table and Kanban views", () => {
     await waitFor(() => {
       expect(screen.getByText("Card True")).toBeTruthy();
       expect(screen.queryByText("Card False")).toBeNull();
+    });
+  });
+
+  it("test_table_view_escape_cancels_column_label_and_cell_edits_without_committing", async () => {
+    const schema: DatabaseViewSchema = {
+      view: "table",
+      columns: [
+        { key: "title", label: "Title", type: "title" },
+        { key: "priority", label: "Priority", type: "text" },
+        { key: "points", label: "Points", type: "number" },
+      ],
+      filters: [],
+      sort: null,
+    };
+
+    const rows = [
+      {
+        rel_path: "work/alpha.md",
+        title: "Alpha Task",
+        icon: null,
+        folder_rel: "work",
+        tags: [],
+        frontmatter: { title: "Alpha Task", priority: "Medium", points: 3 },
+        mtime_ms: 1000,
+      },
+    ];
+
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockResolvedValue(rows);
+    const onSchemaChange = vi.fn();
+    const onPatchNote = vi.fn(async () => {});
+
+    render(
+      <DatabaseView
+        source={{ folderRel: "work", includeSubfolders: true }}
+        mode="folder"
+        schema={schema}
+        onSchemaChange={onSchemaChange}
+        onOpenNote={vi.fn()}
+        onPatchNote={onPatchNote}
+        onCreateNote={vi.fn(async () => {})}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Alpha Task")).toBeTruthy();
+    });
+
+    // 1. ColumnLabelInput Escape reverts without committing
+    fireEvent.click(screen.getByRole("button", { name: "Priority" }));
+    const colInput = screen.getByLabelText(
+      "Column label for priority",
+    ) as HTMLInputElement;
+    fireEvent.change(colInput, { target: { value: "Urgency" } });
+    await act(async () => {
+      fireEvent.keyDown(colInput, { key: "Escape" });
+    });
+    expect(colInput.value).toBe("Priority");
+    expect(onSchemaChange).not.toHaveBeenCalled();
+
+    // 2. Text cell Escape reverts without calling onPatchNote
+    const textCell = screen.getByLabelText(
+      "Priority for Alpha Task",
+    ) as HTMLInputElement;
+    fireEvent.focus(textCell);
+    fireEvent.change(textCell, { target: { value: "CancelledText" } });
+    await act(async () => {
+      fireEvent.keyDown(textCell, { key: "Escape" });
+    });
+    expect(textCell.value).toBe("Medium");
+    expect(onPatchNote).not.toHaveBeenCalled();
+
+    // 3. Number cell Escape reverts without calling onPatchNote
+    const numCell = screen.getByLabelText(
+      "Points for Alpha Task",
+    ) as HTMLInputElement;
+    fireEvent.focus(numCell);
+    fireEvent.change(numCell, { target: { value: "99" } });
+    await act(async () => {
+      fireEvent.keyDown(numCell, { key: "Escape" });
+    });
+    expect(numCell.value).toBe("3");
+    expect(onPatchNote).not.toHaveBeenCalled();
+
+    // 4. Subsequent normal edit + Enter still commits cleanly
+    fireEvent.focus(textCell);
+    fireEvent.change(textCell, { target: { value: "High" } });
+    await act(async () => {
+      fireEvent.keyDown(textCell, { key: "Enter" });
+      fireEvent.blur(textCell);
+    });
+    expect(onPatchNote).toHaveBeenCalledWith("work/alpha.md", {
+      priority: "High",
+    });
+  });
+
+  it("test_patch_note_properties_refreshes_secondary_database_view_and_sorts_empty_values_last", async () => {
+    const rows = [
+      {
+        rel_path: "work/low.md",
+        title: "Low",
+        icon: null,
+        folder_rel: "work",
+        tags: ["alpha"],
+        frontmatter: { title: "Low", points: 2, tags: ["alpha"] },
+        mtime_ms: 1000,
+      },
+      {
+        rel_path: "work/high.md",
+        title: "High",
+        icon: null,
+        folder_rel: "work",
+        tags: ["zeta"],
+        frontmatter: { title: "High", points: 10, tags: ["zeta"] },
+        mtime_ms: 2000,
+      },
+      {
+        rel_path: "work/empty.md",
+        title: "Empty",
+        icon: null,
+        folder_rel: "work",
+        tags: [],
+        frontmatter: { title: "Empty", points: "" },
+        mtime_ms: 3000,
+      },
+      {
+        rel_path: "work/null.md",
+        title: "Null",
+        icon: null,
+        folder_rel: "work",
+        tags: [],
+        frontmatter: { title: "Null" },
+        mtime_ms: 4000,
+      },
+    ];
+
+    const sortBaseSchema: DatabaseViewSchema = {
+      view: "table",
+      columns: [
+        { key: "title", label: "Title", type: "title" },
+        { key: "points", label: "Points", type: "number" },
+        { key: "tags", label: "Tags", type: "multi_select" },
+      ],
+      filters: [],
+      sort: { field: "points", direction: "desc" },
+    };
+    expect(
+      applyClientFilterAndSort(rows, sortBaseSchema).map((r) => r.rel_path),
+    ).toEqual(["work/high.md", "work/low.md", "work/empty.md", "work/null.md"]);
+
+    expect(
+      applyClientFilterAndSort(rows, {
+        ...sortBaseSchema,
+        sort: { field: "tags", direction: "desc" },
+      }).map((r) => r.rel_path),
+    ).toEqual(["work/high.md", "work/low.md", "work/empty.md", "work/null.md"]);
+
+    const querySpy = vi
+      .spyOn(tauriApi, "queryDatabaseNotes")
+      .mockResolvedValue(rows);
+    vi.spyOn(tauriApi, "patchNoteFrontmatter").mockResolvedValue({
+      rel_path: "work/low.md",
+      hash: "h-patched",
+      mtime_ms: 5000,
+    });
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+
+    render(
+      <EmbeddedDatabaseView
+        configYaml={'source: "work"\nview: table\ncolumns:\n  - title\n  - points\n'}
+        onChangeYaml={vi.fn()}
+        onOpenNote={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(querySpy).toHaveBeenCalledTimes(1);
+    });
+
+    const prevSyncAt = useVaultStore.getState().lastFsSyncAt;
+    await act(async () => {
+      await useVaultStore
+        .getState()
+        .patchNoteProperties("work/low.md", { points: 99 });
+    });
+
+    expect(useVaultStore.getState().lastFsSyncAt).toBeGreaterThan(prevSyncAt);
+    await waitFor(() => {
+      expect(querySpy).toHaveBeenCalledTimes(2);
     });
   });
 });

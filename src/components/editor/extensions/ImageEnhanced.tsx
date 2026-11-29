@@ -2,26 +2,25 @@ import Image from "@tiptap/extension-image";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { NodeViewWrapper, ReactNodeViewRenderer, type ReactNodeViewProps } from "@tiptap/react";
 import { ImageOff } from "lucide-react";
-import { useRef, useState } from "react";
-import { saveVaultAsset } from "../../../lib/tauri";
+import { useEffect, useRef, useState } from "react";
+import {
+  resolveSafeUploadImageExtension,
+  resolveVaultAssetSrc,
+  saveVaultAsset,
+} from "../../../lib/tauri";
 
-function getImageExtension(file: File): string {
-  const nameExt = file.name.split(".").pop()?.toLowerCase();
-  if (nameExt && /^[a-z0-9]+$/.test(nameExt)) {
-    return nameExt;
-  }
-  const mimeMap: Record<string, string> = {
-    "image/png": "png",
-    "image/jpeg": "jpg",
-    "image/jpg": "jpg",
-    "image/gif": "gif",
-    "image/webp": "webp",
-    "image/svg+xml": "svg",
-  };
-  return mimeMap[file.type.toLowerCase()] ?? "png";
+export interface ImageEnhancedStorage {
+  refreshListeners: Set<() => void>;
+  refreshAll: () => void;
 }
 
-function ImageNodeView({ node, updateAttributes, selected, editor }: ReactNodeViewProps) {
+function ImageNodeView({
+  node,
+  updateAttributes,
+  selected,
+  editor,
+  extension,
+}: ReactNodeViewProps) {
   const src = String(node.attrs.src ?? "");
   const alt = typeof node.attrs.alt === "string" ? node.attrs.alt : "";
   const title = typeof node.attrs.title === "string" ? node.attrs.title : "";
@@ -32,7 +31,38 @@ function ImageNodeView({ node, updateAttributes, selected, editor }: ReactNodeVi
 
   const [loadFailed, setLoadFailed] = useState(false);
   const [liveWidth, setLiveWidth] = useState<number | null>(null);
+  const [, setRefreshTick] = useState(0);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  const options = extension.options as ImageEnhancedOptions;
+  const notePath = options.getNotePath?.() ?? "untitled.md";
+  const vaultPath = options.getVaultPath?.() ?? null;
+  const resolvedSrc = resolveVaultAssetSrc(vaultPath, notePath, src);
+
+  useEffect(() => {
+    setLoadFailed(false);
+  }, [resolvedSrc]);
+
+  useEffect(() => {
+    const storage = extension.storage as ImageEnhancedStorage | undefined;
+    const listeners = storage?.refreshListeners;
+    if (!listeners) {
+      return;
+    }
+    const bump = () => setRefreshTick((t) => t + 1);
+    listeners.add(bump);
+    return () => {
+      listeners.delete(bump);
+    };
+  }, [extension.storage]);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
 
   const displayedWidth = liveWidth ?? width;
 
@@ -42,6 +72,8 @@ function ImageNodeView({ node, updateAttributes, selected, editor }: ReactNodeVi
     }
     e.preventDefault();
     e.stopPropagation();
+
+    resizeCleanupRef.current?.();
 
     const startX = e.clientX;
     const baseWidth =
@@ -53,15 +85,23 @@ function ImageNodeView({ node, updateAttributes, selected, editor }: ReactNodeVi
       setLiveWidth(nextWidth);
     };
 
-    const handleUp = (upEvt: MouseEvent) => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", handleMove);
       window.removeEventListener("mouseup", handleUp);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
+    };
+
+    const handleUp = (upEvt: MouseEvent) => {
+      cleanup();
       const delta = (upEvt.clientX - startX) * direction;
       const finalWidth = Math.round(Math.max(80, Math.min(1200, baseWidth + delta)));
       setLiveWidth(null);
       updateAttributes({ width: finalWidth });
     };
 
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("mousemove", handleMove);
     window.addEventListener("mouseup", handleUp);
   };
@@ -74,15 +114,21 @@ function ImageNodeView({ node, updateAttributes, selected, editor }: ReactNodeVi
       data-type="image"
     >
       <div className="group relative inline-block max-w-full" contentEditable={false}>
-        {loadFailed || !src ? (
+        {loadFailed || !resolvedSrc ? (
           <div className="flex items-center gap-2 rounded-lg border border-dashed border-stone-300 bg-stone-50 px-4 py-6 text-xs text-stone-500">
             <ImageOff className="h-4 w-4" />
-            <span>{src || "Image source missing"}</span>
+            <span>
+              {!src
+                ? "Image source missing"
+                : !resolvedSrc
+                  ? "Blocked unsafe image source"
+                  : src}
+            </span>
           </div>
         ) : (
           <img
             ref={imgRef}
-            src={src}
+            src={resolvedSrc}
             alt={alt}
             title={title || undefined}
             style={displayedWidth ? { width: `${displayedWidth}px` } : undefined}
@@ -133,13 +179,18 @@ export interface ImageEnhancedOptions {
   HTMLAttributes: Record<string, any>;
   resize: false;
   getNotePath: () => string;
+  getVaultPath: () => string | null;
 }
 
 const IMAGE_PASTE_DROP_KEY = new PluginKey("imageEnhancedPasteDrop");
 
-export const ImageEnhanced = Image.extend<{
-  getNotePath: () => string;
-}>({
+export const ImageEnhanced = Image.extend<
+  {
+    getNotePath: () => string;
+    getVaultPath: () => string | null;
+  },
+  ImageEnhancedStorage
+>({
   name: "image",
 
   addOptions() {
@@ -150,6 +201,19 @@ export const ImageEnhanced = Image.extend<{
       HTMLAttributes: {},
       resize: false,
       getNotePath: () => "untitled.md",
+      getVaultPath: () => null,
+    };
+  },
+
+  addStorage() {
+    const refreshListeners = new Set<() => void>();
+    return {
+      refreshListeners,
+      refreshAll: () => {
+        for (const listener of refreshListeners) {
+          listener();
+        }
+      },
     };
   },
 
@@ -184,9 +248,12 @@ export const ImageEnhanced = Image.extend<{
       file: File,
       pos?: number,
     ): Promise<void> => {
+      const ext = resolveSafeUploadImageExtension(file);
+      if (!ext) {
+        return;
+      }
       try {
         const buf = await file.arrayBuffer();
-        const ext = getImageExtension(file);
         const saved = await saveVaultAsset(getNotePath(), new Uint8Array(buf), ext);
         if (this.editor.isDestroyed) {
           return;
@@ -215,7 +282,9 @@ export const ImageEnhanced = Image.extend<{
         props: {
           handlePaste: (_view, event) => {
             const files = Array.from(event.clipboardData?.files ?? []);
-            const imageFiles = files.filter((f) => f.type.startsWith("image/"));
+            const imageFiles = files.filter(
+              (f) => resolveSafeUploadImageExtension(f) !== null,
+            );
             if (imageFiles.length === 0) {
               return false;
             }
@@ -230,7 +299,9 @@ export const ImageEnhanced = Image.extend<{
               return false;
             }
             const files = Array.from(event.dataTransfer?.files ?? []);
-            const imageFiles = files.filter((f) => f.type.startsWith("image/"));
+            const imageFiles = files.filter(
+              (f) => resolveSafeUploadImageExtension(f) !== null,
+            );
             if (imageFiles.length === 0) {
               return false;
             }

@@ -77,6 +77,7 @@ const TableCellEnhanced = TableCell.extend({
 
 export interface CreateNotionExtensionsOptions {
   getNotePath: () => string;
+  getVaultPath?: () => string | null;
   getNotesCatalog: () => NoteSummary[];
   onOpenWikilink: (target: string) => void;
   onWikilinkSuggestionChange?: (state: WikilinkSuggestionState | null) => void;
@@ -112,6 +113,7 @@ export function createNotionExtensions(
     TaskItem.configure({ nested: true }),
     ImageEnhanced.configure({
       getNotePath: opts.getNotePath,
+      getVaultPath: opts.getVaultPath ?? (() => null),
     }),
     Placeholder.configure({
       placeholder: ({ node }) => {

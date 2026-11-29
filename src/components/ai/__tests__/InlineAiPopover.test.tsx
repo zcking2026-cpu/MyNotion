@@ -501,4 +501,154 @@ describe("InlineAiPopover & diff utils", () => {
     });
     expect(editorInstance!.state.doc.textContent).toBe("Keep prefix REPLACE_ME keep suffix");
   });
+
+  it("resets transient state on notePath change and closes when switching to folder Database view", async () => {
+    useAiStore.setState({
+      providers: [
+        {
+          id: "prov-reset",
+          name: "OpenAI",
+          kind: "openai_compatible",
+          base_url: "https://api.openai.com/v1",
+          model_id: "gpt-4o",
+          context_window: 128000,
+          temperature: 0.3,
+          has_api_key: true,
+          is_default: true,
+          created_at: 1000,
+          updated_at: 1000,
+        },
+      ],
+      activeProviderId: "prov-reset",
+    });
+
+    const abortSpy = vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Generated for Note A" });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return req.stream_id ?? "stream-note-a";
+    });
+
+    const stableTrigger: InlineAiTrigger = {
+      selectionText: "Shared text",
+      range: { from: 1, to: 12 },
+      mode: "selection",
+    };
+
+    const { rerender } = render(
+      <InlineAiPopover
+        trigger={stableTrigger}
+        notePath="note-a.md"
+        onAccept={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText("AI instruction") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Polish wording" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Rewrite$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Generated for Note A")).toBeTruthy();
+    });
+
+    // Changing notePath with the exact same trigger fields must reset transient state
+    rerender(
+      <InlineAiPopover
+        trigger={{
+          selectionText: "Shared text",
+          range: { from: 1, to: 12 },
+          mode: "selection",
+        }}
+        notePath="note-b.md"
+        onAccept={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByText("Generated for Note A")).toBeNull();
+    });
+    expect((screen.getByLabelText("AI instruction") as HTMLInputElement).value).toBe("");
+
+    // Also verify WorkspaceLayout closes InlineAiPopover when switching to Folder Database view
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getFolderViewSchema").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "saveFolderViewSchema").mockResolvedValue();
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockResolvedValue([]);
+
+    cleanup();
+    useVaultStore.setState({
+      vaultPath: "D:/MockVault",
+      vaultHash: "hash-db-close",
+      tree: [
+        {
+          rel_path: "work",
+          name: "work",
+          is_dir: true,
+          mtime_ms: 1000,
+          children: [],
+        },
+      ],
+      openTabs: [
+        {
+          id: "tab-ws",
+          relPath: "work/demo.md",
+          title: "Demo",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "Existing line\n",
+          savedContent: "Existing line\n",
+          diskHash: "h1",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-ws",
+      focusedPane: "primary",
+    });
+
+    render(<WorkspaceLayout />);
+    await waitFor(() => {
+      expect(getTabEditor("tab-ws", "primary")).not.toBeNull();
+    });
+    const ed = getTabEditor("tab-ws", "primary")!;
+
+    await act(async () => {
+      const endPos = ed.state.doc.content.size;
+      ed.chain()
+        .focus(endPos)
+        .insertContent({ type: "paragraph", content: [{ type: "text", text: "/ai" }] })
+        .run();
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("button", { name: /Ask AI/i }));
+    });
+    expect(
+      await screen.findByRole("dialog", { name: "Inline AI assistant" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "work Table view" }));
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Inline AI assistant" }),
+      ).toBeNull();
+    });
+    expect(abortSpy).not.toHaveBeenCalled();
+  });
 });

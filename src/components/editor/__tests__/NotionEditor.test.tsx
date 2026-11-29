@@ -9,6 +9,9 @@ import {
 import type { Editor, JSONContent } from "@tiptap/core";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
+import { useEditorStore } from "../../../stores/editorStore";
+import { useVaultStore } from "../../../stores/vaultStore";
+import { OutlineBacklinksDrawer } from "../../workspace/OutlineBacklinksDrawer";
 import { NotionEditor } from "../NotionEditor";
 
 beforeAll(() => {
@@ -1143,5 +1146,327 @@ describe("NotionEditor", () => {
       expect(screen.queryByRole("listbox", { name: "Slash command menu" })).toBeNull();
     });
     expect(onContentChange).not.toHaveBeenCalled();
+  });
+
+  it("test_image_enhanced_resolves_vault_asset_url_resets_load_error_and_cleans_up_resize", async () => {
+    const originalInternals = (window as unknown as Record<string, unknown>)
+      .__TAURI_INTERNALS__;
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      convertFileSrc: (filePath: string) =>
+        `http://asset.localhost/${encodeURIComponent(filePath)}`,
+    };
+
+    const removeListenerSpy = vi.spyOn(window, "removeEventListener");
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    try {
+      const { container, rerender, unmount } = render(
+        <NotionEditor
+          notePath="notes/sub/doc.md"
+          vaultPath={"D:\\MyVault"}
+          initialRaw={"![Diagram](../../assets/chart.png)\n"}
+          onContentChange={onContentChange}
+          onEditorReady={(ed) => {
+            editorInstance = ed;
+          }}
+        />,
+      );
+
+      await waitFor(() => {
+        const img = container.querySelector("img");
+        expect(img).not.toBeNull();
+        expect(img?.getAttribute("src")).toBe(
+          `http://asset.localhost/${encodeURIComponent("D:\\MyVault\\assets\\chart.png")}`,
+        );
+      });
+
+      // Markdown raw attr & round-trip serialization stay relative!
+      const json = editorInstance!.getJSON();
+      const imgNode = (json.content ?? []).find((n) => n.type === "image");
+      expect(imgNode?.attrs?.src).toBe("../../assets/chart.png");
+      expect(onContentChange).not.toHaveBeenCalled();
+
+      // Simulate image load error, then change resolvedSrc via vaultPath change -> loadFailed resets!
+      const firstImg = container.querySelector("img")!;
+      await act(async () => {
+        fireEvent.error(firstImg);
+      });
+      expect(container.querySelector("img")).toBeNull();
+      expect(screen.getByText("../../assets/chart.png")).toBeTruthy();
+
+      rerender(
+        <NotionEditor
+          notePath="notes/sub/doc.md"
+          vaultPath={"D:\\OtherVault"}
+          initialRaw={"![Diagram](../../assets/chart.png)\n"}
+          onContentChange={onContentChange}
+          onEditorReady={(ed) => {
+            editorInstance = ed;
+          }}
+        />,
+      );
+
+      await waitFor(() => {
+        const recoveredImg = container.querySelector("img");
+        expect(recoveredImg).not.toBeNull();
+        expect(recoveredImg?.getAttribute("src")).toBe(
+          `http://asset.localhost/${encodeURIComponent("D:\\OtherVault\\assets\\chart.png")}`,
+        );
+      });
+
+      // Start resize drag and unmount mid-drag -> window listeners must be cleaned up
+      const rightHandle = screen.getByRole("separator", {
+        name: "Resize image right",
+      });
+      await act(async () => {
+        fireEvent.mouseDown(rightHandle, { clientX: 200 });
+      });
+
+      unmount();
+
+      expect(removeListenerSpy).toHaveBeenCalledWith(
+        "mousemove",
+        expect.any(Function),
+      );
+      expect(removeListenerSpy).toHaveBeenCalledWith(
+        "mouseup",
+        expect.any(Function),
+      );
+    } finally {
+      if (originalInternals === undefined) {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      } else {
+        (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ =
+          originalInternals;
+      }
+    }
+  });
+
+  it("test_image_modal_validates_urls_and_rejects_svg_uploads_and_unsafe_srcs", async () => {
+    const saveAssetSpy = vi.spyOn(tauriApi, "saveVaultAsset");
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/security.md"
+        initialRaw={"![Unsafe](javascript:alert(1))\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // Unsafe markdown image source must not render <img>
+    expect(container.querySelector("img")).toBeNull();
+    expect(screen.getByText("Blocked unsafe image source")).toBeTruthy();
+
+    // Open /image modal and reject unsafe schemes
+    await act(async () => {
+      editorInstance!.chain().focus("end").insertContent("/image").run();
+    });
+    const imgItem = await screen.findByRole("button", { name: /^Image/i });
+    await act(async () => {
+      fireEvent.click(imgItem);
+    });
+
+    const input = await screen.findByLabelText("Image URL or relative path");
+    for (const badUrl of [
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "data:image/svg+xml,<svg/>",
+    ]) {
+      await act(async () => {
+        fireEvent.change(input, { target: { value: badUrl } });
+        fireEvent.submit(input.closest("form")!);
+      });
+      expect(screen.getByRole("alert").textContent).toContain("Only https://");
+    }
+
+    // SVG file upload via modal must be rejected cleanly
+    const svgFile = new File(["<svg></svg>"], "vector.svg", {
+      type: "image/svg+xml",
+    });
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [svgFile] } });
+    });
+    expect(screen.getByRole("alert").textContent).toContain("Unsupported image type");
+
+    // SVG paste onto editor must be ignored without calling saveVaultAsset
+    const proseMirrorEl = container.querySelector(".ProseMirror")!;
+    await act(async () => {
+      fireEvent.paste(proseMirrorEl, {
+        clipboardData: {
+          files: [svgFile],
+          getData: () => "",
+        },
+      });
+    });
+
+    expect(saveAssetSpy).not.toHaveBeenCalled();
+  });
+
+  it("test_heading_fold_defers_initial_headings_without_react_render_warning", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    useVaultStore.setState({
+      openTabs: [
+        {
+          id: "tab-outline",
+          relPath: "outline.md",
+          title: "Outline",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "# Heading One\n\nBody\n\n## Heading Two\n",
+          savedContent: "# Heading One\n\nBody\n\n## Heading Two\n",
+          diskHash: "h-o1",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-outline",
+    });
+    useEditorStore.setState({
+      rightDrawerOpen: true,
+      rightDrawerTab: "outline",
+      headingsByTab: {},
+    });
+
+    render(
+      <div>
+        <NotionEditor
+          notePath="outline.md"
+          initialRaw={"# Heading One\n\nBody\n\n## Heading Two\n"}
+          onContentChange={vi.fn()}
+          onHeadingsChange={(headings) =>
+            useEditorStore.getState().setHeadingsForTab("tab-outline", headings)
+          }
+        />
+        <OutlineBacklinksDrawer />
+      </div>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Heading One/ })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Heading Two/ })).toBeTruthy();
+    });
+
+    const renderWarnings = errorSpy.mock.calls.filter((args) =>
+      args.some(
+        (arg) =>
+          typeof arg === "string" &&
+          arg.includes("Cannot update a component"),
+      ),
+    );
+    expect(renderWarnings).toHaveLength(0);
+    useVaultStore.getState().resetStore?.();
+  });
+
+  it("test_bookmark_sanitizes_favicon_schemes_and_resets_loading_after_note_switch", async () => {
+    let resolveMeta!: (meta: tauriApi.BookmarkMetadata) => void;
+    vi.spyOn(tauriApi, "fetchBookmarkMetadata").mockImplementation(
+      () =>
+        new Promise<tauriApi.BookmarkMetadata>((resolve) => {
+          resolveMeta = resolve;
+        }),
+    );
+
+    // 1. Persisted unsafe favicons must not render <img>, safe raster/https favicons do
+    const rawBookmarks = [
+      "```bookmark",
+      "url: https://evil.example",
+      "title: Evil JS Favicon",
+      "favicon: javascript:alert(1)",
+      "```",
+      "",
+      "```bookmark",
+      "url: https://svg.example",
+      "title: SVG Data Favicon",
+      "favicon: data:image/svg+xml;base64,PHN2Zy8+",
+      "```",
+      "",
+      "```bookmark",
+      "url: https://safe.example",
+      "title: Safe PNG Favicon",
+      "favicon: data:image/png;base64,iVBORw0KGgo=",
+      "```",
+      "",
+    ].join("\n");
+
+    let editorInstance: Editor | null = null;
+    const { container, rerender } = render(
+      <NotionEditor
+        notePath="bm-1.md"
+        initialRaw={rawBookmarks}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+      expect(screen.getByText("Evil JS Favicon")).toBeTruthy();
+      expect(screen.getByText("SVG Data Favicon")).toBeTruthy();
+      expect(screen.getByText("Safe PNG Favicon")).toBeTruthy();
+    });
+
+    const renderedFavicons = Array.from(container.querySelectorAll("img")).map(
+      (img) => img.getAttribute("src"),
+    );
+    expect(renderedFavicons).toEqual(["data:image/png;base64,iVBORw0KGgo="]);
+
+    // 2. Pending hydrateUrl resets loading=false unconditionally after notePath changes while mounted
+    const refreshButtons = screen.getAllByRole("button", {
+      name: "Refresh bookmark metadata",
+    });
+    await act(async () => {
+      fireEvent.click(refreshButtons[2]);
+    });
+    expect(refreshButtons[2]).toHaveProperty("disabled", true);
+
+    // Update notePath prop with matching initialRaw so the BookmarkNodeView stays mounted across notePath change
+    rerender(
+      <NotionEditor
+        notePath="bm-2.md"
+        initialRaw={rawBookmarks}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await act(async () => {
+      resolveMeta({
+        url: "https://safe.example",
+        title: "Stale Hydrate",
+        description: null,
+        favicon: "https://safe.example/favicon.ico",
+        fetched_offline_fallback: false,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      const updatedRefreshButtons = screen.getAllByRole("button", {
+        name: "Refresh bookmark metadata",
+      });
+      expect(updatedRefreshButtons[2]).toHaveProperty("disabled", false);
+    });
+    expect(screen.queryByText("Stale Hydrate")).toBeNull();
   });
 });

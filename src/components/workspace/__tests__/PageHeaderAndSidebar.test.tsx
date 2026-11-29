@@ -170,4 +170,132 @@ describe("PageHeader cover sanitization & Sidebar drag/rename safety", () => {
       );
     });
   });
+
+  it("test_sidebar_surfaces_errors_for_open_vault_create_starter_and_delete_entry", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-err",
+      app_data_dir: "D:/appdata/vh-err",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      {
+        rel_path: "docs",
+        name: "docs",
+        is_dir: true,
+        mtime_ms: 1000,
+        children: [],
+      },
+      {
+        rel_path: "alpha.md",
+        name: "alpha.md",
+        is_dir: false,
+        mtime_ms: 1000,
+        children: [],
+      },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+    useVaultStore.setState({
+      recentVaults: [
+        {
+          vault_hash: "vh-bad",
+          root_path: "D:/missing-vault",
+          display_name: "missing-vault",
+          last_opened_at: 999,
+        },
+      ],
+    });
+
+    const openSpy = vi
+      .spyOn(tauriApi, "openVault")
+      .mockRejectedValue(new Error("Vault root missing"));
+    const starterSpy = vi
+      .spyOn(tauriApi, "createStarterVault")
+      .mockRejectedValue(new Error("Permission denied creating vault"));
+    const pickSpy = vi
+      .spyOn(tauriApi, "pickVaultFolder")
+      .mockResolvedValue("D:/picked-folder");
+    vi.spyOn(tauriApi, "deleteVaultEntry").mockRejectedValue(
+      new Error("Trash daemon unavailable"),
+    );
+
+    render(<Sidebar />);
+
+    // 1. Delete note failure surfaces error toast
+    fireEvent.click(screen.getByRole("button", { name: "Delete alpha.md" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Trash" }));
+    });
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast).toEqual({
+        message: "Trash daemon unavailable",
+        kind: "error",
+      });
+    });
+
+    // 2. Delete folder failure surfaces error toast
+    useEditorStore.getState().clearToast();
+    fireEvent.click(screen.getByRole("button", { name: "Delete folder docs" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Trash" }));
+    });
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast).toEqual({
+        message: "Trash daemon unavailable",
+        kind: "error",
+      });
+    });
+
+    // 3. Recent vault switch failure surfaces error toast
+    useEditorStore.getState().clearToast();
+    const openSwitcher = () =>
+      fireEvent.click(screen.getByText("vault").closest("button")!);
+    openSwitcher();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "missing-vault" }));
+    });
+    expect(openSpy).toHaveBeenCalledWith("D:/missing-vault");
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast).toEqual({
+        message: "Vault root missing",
+        kind: "error",
+      });
+    });
+
+    // 4. Open Another Folder failure surfaces error toast
+    useEditorStore.getState().clearToast();
+    openSwitcher();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Open Another Folder..." }),
+      );
+    });
+    expect(pickSpy).toHaveBeenCalled();
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast).toEqual({
+        message: "Vault root missing",
+        kind: "error",
+      });
+    });
+
+    // 5. Create New Vault failure surfaces error toast
+    useEditorStore.getState().clearToast();
+    openSwitcher();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Create New Vault..." }),
+      );
+    });
+    expect(starterSpy).toHaveBeenCalledWith("D:/picked-folder");
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast).toEqual({
+        message: "Permission denied creating vault",
+        kind: "error",
+      });
+    });
+  });
 });

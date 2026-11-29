@@ -806,33 +806,33 @@ function valueSortString(v: unknown): string {
   return JSON.stringify(v) ?? "";
 }
 
-function compareSortValues(a: unknown, b: unknown): number {
-  const aNull = a === undefined || a === null;
-  const bNull = b === undefined || b === null;
-  if (aNull && bNull) {
+function compareSortValues(a: unknown, b: unknown, desc: boolean): number {
+  const aEmpty = isEmptyJsonValue(a);
+  const bEmpty = isEmptyJsonValue(b);
+  if (aEmpty && bEmpty) {
     return 0;
   }
-  if (aNull) {
+  if (aEmpty) {
     return 1;
   }
-  if (bNull) {
+  if (bEmpty) {
     return -1;
   }
+  let ord = 0;
   if (typeof a === "number" && typeof b === "number") {
-    return a - b;
+    ord = a - b;
+  } else if (typeof a === "boolean" && typeof b === "boolean") {
+    ord = Number(a) - Number(b);
+  } else {
+    const sa = valueSortString(a).toLowerCase();
+    const sb = valueSortString(b).toLowerCase();
+    if (sa < sb) {
+      ord = -1;
+    } else if (sa > sb) {
+      ord = 1;
+    }
   }
-  if (typeof a === "boolean" && typeof b === "boolean") {
-    return Number(a) - Number(b);
-  }
-  const sa = valueSortString(a).toLowerCase();
-  const sb = valueSortString(b).toLowerCase();
-  if (sa < sb) {
-    return -1;
-  }
-  if (sa > sb) {
-    return 1;
-  }
-  return 0;
+  return desc ? -ord : ord;
 }
 
 export function applyClientFilterAndSort(
@@ -852,10 +852,10 @@ export function applyClientFilterAndSort(
       const ord = compareSortValues(
         extractRowFieldValue(a, field),
         extractRowFieldValue(b, field),
+        desc,
       );
-      const directed = desc ? -ord : ord;
-      if (directed !== 0) {
-        return directed;
+      if (ord !== 0) {
+        return ord;
       }
       return a.rel_path < b.rel_path ? -1 : a.rel_path > b.rel_path ? 1 : 0;
     });

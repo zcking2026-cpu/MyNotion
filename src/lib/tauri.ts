@@ -1265,6 +1265,88 @@ export async function registerWindowCloseFlush(
 const SAFE_DATA_IMAGE_RE =
   /^data:image\/(?:png|jpeg|jpg|webp|gif);(?:charset=[a-z0-9-]+;)?base64,[a-z0-9+/=\s]+$/i;
 
+const SAFE_FAVICON_DATA_RE =
+  /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);(?:charset=[a-z0-9-]+;)?base64,[a-z0-9+/=\s]+$/i;
+
+const SAFE_UPLOAD_IMAGE_MIME_MAP: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/avif": "avif",
+  "image/bmp": "bmp",
+};
+
+const SAFE_UPLOAD_IMAGE_EXTS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "avif",
+  "bmp",
+]);
+
+/**
+ * Resolve a safe raster image extension for uploaded/pasted/dropped files,
+ * rejecting SVGs (`image/svg+xml` / `.svg`) consistently with `SAFE_DATA_IMAGE_RE`.
+ */
+export function resolveSafeUploadImageExtension(file: File): string | null {
+  const mime = file.type.trim().toLowerCase();
+  const nameExt = file.name.split(".").pop()?.trim().toLowerCase() ?? "";
+  if (mime === "image/svg+xml" || nameExt === "svg") {
+    return null;
+  }
+  if (mime && mime in SAFE_UPLOAD_IMAGE_MIME_MAP) {
+    if (nameExt && SAFE_UPLOAD_IMAGE_EXTS.has(nameExt)) {
+      return nameExt;
+    }
+    return SAFE_UPLOAD_IMAGE_MIME_MAP[mime];
+  }
+  if (!mime && nameExt && SAFE_UPLOAD_IMAGE_EXTS.has(nameExt)) {
+    return nameExt;
+  }
+  if (mime.startsWith("image/") && nameExt && SAFE_UPLOAD_IMAGE_EXTS.has(nameExt)) {
+    return nameExt;
+  }
+  return null;
+}
+
+/**
+ * Sanitize a remote image or favicon URL (such as Bookmark favicons) so only `http:`, `https:`,
+ * or safe raster/icon `data:image/*` base64 URIs are allowed.
+ */
+export function sanitizeRemoteImageSrc(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    trimmed.startsWith("//")
+  ) {
+    return null;
+  }
+  if (/^data:/i.test(trimmed)) {
+    return SAFE_FAVICON_DATA_RE.test(trimmed) ? trimmed : null;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.href;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
  * Resolve a safe vault-relative POSIX path relative to `noteRelPath`.
  * Returns `null` if the path attempts to escape the Vault root or contains invalid characters.

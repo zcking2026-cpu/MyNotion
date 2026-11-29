@@ -1422,9 +1422,8 @@ impl VaultDb {
             rows.sort_by(|a, b| {
                 let va = extract_row_field_value(a, &sort.field);
                 let vb = extract_row_field_value(b, &sort.field);
-                let ord = compare_json_values(va.as_ref(), vb.as_ref());
-                let directed = if desc { ord.reverse() } else { ord };
-                directed.then_with(|| a.rel_path.cmp(&b.rel_path))
+                compare_sort_field_values(va.as_ref(), vb.as_ref(), desc)
+                    .then_with(|| a.rel_path.cmp(&b.rel_path))
             });
         }
 
@@ -2136,7 +2135,11 @@ fn extract_row_field_value(row: &DatabaseRow, field: &str) -> Option<serde_json:
                     _ => {}
                 }
             }
-            Some(serde_json::Value::Array(merged))
+            if merged.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Array(merged))
+            }
         }
         _ => get_frontmatter_field(&row.frontmatter, field).cloned(),
     }
@@ -2194,6 +2197,26 @@ fn matches_database_filter(row: &DatabaseRow, filter: &DatabaseFilter) -> bool {
             }
         }
         _ => true,
+    }
+}
+
+fn compare_sort_field_values(
+    a: Option<&serde_json::Value>,
+    b: Option<&serde_json::Value>,
+    desc: bool,
+) -> Ordering {
+    match (is_json_empty(a), is_json_empty(b)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let ord = compare_json_values(a, b);
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
     }
 }
 
@@ -2685,5 +2708,78 @@ Quick scratchpad referencing [[notes/rust-async|Async Guide]].
         vault_a.chat_delete_session(&session.id).unwrap();
         assert_eq!(vault_a.chat_list_sessions().unwrap().len(), 1);
         assert!(vault_a.chat_list_messages(&session.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_query_database_notes_sort_puts_null_empty_and_empty_tags_last_in_asc_and_desc() {
+        let db = VaultDb::open_in_memory().unwrap();
+
+        let n_low = "---\ntitle: Low Priority\npriority: 2\ntags:\n  - alpha\n---\n\nBody.\n";
+        let n_high = "---\ntitle: High Priority\npriority: 10\ntags:\n  - zeta\n---\n\nBody.\n";
+        let n_null = "---\ntitle: Missing Priority\npriority: null\n---\n\nBody.\n";
+        let n_empty_str = "---\ntitle: Empty String Priority\npriority: \"\"\ntags: []\n---\n\nBody.\n";
+
+        db.index_note(&extract_note_meta("work/low.md", n_low), "h1", 1000)
+            .unwrap();
+        db.index_note(&extract_note_meta("work/high.md", n_high), "h2", 2000)
+            .unwrap();
+        db.index_note(&extract_note_meta("work/null.md", n_null), "h3", 3000)
+            .unwrap();
+        db.index_note(&extract_note_meta("work/empty.md", n_empty_str), "h4", 4000)
+            .unwrap();
+
+        let asc_priority = db
+            .query_database_notes(DatabaseQuery {
+                source_folder: "work".to_string(),
+                include_subfolders: true,
+                filters: Vec::new(),
+                sort: Some(DatabaseSort {
+                    field: "priority".to_string(),
+                    direction: "asc".to_string(),
+                }),
+            })
+            .unwrap();
+        let asc_paths: Vec<&str> = asc_priority.iter().map(|r| r.rel_path.as_str()).collect();
+        assert_eq!(
+            asc_paths,
+            vec!["work/low.md", "work/high.md", "work/empty.md", "work/null.md"]
+        );
+
+        let desc_priority = db
+            .query_database_notes(DatabaseQuery {
+                source_folder: "work".to_string(),
+                include_subfolders: true,
+                filters: Vec::new(),
+                sort: Some(DatabaseSort {
+                    field: "priority".to_string(),
+                    direction: "desc".to_string(),
+                }),
+            })
+            .unwrap();
+        let desc_paths: Vec<&str> = desc_priority.iter().map(|r| r.rel_path.as_str()).collect();
+        assert_eq!(
+            desc_paths,
+            vec!["work/high.md", "work/low.md", "work/empty.md", "work/null.md"]
+        );
+
+        let desc_tags = db
+            .query_database_notes(DatabaseQuery {
+                source_folder: "work".to_string(),
+                include_subfolders: true,
+                filters: Vec::new(),
+                sort: Some(DatabaseSort {
+                    field: "tags".to_string(),
+                    direction: "desc".to_string(),
+                }),
+            })
+            .unwrap();
+        let desc_tag_paths: Vec<&str> = desc_tags.iter().map(|r| r.rel_path.as_str()).collect();
+        assert_eq!(
+            desc_tag_paths,
+            vec!["work/high.md", "work/low.md", "work/empty.md", "work/null.md"]
+        );
+
+        assert!(extract_row_field_value(&desc_tags[2], "tags").is_none());
+        assert!(extract_row_field_value(&desc_tags[3], "tags").is_none());
     }
 }

@@ -24,6 +24,7 @@ export interface InlineAiTrigger {
 
 export interface NotionEditorProps {
   notePath: string;
+  vaultPath?: string | null;
   initialRaw: string;
   notesCatalog?: NoteSummary[];
   onContentChange: (nextRaw: string) => void;

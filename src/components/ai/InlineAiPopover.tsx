@@ -168,7 +168,13 @@ export function InlineAiPopover({
     setIsStreaming(false);
     setErrorMsg(null);
     setIsFollowUpMode(false);
-  }, [trigger]);
+  }, [
+    notePath,
+    trigger.mode,
+    trigger.range.from,
+    trigger.range.to,
+    trigger.selectionText,
+  ]);
 
   // Abort any in-flight SSE stream if the popover unmounts.
   useEffect(() => {

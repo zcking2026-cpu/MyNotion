@@ -1712,4 +1712,56 @@ mod tests {
         assert_eq!(lf_disk, "Alpha 2\nBeta 2\nGamma\n");
         assert!(!lf_disk.contains("\r\n"));
     }
+
+    #[test]
+    fn test_delete_note_tool_removes_file_and_restores_via_snapshot() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let fs = VaultFs::open(vault_dir).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = SelfWriteTracker::default();
+        let snapshots = SnapshotStore::default();
+
+        fs.write_note_atomic("notes/temp.md", "---\ntitle: Temp\n---\n\nEphemeral body\n")
+            .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let preview = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "delete_note",
+            json!({ "rel_path": "notes/temp.md" }),
+            true,
+        )
+        .unwrap();
+        assert!(preview.preview_only);
+        assert!(fs.read_note("notes/temp.md").is_ok());
+
+        let applied = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "delete_note",
+            json!({ "rel_path": "notes/temp.md" }),
+            false,
+        )
+        .unwrap();
+        assert!(applied.applied);
+        assert!(fs.read_note("notes/temp.md").is_err());
+
+        let snap_id = applied.snapshot_id.unwrap();
+        let restored =
+            crate::ai::revert_ai_snapshot_with_deps(&fs, &db, &tracker, &snapshots, &snap_id)
+                .unwrap();
+        assert_eq!(restored, vec!["notes/temp.md".to_string()]);
+        assert!(fs
+            .read_note("notes/temp.md")
+            .unwrap()
+            .content
+            .contains("Ephemeral body"));
+    }
 }

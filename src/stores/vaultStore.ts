@@ -920,6 +920,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         );
         return {
           openTabs: nextTabs,
+          lastFsSyncAt: Date.now(),
           notesCatalog: mergeNotesCatalog(
             state.tree,
             [],
@@ -983,12 +984,85 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     handleExternalFsEvent: async (event: VaultWatchEvent) => {
+      const applyDiskNoteToTab = (
+        tabId: string,
+        diskNote: NoteFileContent,
+      ) => {
+        const latestTab = get().openTabs.find((t) => t.id === tabId);
+        if (!latestTab) {
+          return;
+        }
+        if (latestTab.isDirty) {
+          // Preserve local dirty buffer and halt autosave until conflict is resolved
+          clearTimerForTab(latestTab.id);
+          set((state) => ({
+            openTabs: state.openTabs.map((t) =>
+              t.id === latestTab.id
+                ? {
+                    ...t,
+                    deletedOnDisk: false,
+                    conflict: {
+                      diskContent: diskNote.content,
+                      diskHash: diskNote.hash,
+                      diskMtimeMs: diskNote.mtime_ms,
+                      detectedAt: Date.now(),
+                    },
+                  }
+                : t,
+            ),
+          }));
+        } else {
+          // Clean tab: silently hot-reload from disk with no conflict banner
+          const chrome = extractNoteChrome(latestTab.relPath, diskNote.content);
+          set((state) => {
+            const nextTabs = state.openTabs.map((t) =>
+              t.id === latestTab.id
+                ? {
+                    ...t,
+                    title: chrome.title,
+                    icon: chrome.icon,
+                    cover: chrome.cover,
+                    fullWidth: chrome.fullWidth,
+                    content: diskNote.content,
+                    savedContent: diskNote.content,
+                    diskHash: diskNote.hash,
+                    diskMtimeMs: diskNote.mtime_ms,
+                    isDirty: false,
+                    conflict: null,
+                    deletedOnDisk: false,
+                  }
+                : t,
+            );
+            return {
+              openTabs: nextTabs,
+              lastFsSyncAt: Date.now(),
+              notesCatalog: mergeNotesCatalog(
+                state.tree,
+                [],
+                nextTabs,
+                state.notesCatalog,
+              ),
+            };
+          });
+        }
+      };
+
+      const normPath = normalizeVaultPath(event.rel_path);
+
       if (event.kind === "created") {
+        const idx = findTabIndex(get().openTabs, normPath);
+        if (idx !== -1 && get().openTabs[idx].deletedOnDisk) {
+          const tab = get().openTabs[idx];
+          try {
+            const diskNote = await readNoteFile(tab.relPath);
+            applyDiskNoteToTab(tab.id, diskNote);
+          } catch {
+            // Keep deletedOnDisk if the recreated file vanished before read.
+          }
+        }
         await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
         return;
       }
-
-      const normPath = normalizeVaultPath(event.rel_path);
 
       if (event.kind === "removed") {
         const idx = findTabIndex(get().openTabs, normPath);
@@ -1018,72 +1092,16 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       const tab = get().openTabs[idx];
       const latestKnownDiskHash = tab.conflict?.diskHash ?? tab.diskHash;
-      if (event.hash === latestKnownDiskHash) {
+      if (event.hash === latestKnownDiskHash && !tab.deletedOnDisk) {
         return;
       }
 
       const diskNote = await readNoteFile(tab.relPath);
-      if (diskNote.hash === tab.diskHash && !tab.conflict) {
+      if (diskNote.hash === tab.diskHash && !tab.conflict && !tab.deletedOnDisk) {
         return;
       }
 
-      const latestTab = get().openTabs.find((t) => t.id === tab.id);
-      if (!latestTab) {
-        return;
-      }
-
-      if (latestTab.isDirty) {
-        // Preserve local dirty buffer and halt autosave until conflict is resolved
-        clearTimerForTab(latestTab.id);
-        set((state) => ({
-          openTabs: state.openTabs.map((t) =>
-            t.id === latestTab.id
-              ? {
-                  ...t,
-                  conflict: {
-                    diskContent: diskNote.content,
-                    diskHash: diskNote.hash,
-                    diskMtimeMs: diskNote.mtime_ms,
-                    detectedAt: Date.now(),
-                  },
-                }
-              : t,
-          ),
-        }));
-      } else {
-        // Clean tab: silently hot-reload from disk with no conflict banner
-        const chrome = extractNoteChrome(latestTab.relPath, diskNote.content);
-        set((state) => {
-          const nextTabs = state.openTabs.map((t) =>
-            t.id === latestTab.id
-              ? {
-                  ...t,
-                  title: chrome.title,
-                  icon: chrome.icon,
-                  cover: chrome.cover,
-                  fullWidth: chrome.fullWidth,
-                  content: diskNote.content,
-                  savedContent: diskNote.content,
-                  diskHash: diskNote.hash,
-                  diskMtimeMs: diskNote.mtime_ms,
-                  isDirty: false,
-                  conflict: null,
-                  deletedOnDisk: false,
-                }
-              : t,
-          );
-          return {
-            openTabs: nextTabs,
-            lastFsSyncAt: Date.now(),
-            notesCatalog: mergeNotesCatalog(
-              state.tree,
-              [],
-              nextTabs,
-              state.notesCatalog,
-            ),
-          };
-        });
-      }
+      applyDiskNoteToTab(tab.id, diskNote);
 
       await get().refreshNotesCatalog();
     },
@@ -1221,6 +1239,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
         return {
           openTabs: nextTabs,
+          lastFsSyncAt: Date.now(),
           notesCatalog: mergeNotesCatalog(
             state.tree,
             [],

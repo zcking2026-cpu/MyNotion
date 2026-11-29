@@ -644,4 +644,103 @@ describe("vaultStore auto-save and conflict protection", () => {
     // Unsaved notes.md was flushed BEFORE planMoveNote so SQLite backlinks would see [[alpha]]
     expect(callOrder).toEqual(["write:notes.md", "plan"]);
   });
+
+  it("test_external_created_event_recovers_deleted_on_disk_dirty_and_clean_tabs", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-recreate",
+      app_data_dir: "D:/appdata/vh-recreate",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "dirty.md",
+        content: "dirty initial",
+        hash: "h-d1",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "clean.md",
+        content: "clean initial",
+        hash: "h-c1",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "dirty.md",
+        content: "recreated dirty disk content",
+        hash: "h-d-new",
+        mtime_ms: 5000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "clean.md",
+        content: "recreated clean disk content",
+        hash: "h-c-new",
+        mtime_ms: 6000,
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("dirty.md");
+      await useVaultStore.getState().openNoteTab("clean.md");
+    });
+
+    const dirtyTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "dirty.md")!;
+    const cleanTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "clean.md")!;
+
+    act(() => {
+      useVaultStore.getState().markTabDirty(dirtyTab.id, "my unsaved edits");
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === dirtyTab.id || t.id === cleanTab.id
+            ? { ...t, deletedOnDisk: true }
+            : t,
+        ),
+      }));
+    });
+
+    // 1. External created event on dirty deletedOnDisk tab transitions to conflict banner
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFsEvent({
+        kind: "created",
+        rel_path: "dirty.md",
+        hash: "h-d-new",
+      });
+    });
+
+    const updatedDirty = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === dirtyTab.id)!;
+    expect(updatedDirty.deletedOnDisk).toBe(false);
+    expect(updatedDirty.isDirty).toBe(true);
+    expect(updatedDirty.content).toBe("my unsaved edits");
+    expect(updatedDirty.conflict).toMatchObject({
+      diskContent: "recreated dirty disk content",
+      diskHash: "h-d-new",
+      diskMtimeMs: 5000,
+    });
+
+    // 2. External created event on clean deletedOnDisk tab reloads from disk and clears flag
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFsEvent({
+        kind: "created",
+        rel_path: "clean.md",
+        hash: "h-c-new",
+      });
+    });
+
+    const updatedClean = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === cleanTab.id)!;
+    expect(updatedClean.deletedOnDisk).toBe(false);
+    expect(updatedClean.isDirty).toBe(false);
+    expect(updatedClean.conflict).toBeNull();
+    expect(updatedClean.content).toBe("recreated clean disk content");
+    expect(updatedClean.diskHash).toBe("h-c-new");
+  });
 });

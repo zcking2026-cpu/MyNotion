@@ -2,8 +2,11 @@ import { mergeAttributes, Node } from "@tiptap/core";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { NodeViewWrapper, ReactNodeViewRenderer, type ReactNodeViewProps } from "@tiptap/react";
 import { ExternalLink, Globe, RefreshCw } from "lucide-react";
-import { useState } from "react";
-import { fetchBookmarkMetadata } from "../../../lib/tauri";
+import { useEffect, useRef, useState } from "react";
+import {
+  fetchBookmarkMetadata,
+  sanitizeRemoteImageSrc,
+} from "../../../lib/tauri";
 
 export interface BookmarkOptions {
   getNotePath: () => string;
@@ -41,8 +44,17 @@ function BookmarkNodeView({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [faviconBroken, setFaviconBroken] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const options = extension.options as BookmarkOptions;
+  const safeFavicon = sanitizeRemoteImageSrc(favicon);
 
   const hydrateUrl = async (targetUrl: string): Promise<void> => {
     const trimmed = targetUrl.trim();
@@ -55,17 +67,25 @@ function BookmarkNodeView({
     setFaviconBroken(false);
     try {
       const meta = await fetchBookmarkMetadata(trimmed);
-      if (editor.isDestroyed || options.getNotePath() !== capturedNotePath) {
+      if (
+        !mountedRef.current ||
+        editor.isDestroyed ||
+        options.getNotePath() !== capturedNotePath
+      ) {
         return;
       }
       updateAttributes({
         url: meta.url || trimmed,
         title: meta.title || getHostnameLabel(trimmed),
         description: meta.description ?? null,
-        favicon: meta.favicon ?? null,
+        favicon: sanitizeRemoteImageSrc(meta.favicon),
       });
     } catch (err) {
-      if (editor.isDestroyed || options.getNotePath() !== capturedNotePath) {
+      if (
+        !mountedRef.current ||
+        editor.isDestroyed ||
+        options.getNotePath() !== capturedNotePath
+      ) {
         return;
       }
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -76,7 +96,7 @@ function BookmarkNodeView({
         favicon: null,
       });
     } finally {
-      if (!editor.isDestroyed && options.getNotePath() === capturedNotePath) {
+      if (mountedRef.current) {
         setLoading(false);
       }
     }
@@ -129,9 +149,9 @@ function BookmarkNodeView({
       >
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            {favicon && !faviconBroken ? (
+            {safeFavicon && !faviconBroken ? (
               <img
-                src={favicon}
+                src={safeFavicon}
                 alt=""
                 className="h-4 w-4 shrink-0 rounded-sm object-contain"
                 onError={() => setFaviconBroken(true)}
@@ -253,7 +273,7 @@ export const BookmarkNode = Node.create<BookmarkOptions>({
                         url: meta.url || trimmed,
                         title: meta.title || getHostnameLabel(trimmed),
                         description: meta.description ?? null,
-                        favicon: meta.favicon ?? null,
+                        favicon: sanitizeRemoteImageSrc(meta.favicon),
                       }),
                     );
                     return false;
@@ -317,7 +337,7 @@ export const BookmarkNode = Node.create<BookmarkOptions>({
                         url: meta.url || plain,
                         title: meta.title || getHostnameLabel(plain),
                         description: meta.description ?? null,
-                        favicon: meta.favicon ?? null,
+                        favicon: sanitizeRemoteImageSrc(meta.favicon),
                       }),
                     );
                     return false;

@@ -15,7 +15,7 @@ import {
   Type,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   type ColumnType,
   type DatabaseColumnSchema,
@@ -83,12 +83,18 @@ function ColumnLabelInput({
   onCommit: (nextLabel: string) => void;
 }) {
   const [draft, setDraft] = useState(label);
+  const cancelledRef = useRef(false);
 
   useEffect(() => {
     setDraft(label);
   }, [label]);
 
   const commit = () => {
+    if (cancelledRef.current) {
+      cancelledRef.current = false;
+      setDraft(label);
+      return;
+    }
     const trimmed = draft.trim();
     if (!trimmed) {
       setDraft(label);
@@ -106,12 +112,21 @@ function ColumnLabelInput({
       type="text"
       aria-label={`Column label for ${colKey}`}
       value={draft}
-      onChange={(e) => setDraft(e.target.value)}
+      onFocus={() => {
+        cancelledRef.current = false;
+      }}
+      onChange={(e) => {
+        cancelledRef.current = false;
+        setDraft(e.target.value);
+      }}
       onBlur={commit}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
+          cancelledRef.current = false;
           e.currentTarget.blur();
         } else if (e.key === "Escape") {
+          e.stopPropagation();
+          cancelledRef.current = true;
           setDraft(label);
           e.currentTarget.blur();
         }
@@ -139,12 +154,18 @@ function TextOrNumberCell({
         ? JSON.stringify(value)
         : String(value);
   const [draft, setDraft] = useState(initial);
+  const cancelledRef = useRef(false);
 
   useEffect(() => {
     setDraft(initial);
   }, [initial]);
 
   const commit = () => {
+    if (cancelledRef.current) {
+      cancelledRef.current = false;
+      setDraft(initial);
+      return;
+    }
     if (draft === initial) {
       return;
     }
@@ -170,12 +191,20 @@ function TextOrNumberCell({
       aria-label={ariaLabel}
       value={draft}
       placeholder="—"
-      onChange={(e) => setDraft(e.target.value)}
+      onFocus={() => {
+        cancelledRef.current = false;
+      }}
+      onChange={(e) => {
+        cancelledRef.current = false;
+        setDraft(e.target.value);
+      }}
       onBlur={commit}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
+          cancelledRef.current = false;
           e.currentTarget.blur();
         } else if (e.key === "Escape") {
+          cancelledRef.current = true;
           setDraft(initial);
           e.currentTarget.blur();
         }

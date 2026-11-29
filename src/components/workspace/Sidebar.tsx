@@ -39,6 +39,11 @@ const VIEW_MODES: { mode: FolderViewMode; label: string; Icon: typeof FileText }
   { mode: "kanban", label: "Kanban", Icon: Kanban },
 ];
 
+function reportSidebarError(err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  useEditorStore.getState().showToast(message, "error");
+}
+
 export function Sidebar({ onOpenSettings }: SidebarProps) {
   const vaultPath = useVaultStore((s) => s.vaultPath);
   const tree = useVaultStore((s) => s.tree);
@@ -327,7 +332,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                   type="button"
                   onClick={() => {
                     setConfirmDeleteRel(null);
-                    void deleteEntry(node.rel_path);
+                    void deleteEntry(node.rel_path).catch(reportSidebarError);
                   }}
                   className="rounded bg-red-600 px-1.5 py-0.5 text-white"
                 >
@@ -489,7 +494,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                 type="button"
                 onClick={() => {
                   setConfirmDeleteRel(null);
-                  void deleteEntry(node.rel_path);
+                  void deleteEntry(node.rel_path).catch(reportSidebarError);
                 }}
                 className="rounded bg-red-600 px-1.5 py-0.5 text-white"
               >
@@ -555,7 +560,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                     type="button"
                     onClick={() => {
                       setSwitcherOpen(false);
-                      void openVault(rv.root_path).catch(() => {});
+                      void openVault(rv.root_path).catch(reportSidebarError);
                     }}
                     className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
                   >
@@ -571,11 +576,15 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
               type="button"
               onClick={async () => {
                 setSwitcherOpen(false);
-                const folder = await pickVaultFolder({
-                  title: "Open Existing Vault Folder",
-                });
-                if (folder) {
-                  await openVault(folder).catch(() => {});
+                try {
+                  const folder = await pickVaultFolder({
+                    title: "Open Existing Vault Folder",
+                  });
+                  if (folder) {
+                    await openVault(folder);
+                  }
+                } catch (err) {
+                  reportSidebarError(err);
                 }
               }}
               className="flex w-full items-center rounded-md px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
@@ -586,12 +595,16 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
               type="button"
               onClick={async () => {
                 setSwitcherOpen(false);
-                const folder = await pickVaultFolder({
-                  title: "Create New Starter Vault",
-                  canCreateDirectories: true,
-                });
-                if (folder) {
-                  await createStarterVault(folder).catch(() => {});
+                try {
+                  const folder = await pickVaultFolder({
+                    title: "Create New Starter Vault",
+                    canCreateDirectories: true,
+                  });
+                  if (folder) {
+                    await createStarterVault(folder);
+                  }
+                } catch (err) {
+                  reportSidebarError(err);
                 }
               }}
               className="flex w-full items-center rounded-md px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"

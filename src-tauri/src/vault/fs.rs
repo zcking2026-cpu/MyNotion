@@ -406,12 +406,32 @@ impl VaultFs {
     }
 
     /// Move a Vault entry into the operating system's Trash / Recycle Bin.
+    /// In `#[cfg(test)]` builds, deletes the sandboxed test entry directly so unit tests
+    /// never pollute the host OS Recycle Bin and run cleanly in headless CI.
     pub fn delete_to_trash(&self, rel_path: &str) -> Result<(), VaultError> {
         let (abs, norm) = self.resolve_non_empty(rel_path)?;
-        if std::fs::symlink_metadata(&abs).is_err() {
-            return Err(VaultError::NotFound(norm));
+        let meta = std::fs::symlink_metadata(&abs)
+            .map_err(|_| VaultError::NotFound(norm.clone()))?;
+
+        #[cfg(test)]
+        {
+            if meta.is_dir() {
+                if meta.file_type().is_symlink() {
+                    std::fs::remove_dir(&abs)?;
+                } else {
+                    std::fs::remove_dir_all(&abs)?;
+                }
+            } else {
+                std::fs::remove_file(&abs)?;
+            }
+            Ok(())
         }
-        trash::delete(&abs).map_err(|err| VaultError::Trash(err.to_string()))
+
+        #[cfg(not(test))]
+        {
+            let _ = meta;
+            trash::delete(&abs).map_err(|err| VaultError::Trash(err.to_string()))
+        }
     }
 
     /// List folders and `.md` notes inside the Vault as a nested sorted tree.
@@ -982,5 +1002,32 @@ mod tests {
             let (_, norm) = vault.resolve_safe("notes\\hello.md").unwrap();
             assert_eq!(norm, "Notes/Hello.md");
         }
+    }
+
+    #[test]
+    fn test_delete_to_trash_in_test_mode_removes_files_and_dirs_without_os_recycle_bin() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_keep = outside_dir.join("keep.txt");
+        std::fs::write(&outside_keep, "must stay").unwrap();
+
+        let vault = VaultFs::open(vault_dir).unwrap();
+        vault.write_note_atomic("folder/a.md", "# A").unwrap();
+        vault.write_note_atomic("folder/sub/b.md", "# B").unwrap();
+
+        vault.delete_to_trash("folder/a.md").unwrap();
+        assert!(matches!(
+            vault.read_note("folder/a.md"),
+            Err(VaultError::NotFound(_))
+        ));
+
+        // Deleting an entire nested folder works inside #[cfg(test)] too
+        vault.delete_to_trash("folder").unwrap();
+        assert!(!vault.root().join("folder").exists());
+        assert_eq!(std::fs::read_to_string(&outside_keep).unwrap(), "must stay");
     }
 }
