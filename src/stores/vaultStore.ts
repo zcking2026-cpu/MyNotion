@@ -1,0 +1,1256 @@
+import { create } from "zustand";
+import type { NoteSummary } from "../components/editor/types";
+import { parseFrontmatter } from "../lib/markdown";
+import {
+  applyMoveNote,
+  createFolder as apiCreateFolder,
+  createNoteFile as apiCreateNoteFile,
+  createStarterVault as apiCreateStarterVault,
+  deleteVaultEntry as apiDeleteVaultEntry,
+  getGlobalSetting,
+  getRecentVaults,
+  listVaultTree,
+  openVault as apiOpenVault,
+  planMoveNote,
+  readNoteFile,
+  type RecentVault,
+  searchNotes,
+  setGlobalSetting,
+  type VaultInfo,
+  type VaultTreeNode,
+  type VaultWatchEvent,
+  writeNoteFile,
+} from "../lib/tauri";
+
+export const AUTOSAVE_DEBOUNCE_MS = 800;
+
+export type FolderViewMode = "documents" | "table" | "kanban";
+
+export interface TabConflict {
+  diskContent: string;
+  diskHash: string;
+  diskMtimeMs: number;
+  detectedAt: number;
+}
+
+export interface OpenNoteTab {
+  id: string;
+  relPath: string;
+  title: string;
+  icon: string | null;
+  cover: string | null;
+  fullWidth: boolean;
+  content: string;
+  savedContent: string;
+  diskHash: string;
+  diskMtimeMs: number;
+  isDirty: boolean;
+  isSaving: boolean;
+  lastSavedAt: number | null;
+  saveError: string | null;
+  conflict: TabConflict | null;
+  deletedOnDisk: boolean;
+}
+
+export interface MoveEntryResult {
+  moved: boolean;
+  fromRel: string;
+  toRel: string;
+  error?: string;
+}
+
+export interface VaultState {
+  vaultPath: string | null;
+  vaultHash: string | null;
+  vaultAppDataDir: string | null;
+  tree: VaultTreeNode[];
+  notesCatalog: NoteSummary[];
+  recentVaults: RecentVault[];
+  favorites: string[];
+  openTabs: OpenNoteTab[];
+  activeTabId: string | null;
+  splitTabId: string | null;
+  focusedPane: "primary" | "split";
+  activeFolderView: { folderRel: string; mode: FolderViewMode } | null;
+  folderViewModes: Record<string, FolderViewMode>;
+  isLoadingVault: boolean;
+  vaultError: string | null;
+  lastFsSyncAt: number;
+
+  loadRecentVaults: () => Promise<RecentVault[]>;
+  openVault: (path: string) => Promise<VaultInfo>;
+  createStarterVault: (path: string) => Promise<VaultInfo>;
+  closeVault: () => Promise<void>;
+  refreshTree: () => Promise<void>;
+  refreshNotesCatalog: () => Promise<void>;
+
+  openNoteTab: (
+    relPath: string,
+    options?: { pane?: "primary" | "split" },
+  ) => Promise<OpenNoteTab | null>;
+  setActiveTab: (tabIdOrPath: string, pane?: "primary" | "split") => Promise<void>;
+  setFocusedPane: (pane: "primary" | "split") => void;
+  closeTab: (tabIdOrPath: string) => Promise<void>;
+  toggleSplitPane: (tabIdOrPath?: string) => void;
+
+  markTabDirty: (tabIdOrPath: string, nextContent: string) => void;
+  flushSave: (tabIdOrPath?: string) => Promise<boolean>;
+  reloadTabFromDisk: (tabIdOrPath: string) => Promise<void>;
+  resolveConflictKeepMine: (tabIdOrPath: string) => Promise<void>;
+  handleExternalFsEvent: (event: VaultWatchEvent) => Promise<void>;
+
+  createNote: (dirRel: string, title: string, initialContent?: string) => Promise<OpenNoteTab>;
+  createFolder: (relPath: string) => Promise<string>;
+  deleteEntry: (relPath: string) => Promise<void>;
+  renameOrMoveEntry: (fromRel: string, toRel: string) => Promise<MoveEntryResult>;
+  toggleFavorite: (relPath: string) => Promise<void>;
+
+  setFolderViewMode: (folderRel: string, mode: FolderViewMode) => void;
+  openFolderView: (folderRel: string, mode?: FolderViewMode) => void;
+  closeFolderView: () => void;
+
+  resetStore: () => void;
+}
+
+const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const inFlightSaves = new Map<string, Promise<boolean>>();
+let tabSequence = 0;
+
+function clearTimerForTab(tabId: string): void {
+  const existing = autosaveTimers.get(tabId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    autosaveTimers.delete(tabId);
+  }
+}
+
+function clearAllTimers(): void {
+  for (const timer of autosaveTimers.values()) {
+    clearTimeout(timer);
+  }
+  autosaveTimers.clear();
+  inFlightSaves.clear();
+}
+
+export function normalizeVaultPath(relPath: string): string {
+  return relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+}
+
+export function noteStemFromPath(relPath: string): string {
+  const norm = normalizeVaultPath(relPath);
+  const fileName = norm.split("/").pop() ?? norm;
+  return fileName.toLowerCase().endsWith(".md")
+    ? fileName.slice(0, -3)
+    : fileName;
+}
+
+function extractFirstH1(body: string): string | null {
+  let inFence = false;
+  for (const line of body.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      continue;
+    }
+    const match = trimmed.match(/^#\s+(.+)$/);
+    if (match) {
+      const heading = match[1].replace(/\s+#+\s*$/, "").trim();
+      if (heading.length > 0) {
+        return heading;
+      }
+    }
+  }
+  return null;
+}
+
+export function extractNoteChrome(relPath: string, raw: string): {
+  title: string;
+  icon: string | null;
+  cover: string | null;
+  fullWidth: boolean;
+} {
+  const { frontmatter, body } = parseFrontmatter(raw);
+  const rawTitle =
+    typeof frontmatter.title === "string" && frontmatter.title.trim().length > 0
+      ? frontmatter.title.trim()
+      : null;
+  const title = rawTitle ?? extractFirstH1(body) ?? noteStemFromPath(relPath);
+  const icon =
+    typeof frontmatter.icon === "string" && frontmatter.icon.trim().length > 0
+      ? frontmatter.icon.trim()
+      : null;
+  const cover =
+    typeof frontmatter.cover === "string" && frontmatter.cover.trim().length > 0
+      ? frontmatter.cover.trim()
+      : null;
+  const fullWidth = Boolean(frontmatter.fullWidth);
+  return { title, icon, cover, fullWidth };
+}
+
+function findTabIndex(tabs: OpenNoteTab[], tabIdOrPath: string): number {
+  const byId = tabs.findIndex((t) => t.id === tabIdOrPath);
+  if (byId !== -1) {
+    return byId;
+  }
+  const norm = normalizeVaultPath(tabIdOrPath);
+  return tabs.findIndex(
+    (t) => t.relPath === norm || t.relPath.toLowerCase() === norm.toLowerCase(),
+  );
+}
+
+function flattenTreeNotePaths(nodes: VaultTreeNode[]): string[] {
+  const out: string[] = [];
+  for (const node of nodes) {
+    if (node.is_dir) {
+      out.push(...flattenTreeNotePaths(node.children));
+    } else {
+      out.push(normalizeVaultPath(node.rel_path));
+    }
+  }
+  return out;
+}
+
+function mergeNotesCatalog(
+  tree: VaultTreeNode[],
+  searchHits: { rel_path: string; title: string; icon: string | null }[],
+  openTabs: OpenNoteTab[],
+  existingCatalog: NoteSummary[],
+): NoteSummary[] {
+  const byRel = new Map<string, NoteSummary>();
+  for (const prev of existingCatalog) {
+    byRel.set(prev.relPath, prev);
+  }
+  for (const hit of searchHits) {
+    const relPath = normalizeVaultPath(hit.rel_path);
+    byRel.set(relPath, {
+      relPath,
+      title: hit.title || noteStemFromPath(relPath),
+      icon: hit.icon,
+      fileStem: noteStemFromPath(relPath),
+    });
+  }
+  for (const treeRel of flattenTreeNotePaths(tree)) {
+    if (!byRel.has(treeRel)) {
+      byRel.set(treeRel, {
+        relPath: treeRel,
+        title: noteStemFromPath(treeRel),
+        icon: null,
+        fileStem: noteStemFromPath(treeRel),
+      });
+    }
+  }
+  // Remove paths no longer in tree when tree is non-empty
+  if (tree.length > 0) {
+    const liveTreeSet = new Set(flattenTreeNotePaths(tree));
+    for (const rel of Array.from(byRel.keys())) {
+      if (!liveTreeSet.has(rel)) {
+        byRel.delete(rel);
+      }
+    }
+  }
+  for (const tab of openTabs) {
+    byRel.set(tab.relPath, {
+      relPath: tab.relPath,
+      title: tab.title,
+      icon: tab.icon,
+      fileStem: noteStemFromPath(tab.relPath),
+    });
+  }
+  return Array.from(byRel.values()).sort((a, b) =>
+    a.relPath.localeCompare(b.relPath),
+  );
+}
+
+function favoritesSettingKey(vaultHash: string | null, vaultPath: string | null): string | null {
+  if (vaultHash && vaultHash.trim().length > 0) {
+    return `vault.${vaultHash}.favorites`;
+  }
+  if (vaultPath && vaultPath.trim().length > 0) {
+    return `vault.${vaultPath}.favorites`;
+  }
+  return null;
+}
+
+const initialDataState = {
+  vaultPath: null as string | null,
+  vaultHash: null as string | null,
+  vaultAppDataDir: null as string | null,
+  tree: [] as VaultTreeNode[],
+  notesCatalog: [] as NoteSummary[],
+  recentVaults: [] as RecentVault[],
+  favorites: [] as string[],
+  openTabs: [] as OpenNoteTab[],
+  activeTabId: null as string | null,
+  splitTabId: null as string | null,
+  focusedPane: "primary" as const,
+  activeFolderView: null as { folderRel: string; mode: FolderViewMode } | null,
+  folderViewModes: {} as Record<string, FolderViewMode>,
+  isLoadingVault: false,
+  vaultError: null as string | null,
+  lastFsSyncAt: 0,
+};
+
+export const useVaultStore = create<VaultState>((set, get) => {
+  async function saveSingleTab(tabId: string): Promise<boolean> {
+    const existingFlight = inFlightSaves.get(tabId);
+    if (existingFlight) {
+      await existingFlight;
+      const latest = get().openTabs.find((t) => t.id === tabId);
+      if (!latest || !latest.isDirty || latest.conflict) {
+        return true;
+      }
+    }
+
+    clearTimerForTab(tabId);
+    const current = get().openTabs.find((t) => t.id === tabId);
+    if (!current || !current.isDirty || current.conflict) {
+      return false;
+    }
+
+    const contentToSave = current.content;
+    const relPathToSave = current.relPath;
+
+    const savePromise = (async () => {
+      set((state) => ({
+        openTabs: state.openTabs.map((t) =>
+          t.id === tabId ? { ...t, isSaving: true, saveError: null } : t,
+        ),
+      }));
+
+      try {
+        const receipt = await writeNoteFile(relPathToSave, contentToSave);
+        const now = Date.now();
+        let needsFollowupFlush = false;
+
+        set((state) => {
+          const nextTabs = state.openTabs.map((t) => {
+            if (t.id !== tabId) {
+              return t;
+            }
+            const unchangedSinceWriteStart = t.content === contentToSave;
+            if (!unchangedSinceWriteStart) {
+              needsFollowupFlush = true;
+            }
+            return {
+              ...t,
+              savedContent: contentToSave,
+              diskHash: receipt.hash,
+              diskMtimeMs: receipt.mtime_ms,
+              isDirty: !unchangedSinceWriteStart,
+              isSaving: false,
+              lastSavedAt: now,
+              saveError: null,
+              deletedOnDisk: false,
+            };
+          });
+          return {
+            openTabs: nextTabs,
+            notesCatalog: mergeNotesCatalog(
+              state.tree,
+              [],
+              nextTabs,
+              state.notesCatalog,
+            ),
+          };
+        });
+
+        if (needsFollowupFlush) {
+          scheduleAutosave(tabId);
+        }
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        set((state) => ({
+          openTabs: state.openTabs.map((t) =>
+            t.id === tabId ? { ...t, isSaving: false, saveError: msg } : t,
+          ),
+        }));
+        return false;
+      } finally {
+        inFlightSaves.delete(tabId);
+      }
+    })();
+
+    inFlightSaves.set(tabId, savePromise);
+    return savePromise;
+  }
+
+  function scheduleAutosave(tabId: string): void {
+    clearTimerForTab(tabId);
+    const tab = get().openTabs.find((t) => t.id === tabId);
+    if (!tab || !tab.isDirty || tab.conflict) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      autosaveTimers.delete(tabId);
+      void saveSingleTab(tabId);
+    }, AUTOSAVE_DEBOUNCE_MS);
+    autosaveTimers.set(tabId, timer);
+  }
+
+  async function activateLoadedVault(info: VaultInfo): Promise<VaultInfo> {
+    clearAllTimers();
+    set({
+      vaultPath: info.root_path,
+      vaultHash: info.vault_hash,
+      vaultAppDataDir: info.app_data_dir,
+      openTabs: [],
+      activeTabId: null,
+      splitTabId: null,
+      focusedPane: "primary",
+      activeFolderView: null,
+      folderViewModes: {},
+      favorites: [],
+      vaultError: null,
+      isLoadingVault: false,
+    });
+
+    await Promise.all([
+      get().refreshTree(),
+      get().refreshNotesCatalog(),
+      get().loadRecentVaults(),
+    ]);
+
+    const favKey = favoritesSettingKey(info.vault_hash, info.root_path);
+    if (favKey) {
+      try {
+        const rawFav = await getGlobalSetting(favKey);
+        if (rawFav) {
+          const parsed = JSON.parse(rawFav) as unknown;
+          if (Array.isArray(parsed)) {
+            set({
+              favorites: parsed
+                .filter((x): x is string => typeof x === "string")
+                .map(normalizeVaultPath),
+            });
+          }
+        }
+      } catch {
+        // Ignore invalid favorites JSON
+      }
+    }
+
+    // Auto-open the first welcome/root note if vault has notes and nothing open yet
+    const firstNote = flattenTreeNotePaths(get().tree)[0];
+    if (firstNote && get().openTabs.length === 0) {
+      await get().openNoteTab(firstNote);
+    }
+
+    return info;
+  }
+
+  return {
+    ...initialDataState,
+
+    loadRecentVaults: async () => {
+      try {
+        const recents = await getRecentVaults();
+        if (recents.length > 0 || get().recentVaults.length > 0) {
+          set({ recentVaults: recents });
+        }
+        return recents;
+      } catch {
+        return [];
+      }
+    },
+
+    openVault: async (path: string) => {
+      await get().flushSave();
+      set({ isLoadingVault: true, vaultError: null });
+      try {
+        const info = await apiOpenVault(path);
+        return await activateLoadedVault(info);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        set({ isLoadingVault: false, vaultError: msg });
+        throw err;
+      }
+    },
+
+    createStarterVault: async (path: string) => {
+      await get().flushSave();
+      set({ isLoadingVault: true, vaultError: null });
+      try {
+        const info = await apiCreateStarterVault(path);
+        return await activateLoadedVault(info);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        set({ isLoadingVault: false, vaultError: msg });
+        throw err;
+      }
+    },
+
+    closeVault: async () => {
+      await get().flushSave();
+      clearAllTimers();
+      set({
+        ...initialDataState,
+        recentVaults: get().recentVaults,
+      });
+    },
+
+    refreshTree: async () => {
+      if (!get().vaultPath) {
+        return;
+      }
+      try {
+        const tree = await listVaultTree();
+        set((state) => ({
+          tree,
+          notesCatalog: mergeNotesCatalog(
+            tree,
+            [],
+            state.openTabs,
+            state.notesCatalog,
+          ),
+          lastFsSyncAt: Date.now(),
+        }));
+      } catch {
+        // Ignore transient tree refresh errors
+      }
+    },
+
+    refreshNotesCatalog: async () => {
+      if (!get().vaultPath) {
+        return;
+      }
+      try {
+        const hits = await searchNotes({ limit: 500 });
+        set((state) => ({
+          notesCatalog: mergeNotesCatalog(
+            state.tree,
+            hits,
+            state.openTabs,
+            state.notesCatalog,
+          ),
+        }));
+      } catch {
+        // Ignore search index refresh errors
+      }
+    },
+
+    openNoteTab: async (relPath: string, options?: { pane?: "primary" | "split" }) => {
+      const normPath = normalizeVaultPath(relPath);
+      if (!normPath) {
+        return null;
+      }
+
+      const targetPane = options?.pane ?? get().focusedPane;
+      const stateBefore = get();
+
+      // Flush previously active dirty tab before switching tabs
+      const leavingTabId =
+        targetPane === "split" ? stateBefore.splitTabId : stateBefore.activeTabId;
+      if (leavingTabId) {
+        const leaving = stateBefore.openTabs.find((t) => t.id === leavingTabId);
+        if (leaving && leaving.relPath !== normPath && leaving.isDirty && !leaving.conflict) {
+          await saveSingleTab(leaving.id);
+        }
+      }
+
+      const existingIdx = findTabIndex(get().openTabs, normPath);
+      if (existingIdx !== -1) {
+        const existing = get().openTabs[existingIdx];
+        set((state) => ({
+          activeTabId: targetPane === "primary" ? existing.id : state.activeTabId,
+          splitTabId: targetPane === "split" ? existing.id : state.splitTabId,
+          focusedPane: targetPane,
+          activeFolderView: null,
+        }));
+        return existing;
+      }
+
+      const file = await readNoteFile(normPath);
+      const cleanRel = normalizeVaultPath(file.rel_path || normPath);
+      const chrome = extractNoteChrome(cleanRel, file.content);
+      tabSequence += 1;
+      const newTab: OpenNoteTab = {
+        id: `tab-${tabSequence}`,
+        relPath: cleanRel,
+        title: chrome.title,
+        icon: chrome.icon,
+        cover: chrome.cover,
+        fullWidth: chrome.fullWidth,
+        content: file.content,
+        savedContent: file.content,
+        diskHash: file.hash,
+        diskMtimeMs: file.mtime_ms,
+        isDirty: false,
+        isSaving: false,
+        lastSavedAt: null,
+        saveError: null,
+        conflict: null,
+        deletedOnDisk: false,
+      };
+
+      set((state) => {
+        const nextTabs = [...state.openTabs, newTab];
+        return {
+          openTabs: nextTabs,
+          activeTabId:
+            targetPane === "primary" || !state.activeTabId
+              ? newTab.id
+              : state.activeTabId,
+          splitTabId: targetPane === "split" ? newTab.id : state.splitTabId,
+          focusedPane: targetPane,
+          activeFolderView: null,
+          notesCatalog: mergeNotesCatalog(
+            state.tree,
+            [],
+            nextTabs,
+            state.notesCatalog,
+          ),
+        };
+      });
+
+      return newTab;
+    },
+
+    setActiveTab: async (tabIdOrPath: string, pane?: "primary" | "split") => {
+      const targetPane = pane ?? get().focusedPane;
+      const idx = findTabIndex(get().openTabs, tabIdOrPath);
+      if (idx === -1) {
+        return;
+      }
+      const nextTab = get().openTabs[idx];
+      const currentTabId =
+        targetPane === "split" ? get().splitTabId : get().activeTabId;
+      if (currentTabId && currentTabId !== nextTab.id) {
+        const currentTab = get().openTabs.find((t) => t.id === currentTabId);
+        if (currentTab?.isDirty && !currentTab.conflict) {
+          await saveSingleTab(currentTab.id);
+        }
+      }
+      set((state) => ({
+        activeTabId: targetPane === "primary" ? nextTab.id : state.activeTabId,
+        splitTabId: targetPane === "split" ? nextTab.id : state.splitTabId,
+        focusedPane: targetPane,
+        activeFolderView: null,
+      }));
+    },
+
+    setFocusedPane: (pane: "primary" | "split") => {
+      set({ focusedPane: pane });
+    },
+
+    closeTab: async (tabIdOrPath: string) => {
+      const idx = findTabIndex(get().openTabs, tabIdOrPath);
+      if (idx === -1) {
+        return;
+      }
+      const tab = get().openTabs[idx];
+      if (tab.isDirty && !tab.conflict) {
+        await saveSingleTab(tab.id);
+      }
+      clearTimerForTab(tab.id);
+
+      set((state) => {
+        const nextTabs = state.openTabs.filter((t) => t.id !== tab.id);
+        let nextActive = state.activeTabId;
+        if (nextActive === tab.id) {
+          const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)] ?? null;
+          nextActive = fallback ? fallback.id : null;
+        }
+        let nextSplit = state.splitTabId;
+        if (nextSplit === tab.id) {
+          nextSplit = null;
+        }
+        return {
+          openTabs: nextTabs,
+          activeTabId: nextActive,
+          splitTabId: nextSplit,
+          focusedPane: nextSplit ? state.focusedPane : "primary",
+        };
+      });
+    },
+
+    toggleSplitPane: (tabIdOrPath?: string) => {
+      const state = get();
+      if (tabIdOrPath) {
+        const idx = findTabIndex(state.openTabs, tabIdOrPath);
+        if (idx === -1) {
+          return;
+        }
+        const targetId = state.openTabs[idx].id;
+        if (state.splitTabId === targetId) {
+          set({ splitTabId: null, focusedPane: "primary" });
+        } else {
+          set({ splitTabId: targetId, focusedPane: "split" });
+        }
+        return;
+      }
+
+      if (state.splitTabId) {
+        set({ splitTabId: null, focusedPane: "primary" });
+        return;
+      }
+
+      if (state.openTabs.length === 0) {
+        return;
+      }
+      const otherTab = state.openTabs.find((t) => t.id !== state.activeTabId);
+      const nextSplitId = otherTab?.id ?? state.activeTabId;
+      if (nextSplitId) {
+        set({ splitTabId: nextSplitId });
+      }
+    },
+
+    markTabDirty: (tabIdOrPath: string, nextContent: string) => {
+      const idx = findTabIndex(get().openTabs, tabIdOrPath);
+      if (idx === -1) {
+        return;
+      }
+      const existing = get().openTabs[idx];
+      if (!existing.isDirty && nextContent === existing.savedContent) {
+        return;
+      }
+      if (existing.content === nextContent && existing.isDirty) {
+        return;
+      }
+
+      const chrome = extractNoteChrome(existing.relPath, nextContent);
+      const isNowDirty =
+        nextContent !== existing.savedContent || existing.conflict !== null;
+
+      set((state) => {
+        const nextTabs = state.openTabs.map((t) =>
+          t.id === existing.id
+            ? {
+                ...t,
+                content: nextContent,
+                title: chrome.title,
+                icon: chrome.icon,
+                cover: chrome.cover,
+                fullWidth: chrome.fullWidth,
+                isDirty: isNowDirty,
+                saveError: null,
+              }
+            : t,
+        );
+        return {
+          openTabs: nextTabs,
+          notesCatalog: mergeNotesCatalog(
+            state.tree,
+            [],
+            nextTabs,
+            state.notesCatalog,
+          ),
+        };
+      });
+
+      if (isNowDirty && !existing.conflict) {
+        scheduleAutosave(existing.id);
+      } else if (!isNowDirty) {
+        clearTimerForTab(existing.id);
+      }
+    },
+
+    flushSave: async (tabIdOrPath?: string) => {
+      const state = get();
+      if (tabIdOrPath) {
+        const idx = findTabIndex(state.openTabs, tabIdOrPath);
+        if (idx === -1) {
+          return false;
+        }
+        return saveSingleTab(state.openTabs[idx].id);
+      }
+
+      const dirtyIds = state.openTabs
+        .filter((t) => t.isDirty && !t.conflict)
+        .map((t) => t.id);
+      if (dirtyIds.length === 0) {
+        return true;
+      }
+      const results = await Promise.all(dirtyIds.map((id) => saveSingleTab(id)));
+      return results.every(Boolean);
+    },
+
+    reloadTabFromDisk: async (tabIdOrPath: string) => {
+      const idx = findTabIndex(get().openTabs, tabIdOrPath);
+      if (idx === -1) {
+        return;
+      }
+      const target = get().openTabs[idx];
+      clearTimerForTab(target.id);
+      const diskNote = await readNoteFile(target.relPath);
+      const chrome = extractNoteChrome(target.relPath, diskNote.content);
+
+      set((state) => {
+        const nextTabs = state.openTabs.map((t) =>
+          t.id === target.id
+            ? {
+                ...t,
+                title: chrome.title,
+                icon: chrome.icon,
+                cover: chrome.cover,
+                fullWidth: chrome.fullWidth,
+                content: diskNote.content,
+                savedContent: diskNote.content,
+                diskHash: diskNote.hash,
+                diskMtimeMs: diskNote.mtime_ms,
+                isDirty: false,
+                isSaving: false,
+                saveError: null,
+                conflict: null,
+                deletedOnDisk: false,
+              }
+            : t,
+        );
+        return {
+          openTabs: nextTabs,
+          notesCatalog: mergeNotesCatalog(
+            state.tree,
+            [],
+            nextTabs,
+            state.notesCatalog,
+          ),
+        };
+      });
+    },
+
+    resolveConflictKeepMine: async (tabIdOrPath: string) => {
+      const idx = findTabIndex(get().openTabs, tabIdOrPath);
+      if (idx === -1) {
+        return;
+      }
+      const target = get().openTabs[idx];
+      const latestDiskHash = target.conflict?.diskHash ?? target.diskHash;
+
+      set((state) => ({
+        openTabs: state.openTabs.map((t) =>
+          t.id === target.id
+            ? {
+                ...t,
+                conflict: null,
+                diskHash: latestDiskHash,
+                isDirty: true,
+              }
+            : t,
+        ),
+      }));
+
+      await saveSingleTab(target.id);
+    },
+
+    handleExternalFsEvent: async (event: VaultWatchEvent) => {
+      if (event.kind === "created") {
+        await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+        return;
+      }
+
+      const normPath = normalizeVaultPath(event.rel_path);
+
+      if (event.kind === "removed") {
+        const idx = findTabIndex(get().openTabs, normPath);
+        if (idx !== -1) {
+          const tab = get().openTabs[idx];
+          if (tab.isDirty) {
+            clearTimerForTab(tab.id);
+            set((state) => ({
+              openTabs: state.openTabs.map((t) =>
+                t.id === tab.id ? { ...t, deletedOnDisk: true } : t,
+              ),
+            }));
+          } else {
+            await get().closeTab(tab.id);
+          }
+        }
+        await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+        return;
+      }
+
+      // event.kind === "modified"
+      const idx = findTabIndex(get().openTabs, normPath);
+      if (idx === -1) {
+        await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+        return;
+      }
+
+      const tab = get().openTabs[idx];
+      const latestKnownDiskHash = tab.conflict?.diskHash ?? tab.diskHash;
+      if (event.hash === latestKnownDiskHash) {
+        return;
+      }
+
+      const diskNote = await readNoteFile(tab.relPath);
+      if (diskNote.hash === tab.diskHash && !tab.conflict) {
+        return;
+      }
+
+      const latestTab = get().openTabs.find((t) => t.id === tab.id);
+      if (!latestTab) {
+        return;
+      }
+
+      if (latestTab.isDirty) {
+        // Preserve local dirty buffer and halt autosave until conflict is resolved
+        clearTimerForTab(latestTab.id);
+        set((state) => ({
+          openTabs: state.openTabs.map((t) =>
+            t.id === latestTab.id
+              ? {
+                  ...t,
+                  conflict: {
+                    diskContent: diskNote.content,
+                    diskHash: diskNote.hash,
+                    diskMtimeMs: diskNote.mtime_ms,
+                    detectedAt: Date.now(),
+                  },
+                }
+              : t,
+          ),
+        }));
+      } else {
+        // Clean tab: silently hot-reload from disk with no conflict banner
+        const chrome = extractNoteChrome(latestTab.relPath, diskNote.content);
+        set((state) => {
+          const nextTabs = state.openTabs.map((t) =>
+            t.id === latestTab.id
+              ? {
+                  ...t,
+                  title: chrome.title,
+                  icon: chrome.icon,
+                  cover: chrome.cover,
+                  fullWidth: chrome.fullWidth,
+                  content: diskNote.content,
+                  savedContent: diskNote.content,
+                  diskHash: diskNote.hash,
+                  diskMtimeMs: diskNote.mtime_ms,
+                  isDirty: false,
+                  conflict: null,
+                  deletedOnDisk: false,
+                }
+              : t,
+          );
+          return {
+            openTabs: nextTabs,
+            notesCatalog: mergeNotesCatalog(
+              state.tree,
+              [],
+              nextTabs,
+              state.notesCatalog,
+            ),
+          };
+        });
+      }
+
+      await get().refreshNotesCatalog();
+    },
+
+    createNote: async (dirRel: string, title: string, initialContent?: string) => {
+      const created = await apiCreateNoteFile(
+        normalizeVaultPath(dirRel),
+        title,
+        initialContent ?? null,
+      );
+      const cleanRel = normalizeVaultPath(created.rel_path);
+      const chrome = extractNoteChrome(cleanRel, created.content);
+      tabSequence += 1;
+      const newTab: OpenNoteTab = {
+        id: `tab-${tabSequence}`,
+        relPath: cleanRel,
+        title: chrome.title,
+        icon: chrome.icon,
+        cover: chrome.cover,
+        fullWidth: chrome.fullWidth,
+        content: created.content,
+        savedContent: created.content,
+        diskHash: created.hash,
+        diskMtimeMs: created.mtime_ms,
+        isDirty: false,
+        isSaving: false,
+        lastSavedAt: Date.now(),
+        saveError: null,
+        conflict: null,
+        deletedOnDisk: false,
+      };
+
+      const targetPane = get().focusedPane;
+      set((state) => {
+        const nextTabs = [...state.openTabs, newTab];
+        return {
+          openTabs: nextTabs,
+          activeTabId:
+            targetPane === "primary" || !state.activeTabId
+              ? newTab.id
+              : state.activeTabId,
+          splitTabId: targetPane === "split" ? newTab.id : state.splitTabId,
+          activeFolderView: null,
+          notesCatalog: mergeNotesCatalog(
+            state.tree,
+            [],
+            nextTabs,
+            state.notesCatalog,
+          ),
+        };
+      });
+
+      await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+      return newTab;
+    },
+
+    createFolder: async (relPath: string) => {
+      const createdRel = await apiCreateFolder(normalizeVaultPath(relPath));
+      await get().refreshTree();
+      return createdRel;
+    },
+
+    deleteEntry: async (relPath: string) => {
+      const norm = normalizeVaultPath(relPath);
+      const prefix = `${norm}/`;
+
+      // Cancel pending autosave timers for affected tabs before deleting
+      const affected = get().openTabs.filter(
+        (t) => t.relPath === norm || t.relPath.startsWith(prefix),
+      );
+      for (const tab of affected) {
+        clearTimerForTab(tab.id);
+      }
+
+      await apiDeleteVaultEntry(norm);
+
+      set((state) => {
+        const remainingTabs = state.openTabs.filter(
+          (t) => t.relPath !== norm && !t.relPath.startsWith(prefix),
+        );
+        const activeStillValid = remainingTabs.some(
+          (t) => t.id === state.activeTabId,
+        );
+        const splitStillValid = remainingTabs.some(
+          (t) => t.id === state.splitTabId,
+        );
+        const nextActive = activeStillValid
+          ? state.activeTabId
+          : (remainingTabs[0]?.id ?? null);
+        const nextSplit = splitStillValid ? state.splitTabId : null;
+        const nextFavorites = state.favorites.filter(
+          (f) => f !== norm && !f.startsWith(prefix),
+        );
+        return {
+          openTabs: remainingTabs,
+          activeTabId: nextActive,
+          splitTabId: nextSplit,
+          focusedPane: nextSplit ? state.focusedPane : "primary",
+          favorites: nextFavorites,
+          activeFolderView:
+            state.activeFolderView &&
+            (state.activeFolderView.folderRel === norm ||
+              state.activeFolderView.folderRel.startsWith(prefix))
+              ? null
+              : state.activeFolderView,
+        };
+      });
+
+      const favKey = favoritesSettingKey(get().vaultHash, get().vaultPath);
+      if (favKey) {
+        await setGlobalSetting(favKey, JSON.stringify(get().favorites));
+      }
+
+      await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+    },
+
+    renameOrMoveEntry: async (fromRel: string, toRel: string) => {
+      const fromNorm = normalizeVaultPath(fromRel);
+      let toNorm = normalizeVaultPath(toRel);
+      if (!fromNorm || !toNorm) {
+        return {
+          moved: false,
+          fromRel: fromNorm,
+          toRel: toNorm,
+          error: "Invalid source or destination path.",
+        };
+      }
+      if (!toNorm.toLowerCase().endsWith(".md")) {
+        toNorm = `${toNorm}.md`;
+      }
+      if (fromNorm === toNorm) {
+        return { moved: false, fromRel: fromNorm, toRel: toNorm };
+      }
+
+      // Check for unresolved conflicts on the source tab before moving
+      const sourceIdx = findTabIndex(get().openTabs, fromNorm);
+      if (sourceIdx !== -1) {
+        const sourceTab = get().openTabs[sourceIdx];
+        if (sourceTab.conflict) {
+          return {
+            moved: false,
+            fromRel: fromNorm,
+            toRel: toNorm,
+            error: `Resolve the conflict in ${sourceTab.relPath} before moving.`,
+          };
+        }
+        if (sourceTab.isDirty) {
+          const ok = await saveSingleTab(sourceTab.id);
+          if (!ok) {
+            return {
+              moved: false,
+              fromRel: fromNorm,
+              toRel: toNorm,
+              error: `Failed to flush unsaved changes in ${sourceTab.relPath}.`,
+            };
+          }
+        }
+      }
+
+      let plan = await planMoveNote(fromNorm, toNorm);
+
+      // Verify if any other open tab in affected_files has conflicts or unsaved edits
+      let flushedAnyAffected = false;
+      for (const patch of plan.affected_files) {
+        const targetPath = patch.previous_rel_path ?? patch.rel_path;
+        const tabIdx = findTabIndex(get().openTabs, targetPath);
+        if (tabIdx === -1) {
+          continue;
+        }
+        const affectedTab = get().openTabs[tabIdx];
+        if (affectedTab.conflict) {
+          return {
+            moved: false,
+            fromRel: fromNorm,
+            toRel: toNorm,
+            error: `Resolve the conflict in ${affectedTab.relPath} before moving.`,
+          };
+        }
+        if (affectedTab.isDirty) {
+          const ok = await saveSingleTab(affectedTab.id);
+          if (!ok) {
+            return {
+              moved: false,
+              fromRel: fromNorm,
+              toRel: toNorm,
+              error: `Failed to save ${affectedTab.relPath} before moving.`,
+            };
+          }
+          flushedAnyAffected = true;
+        }
+      }
+
+      if (flushedAnyAffected) {
+        plan = await planMoveNote(fromNorm, toNorm);
+      }
+
+      const receipt = await applyMoveNote(plan);
+
+      const receiptByRel = new Map(
+        receipt.updated_files.map((u) => [normalizeVaultPath(u.rel_path), u]),
+      );
+
+      // Sync all affected open tabs and favorites
+      set((state) => {
+        const nextTabs = state.openTabs.map((tab) => {
+          const matchingPatch = plan.affected_files.find((p) => {
+            const orig = normalizeVaultPath(p.previous_rel_path ?? p.rel_path);
+            return orig.toLowerCase() === tab.relPath.toLowerCase();
+          });
+          if (!matchingPatch) {
+            return tab;
+          }
+          clearTimerForTab(tab.id);
+          const nextRel = normalizeVaultPath(matchingPatch.rel_path);
+          const nextReceipt = receiptByRel.get(nextRel);
+          const chrome = extractNoteChrome(nextRel, matchingPatch.updated_content);
+          return {
+            ...tab,
+            relPath: nextRel,
+            title: chrome.title,
+            icon: chrome.icon,
+            cover: chrome.cover,
+            fullWidth: chrome.fullWidth,
+            content: matchingPatch.updated_content,
+            savedContent: matchingPatch.updated_content,
+            diskHash: nextReceipt?.hash ?? tab.diskHash,
+            diskMtimeMs: nextReceipt?.mtime_ms ?? tab.diskMtimeMs,
+            isDirty: false,
+            conflict: null,
+            deletedOnDisk: false,
+          };
+        });
+
+        const finalFrom = normalizeVaultPath(receipt.from_rel);
+        const finalTo = normalizeVaultPath(receipt.to_rel);
+        const nextFavorites = state.favorites.map((fav) =>
+          fav.toLowerCase() === finalFrom.toLowerCase() ? finalTo : fav,
+        );
+
+        return {
+          openTabs: nextTabs,
+          favorites: nextFavorites,
+          notesCatalog: mergeNotesCatalog(
+            state.tree,
+            [],
+            nextTabs,
+            state.notesCatalog,
+          ),
+        };
+      });
+
+      const favKey = favoritesSettingKey(get().vaultHash, get().vaultPath);
+      if (favKey) {
+        await setGlobalSetting(favKey, JSON.stringify(get().favorites));
+      }
+
+      await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+
+      return {
+        moved: true,
+        fromRel: receipt.from_rel,
+        toRel: receipt.to_rel,
+      };
+    },
+
+    toggleFavorite: async (relPath: string) => {
+      const norm = normalizeVaultPath(relPath);
+      const current = get().favorites;
+      const exists = current.includes(norm);
+      const next = exists
+        ? current.filter((item) => item !== norm)
+        : [...current, norm];
+      set({ favorites: next });
+      const favKey = favoritesSettingKey(get().vaultHash, get().vaultPath);
+      if (favKey) {
+        await setGlobalSetting(favKey, JSON.stringify(next));
+      }
+    },
+
+    setFolderViewMode: (folderRel: string, mode: FolderViewMode) => {
+      const normFolder = normalizeVaultPath(folderRel);
+      set((state) => ({
+        folderViewModes: {
+          ...state.folderViewModes,
+          [normFolder]: mode,
+        },
+        activeFolderView:
+          mode === "documents" ? null : { folderRel: normFolder, mode },
+      }));
+    },
+
+    openFolderView: (folderRel: string, mode?: FolderViewMode) => {
+      const normFolder = normalizeVaultPath(folderRel);
+      const resolvedMode =
+        mode ?? get().folderViewModes[normFolder] ?? "table";
+      set((state) => ({
+        folderViewModes: {
+          ...state.folderViewModes,
+          [normFolder]: resolvedMode,
+        },
+        activeFolderView:
+          resolvedMode === "documents"
+            ? null
+            : { folderRel: normFolder, mode: resolvedMode },
+      }));
+    },
+
+    closeFolderView: () => {
+      set({ activeFolderView: null });
+    },
+
+    resetStore: () => {
+      clearAllTimers();
+      tabSequence = 0;
+      set({ ...initialDataState });
+    },
+  };
+});

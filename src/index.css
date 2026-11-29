@@ -1,5 +1,31 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  --mn-bg: #ffffff;
+  --mn-sidebar: #f7f6f3;
+  --mn-surface: #ffffff;
+  --mn-hover: #efefec;
+  --mn-border: #e6e4df;
+  --mn-text: #1f2328;
+  --mn-muted: #787774;
+  --mn-accent: #1c1917;
+  --mn-accent-fg: #ffffff;
+}
+
+[data-theme="dark"] {
+  --mn-bg: #191919;
+  --mn-sidebar: #202020;
+  --mn-surface: #252525;
+  --mn-hover: #2c2c2c;
+  --mn-border: #333333;
+  --mn-text: #e6e6e4;
+  --mn-muted: #9b9a97;
+  --mn-accent: #e6e6e4;
+  --mn-accent-fg: #191919;
+}
+
 @layer base {
   html,
   body,
@@ -9,8 +35,8 @@
   }
 
   body {
-    background-color: #ffffff;
-    color: #1f2328;
+    background-color: var(--mn-bg);
+    color: var(--mn-text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif;
     -webkit-font-smoothing: antialiased;
   }
@@ -20,7 +46,7 @@
 .mynotion-prose .ProseMirror {
   outline: none;
   line-height: 1.65;
-  color: #1f2328;
+  color: var(--mn-text);
 }
 
 .mynotion-prose .ProseMirror > * + * {
@@ -33,7 +59,8 @@
 .mynotion-prose .ProseMirror h3.is-empty::before {
   content: attr(data-placeholder);
   float: left;
-  color: #a8a29e;
+  color: var(--mn-muted);
+  opacity: 0.6;
   pointer-events: none;
   height: 0;
 }
@@ -76,7 +103,7 @@
   width: 1.1rem;
   height: 1.1rem;
   border-radius: 0.25rem;
-  color: #78716c;
+  color: var(--mn-muted);
   background: transparent;
   border: none;
   cursor: pointer;
@@ -87,8 +114,8 @@
 .mynotion-heading-fold-toggle:hover,
 .mynotion-heading-folded .mynotion-heading-fold-toggle {
   opacity: 1;
-  background-color: #f5f5f4;
-  color: #1c1917;
+  background-color: var(--mn-hover);
+  color: var(--mn-text);
 }
 
 .mynotion-folded-hidden {
@@ -99,8 +126,8 @@
 .mynotion-callout {
   margin: 0.65rem 0;
   border-radius: 0.5rem;
-  border: 1px solid #e7e5e4;
-  background-color: #fafaf9;
+  border: 1px solid var(--mn-border);
+  background-color: var(--mn-sidebar);
   padding: 0.65rem 0.85rem;
 }
 
@@ -125,6 +152,27 @@
   border-color: #d6d3d1;
 }
 
+[data-theme="dark"] .mynotion-callout[data-variant="info"] {
+  background-color: rgba(37, 99, 235, 0.14);
+  border-color: rgba(96, 165, 250, 0.35);
+}
+[data-theme="dark"] .mynotion-callout[data-variant="tip"] {
+  background-color: rgba(5, 150, 105, 0.14);
+  border-color: rgba(52, 211, 153, 0.35);
+}
+[data-theme="dark"] .mynotion-callout[data-variant="warning"] {
+  background-color: rgba(217, 119, 6, 0.14);
+  border-color: rgba(251, 191, 36, 0.35);
+}
+[data-theme="dark"] .mynotion-callout[data-variant="danger"] {
+  background-color: rgba(220, 38, 38, 0.14);
+  border-color: rgba(248, 113, 113, 0.35);
+}
+[data-theme="dark"] .mynotion-callout[data-variant="note"] {
+  background-color: rgba(120, 113, 108, 0.16);
+  border-color: rgba(168, 162, 158, 0.3);
+}
+
 .mynotion-callout-header {
   display: flex;
   align-items: center;
@@ -134,11 +182,11 @@
 
 .mynotion-callout-select {
   border-radius: 0.25rem;
-  border: 1px solid rgba(0, 0, 0, 0.1);
-  background: rgba(255, 255, 255, 0.75);
+  border: 1px solid var(--mn-border);
+  background: var(--mn-surface);
   font-size: 0.75rem;
   padding: 0.1rem 0.35rem;
-  color: #44403c;
+  color: var(--mn-text);
 }
 
 .mynotion-callout-title {
@@ -148,7 +196,7 @@
   border: none;
   font-weight: 600;
   font-size: 0.875rem;
-  color: #1c1917;
+  color: var(--mn-text);
   outline: none;
 }
 
@@ -156,8 +204,8 @@
 .mynotion-toggle {
   margin: 0.5rem 0;
   border-radius: 0.5rem;
-  border: 1px solid #e7e5e4;
-  background: #ffffff;
+  border: 1px solid var(--mn-border);
+  background: var(--mn-surface);
   padding: 0.45rem 0.75rem;
 }
 
@@ -176,13 +224,13 @@
   border: none;
   border-radius: 0.25rem;
   background: transparent;
-  color: #57534e;
+  color: var(--mn-muted);
   font-size: 0.7rem;
   cursor: pointer;
 }
 
 .mynotion-toggle-btn:hover {
-  background: #f5f5f4;
+  background: var(--mn-hover);
 }
 
 .mynotion-toggle-summary {
@@ -192,7 +240,7 @@
   background: transparent;
   font-weight: 500;
   font-size: 0.925rem;
-  color: #1c1917;
+  color: var(--mn-text);
   outline: none;
 }
 
@@ -222,12 +270,12 @@
 }
 
 .mynotion-columns-btn {
-  border: 1px solid #e7e5e4;
-  background: #fafaf9;
+  border: 1px solid var(--mn-border);
+  background: var(--mn-sidebar);
   border-radius: 0.25rem;
   padding: 0.125rem 0.45rem;
   font-size: 0.7rem;
-  color: #57534e;
+  color: var(--mn-muted);
   cursor: pointer;
 }
 
@@ -245,7 +293,7 @@
 .mynotion-column {
   min-width: 0;
   border-radius: 0.375rem;
-  border: 1px dashed #e7e5e4;
+  border: 1px dashed var(--mn-border);
   padding: 0.5rem 0.75rem;
 }
 
@@ -254,7 +302,7 @@
   display: inline-flex;
   align-items: center;
   border-radius: 0.25rem;
-  background-color: #f5f5f4;
+  background-color: var(--mn-hover);
   padding: 0.05rem 0.35rem;
   font-weight: 500;
   color: #2563eb;
@@ -264,12 +312,17 @@
   cursor: pointer;
 }
 
+[data-theme="dark"] .mynotion-wikilink {
+  color: #60a5fa;
+  text-decoration-color: rgba(96, 165, 250, 0.4);
+}
+
 .mynotion-wikilink:hover {
-  background-color: #eff6ff;
+  background-color: rgba(37, 99, 235, 0.14);
 }
 
 .mynotion-wikilink[data-resolved="false"] {
-  color: #78716c;
+  color: var(--mn-muted);
   text-decoration-style: dashed;
 }
 
@@ -283,7 +336,7 @@
 }
 
 .mynotion-math-inline:hover {
-  background-color: #f5f5f4;
+  background-color: var(--mn-hover);
 }
 
 .mynotion-math-inline-editor {
@@ -293,7 +346,9 @@
 }
 
 .mynotion-math-inline-input {
-  border: 1px solid #d6d3d1;
+  border: 1px solid var(--mn-border);
+  background: var(--mn-bg);
+  color: var(--mn-text);
   border-radius: 0.25rem;
   padding: 0.1rem 0.35rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -303,8 +358,8 @@
 .mynotion-math-save-btn,
 .mynotion-math-done-btn {
   border-radius: 0.25rem;
-  background: #1c1917;
-  color: #ffffff;
+  background: var(--mn-accent);
+  color: var(--mn-accent-fg);
   font-size: 0.75rem;
   padding: 0.15rem 0.45rem;
   cursor: pointer;
@@ -313,8 +368,8 @@
 .mynotion-math-block {
   margin: 0.65rem 0;
   border-radius: 0.5rem;
-  border: 1px solid #e7e5e4;
-  background: #fafaf9;
+  border: 1px solid var(--mn-border);
+  background: var(--mn-sidebar);
   padding: 0.75rem;
 }
 
@@ -327,15 +382,16 @@
 
 .mynotion-math-block-editor {
   margin-top: 0.5rem;
-  border-top: 1px solid #e7e5e4;
+  border-top: 1px solid var(--mn-border);
   padding-top: 0.5rem;
 }
 
 .mynotion-math-block-textarea {
   width: 100%;
-  border: 1px solid #d6d3d1;
+  border: 1px solid var(--mn-border);
   border-radius: 0.375rem;
-  background: #ffffff;
+  background: var(--mn-bg);
+  color: var(--mn-text);
   padding: 0.45rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.8rem;
@@ -380,9 +436,9 @@
 }
 
 .mynotion-prose .ProseMirror blockquote {
-  border-left: 3px solid #d6d3d1;
+  border-left: 3px solid var(--mn-border);
   padding-left: 0.9rem;
-  color: #57534e;
+  color: var(--mn-muted);
 }
 
 /* Tables */
@@ -395,13 +451,13 @@
 
 .mynotion-prose .ProseMirror th,
 .mynotion-prose .ProseMirror td {
-  border: 1px solid #e7e5e4;
+  border: 1px solid var(--mn-border);
   padding: 0.4rem 0.65rem;
   vertical-align: top;
 }
 
 .mynotion-prose .ProseMirror th {
-  background-color: #fafaf9;
+  background-color: var(--mn-sidebar);
   font-weight: 600;
 }
 

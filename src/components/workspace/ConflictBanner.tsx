@@ -1,0 +1,245 @@
+import { AlertTriangle, FileDiff, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import type { TabConflict } from "../../stores/vaultStore";
+
+export interface DiffLine {
+  kind: "context" | "removed" | "added";
+  text: string;
+  diskLineNo?: number;
+  localLineNo?: number;
+}
+
+/**
+ * Simple LCS line diff comparing disk version (-) vs local unsaved buffer (+).
+ */
+export function computeLineDiff(diskText: string, localText: string): DiffLine[] {
+  const a = diskText.split(/\r?\n/);
+  const b = localText.split(/\r?\n/);
+  const m = a.length;
+  const n = b.length;
+
+  // Guard huge files from quadratic DP allocation
+  if (m * n > 250_000) {
+    return [
+      ...a.map((text, idx) => ({
+        kind: "removed" as const,
+        text,
+        diskLineNo: idx + 1,
+      })),
+      ...b.map((text, idx) => ({
+        kind: "added" as const,
+        text,
+        localLineNo: idx + 1,
+      })),
+    ];
+  }
+
+  const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (a[i] === b[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+  }
+
+  const lines: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      lines.push({
+        kind: "context",
+        text: a[i],
+        diskLineNo: i + 1,
+        localLineNo: j + 1,
+      });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      lines.push({
+        kind: "removed",
+        text: a[i],
+        diskLineNo: i + 1,
+      });
+      i += 1;
+    } else {
+      lines.push({
+        kind: "added",
+        text: b[j],
+        localLineNo: j + 1,
+      });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    lines.push({ kind: "removed", text: a[i], diskLineNo: i + 1 });
+    i += 1;
+  }
+  while (j < n) {
+    lines.push({ kind: "added", text: b[j], localLineNo: j + 1 });
+    j += 1;
+  }
+  return lines;
+}
+
+export interface ConflictBannerProps {
+  relPath: string;
+  localContent: string;
+  conflict: TabConflict;
+  onReload: () => void;
+  onKeepMine: () => void;
+}
+
+export function ConflictBanner({
+  relPath,
+  localContent,
+  conflict,
+  onReload,
+  onKeepMine,
+}: ConflictBannerProps) {
+  const [diffOpen, setDiffOpen] = useState(false);
+
+  const diffLines = useMemo(
+    () => (diffOpen ? computeLineDiff(conflict.diskContent, localContent) : []),
+    [diffOpen, conflict.diskContent, localContent],
+  );
+
+  return (
+    <>
+      <div
+        role="alert"
+        className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300/70 bg-amber-50 px-4 py-2 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-100"
+      >
+        <div className="flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span>
+            <strong className="font-semibold">{relPath}</strong> changed on disk
+            while you have unsaved edits. Auto-save is paused until you choose:
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onReload}
+            className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2.5 py-1 font-medium text-amber-950 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-900/60 dark:text-amber-50 dark:hover:bg-amber-900"
+          >
+            <RefreshCw className="h-3 w-3" />
+            <span>Reload</span>
+          </button>
+          <button
+            type="button"
+            onClick={onKeepMine}
+            className="inline-flex items-center gap-1 rounded bg-amber-900 px-2.5 py-1 font-medium text-white hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500"
+          >
+            <ShieldCheck className="h-3 w-3" />
+            <span>Keep Mine</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDiffOpen((prev) => !prev)}
+            className="inline-flex items-center gap-1 rounded border border-amber-300 bg-transparent px-2.5 py-1 font-medium text-amber-900 hover:bg-amber-100/70 dark:border-amber-700 dark:text-amber-100 dark:hover:bg-amber-900/50"
+          >
+            <FileDiff className="h-3 w-3" />
+            <span>View Diff</span>
+          </button>
+        </div>
+      </div>
+
+      {diffOpen && (
+        <div
+          role="dialog"
+          aria-label={`Diff for ${relPath}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+        >
+          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[var(--mn-border)] px-4 py-3">
+              <div>
+                <h3 className="text-sm font-semibold">
+                  External Change Diff · {relPath}
+                </h3>
+                <p className="text-[11px] text-[var(--mn-muted)]">
+                  Red (-) shows the file on disk; green (+) shows your unsaved local buffer.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close diff"
+                onClick={() => setDiffOpen(false)}
+                className="rounded p-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-auto bg-[var(--mn-bg)] p-3 font-mono text-xs leading-relaxed">
+              {diffLines.map((line, idx) => {
+                const bg =
+                  line.kind === "removed"
+                    ? "bg-red-500/12 text-red-700 dark:text-red-300"
+                    : line.kind === "added"
+                      ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      : "text-[var(--mn-muted)]";
+                const prefix =
+                  line.kind === "removed"
+                    ? "-"
+                    : line.kind === "added"
+                      ? "+"
+                      : " ";
+                return (
+                  <div key={idx} className={`flex whitespace-pre-wrap px-2 py-0.5 ${bg}`}>
+                    <span className="w-8 shrink-0 select-none text-right opacity-50">
+                      {line.diskLineNo ?? ""}
+                    </span>
+                    <span className="w-8 shrink-0 select-none text-right opacity-50">
+                      {line.localLineNo ?? ""}
+                    </span>
+                    <span className="w-5 shrink-0 select-none text-center font-bold">
+                      {prefix}
+                    </span>
+                    <span className="min-w-0 flex-1 break-all">
+                      {line.text || " "}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-[var(--mn-border)] px-4 py-2.5">
+              <button
+                type="button"
+                onClick={() => setDiffOpen(false)}
+                className="rounded border border-[var(--mn-border)] px-3 py-1.5 text-xs hover:bg-[var(--mn-hover)]"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDiffOpen(false);
+                  onReload();
+                }}
+                className="rounded border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-800 hover:bg-red-100 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+              >
+                Reload Disk Version
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDiffOpen(false);
+                  onKeepMine();
+                }}
+                className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
+              >
+                Keep My Version
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
