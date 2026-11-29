@@ -487,7 +487,7 @@ pub mod commands {
         revert_ai_snapshot_with_deps(&fs, &db, &state.self_writes, &state.ai_snapshots, &snapshot_id)
     }
 
-    /// Get the per-vault approval policy for `tool_id` (`ask` by default).
+    /// Get the per-vault approval policy for `tool_id` (defaults to built-in tool `default_policy`, or `ask` for mutating/MCP tools).
     #[tauri::command]
     pub fn get_tool_approval_policy(
         tool_id: String,

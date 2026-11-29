@@ -1945,11 +1945,9 @@ export function parseBlocks(lines: string[]): JSONContent[] {
 }
 
 /**
- * Parses a full Markdown document (with optional YAML Frontmatter) into
- * `{ frontmatter, frontmatterRaw, doc }` using Tiptap v3 JSON schema nodes.
+ * Parses a raw Markdown body (without stripping YAML frontmatter) into a Tiptap `doc` node.
  */
-export function parseMarkdownToTiptap(raw: string): ParsedDocument {
-  const { frontmatter, frontmatterRaw, body } = parseFrontmatter(raw);
+export function parseMarkdownBodyToDoc(body: string): JSONContent {
   const normalizedBody = body.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const blocks =
     normalizedBody.trim().length > 0
@@ -1957,11 +1955,20 @@ export function parseMarkdownToTiptap(raw: string): ParsedDocument {
       : [{ type: "paragraph" }];
 
   return {
+    type: "doc",
+    content: blocks.length > 0 ? blocks : [{ type: "paragraph" }],
+  };
+}
+
+/**
+ * Parses a full Markdown document (with optional YAML Frontmatter) into
+ * `{ frontmatter, frontmatterRaw, doc }` using Tiptap v3 JSON schema nodes.
+ */
+export function parseMarkdownToTiptap(raw: string): ParsedDocument {
+  const { frontmatter, frontmatterRaw, body } = parseFrontmatter(raw);
+  return {
     frontmatter,
     frontmatterRaw,
-    doc: {
-      type: "doc",
-      content: blocks.length > 0 ? blocks : [{ type: "paragraph" }],
-    },
+    doc: parseMarkdownBodyToDoc(body),
   };
 }

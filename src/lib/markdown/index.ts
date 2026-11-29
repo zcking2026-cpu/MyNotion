@@ -1,5 +1,10 @@
 export { parseFrontmatter, patchFrontmatter } from "./frontmatter";
-export { parseBlocks, parseInline, parseMarkdownToTiptap } from "./parse";
+export {
+  parseBlocks,
+  parseInline,
+  parseMarkdownBodyToDoc,
+  parseMarkdownToTiptap,
+} from "./parse";
 export { serializeBlocks, serializeTiptapToMarkdown } from "./serialize";
 export {
   MARK_TYPES,

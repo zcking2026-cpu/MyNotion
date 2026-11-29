@@ -1373,12 +1373,14 @@ impl VaultDb {
         Ok(())
     }
 
-    /// Read the per-vault approval policy for `tool_id` (`ask` by default when unset).
+    /// Read the per-vault approval policy for `tool_id`, falling back to the built-in tool's
+    /// `default_policy` (`always_allow` for read-only Vault tools, `ask` for mutating/MCP/unknown tools).
     pub fn get_tool_approval_policy(&self, tool_id: &str) -> Result<ApprovalPolicy, IndexError> {
         let clean = tool_id.trim();
         if clean.is_empty() {
             return Ok(ApprovalPolicy::Ask);
         }
+        let default_policy = crate::ai::default_policy_for_tool(clean);
         let conn = self.lock_conn();
         let raw: Option<String> = conn
             .query_row(
@@ -1390,7 +1392,7 @@ impl VaultDb {
         Ok(raw
             .as_deref()
             .and_then(ApprovalPolicy::parse)
-            .unwrap_or(ApprovalPolicy::Ask))
+            .unwrap_or(default_policy))
     }
 
     /// Persist a per-vault approval policy for `tool_id` in AppData `index.sqlite`.

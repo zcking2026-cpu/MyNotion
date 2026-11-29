@@ -1,7 +1,7 @@
 use crate::app_paths::canonical_vault_key;
 use crate::commands::write_note_bytes_with_tracking;
 use crate::index::VaultDb;
-use crate::vault::{extract_note_meta, SelfWriteTracker, VaultFs};
+use crate::vault::{extract_note_meta, SelfWriteTracker, VaultError, VaultFs, WriteReceipt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -130,6 +130,7 @@ impl SnapshotStore {
 /// Revert a previously recorded AI mutation snapshot inside the active Vault,
 /// restoring original file bytes (or removing newly created files) with self-write tracking
 /// and immediate SQLite re-indexing.
+/// Preserves unapplied actions under `snapshot_id` if an error occurs mid-revert.
 pub fn revert_ai_snapshot_with_deps(
     fs: &VaultFs,
     db: &VaultDb,
@@ -137,13 +138,108 @@ pub fn revert_ai_snapshot_with_deps(
     snapshots: &SnapshotStore,
     snapshot_id: &str,
 ) -> Result<Vec<String>, String> {
+    revert_ai_snapshot_with_writer(fs, db, snapshots, snapshot_id, |rel, bytes| {
+        write_note_bytes_with_tracking(fs, self_writes, rel, bytes)
+    })
+}
+
+fn apply_single_revert_action<W>(
+    fs: &VaultFs,
+    db: &VaultDb,
+    action: &RevertAction,
+    write_tracked: &mut W,
+) -> Result<String, String>
+where
+    W: FnMut(&str, &[u8]) -> Result<WriteReceipt, VaultError>,
+{
+    match action {
+        RevertAction::RemoveFile { rel_path } => {
+            let (abs, norm) = fs
+                .resolve_safe(rel_path)
+                .map_err(|e| format!("resolving '{rel_path}': {e}"))?;
+            if std::fs::symlink_metadata(&abs).is_ok() {
+                std::fs::remove_file(&abs).map_err(|e| format!("removing '{norm}': {e}"))?;
+            }
+            db.remove_note(&norm)
+                .map_err(|e| format!("de-indexing '{norm}': {e}"))?;
+            Ok(norm)
+        }
+        RevertAction::RestoreFile { rel_path, bytes } => {
+            let receipt = write_tracked(rel_path, bytes)
+                .map_err(|e| format!("restoring '{rel_path}': {e}"))?;
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                let meta = extract_note_meta(&receipt.rel_path, text);
+                db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
+                    .map_err(|e| format!("re-indexing '{}': {e}", receipt.rel_path))?;
+            }
+            Ok(receipt.rel_path)
+        }
+        RevertAction::RenameAndRestore {
+            current_rel,
+            original_rel,
+            bytes,
+        } => {
+            let (cur_abs, cur_norm) = fs
+                .resolve_safe(current_rel)
+                .map_err(|e| format!("resolving '{current_rel}': {e}"))?;
+            let mut bak_slot: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
+            if std::fs::symlink_metadata(&cur_abs).is_ok() {
+                if let Some(parent) = cur_abs.parent() {
+                    let seq = REVERT_BAK_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    let tmp_abs = parent.join(format!(
+                        ".mynotion-rev-bak-{}-{seq}.tmp",
+                        std::process::id()
+                    ));
+                    std::fs::rename(&cur_abs, &tmp_abs)
+                        .map_err(|e| format!("staging rename from '{cur_norm}': {e}"))?;
+                    bak_slot = Some((tmp_abs, cur_abs.clone()));
+                }
+            }
+            let receipt = match write_tracked(original_rel, bytes) {
+                Ok(r) => {
+                    if let Some((tmp_abs, _)) = bak_slot {
+                        let _ = std::fs::remove_file(&tmp_abs);
+                    }
+                    r
+                }
+                Err(err) => {
+                    if let Some((tmp_abs, orig_cur_abs)) = bak_slot {
+                        let _ = std::fs::rename(&tmp_abs, &orig_cur_abs);
+                    }
+                    return Err(format!("restoring '{original_rel}': {err}"));
+                }
+            };
+            if cur_norm != receipt.rel_path {
+                db.remove_note(&cur_norm)
+                    .map_err(|e| format!("de-indexing '{cur_norm}': {e}"))?;
+            }
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                let meta = extract_note_meta(&receipt.rel_path, text);
+                db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
+                    .map_err(|e| format!("re-indexing '{}': {e}", receipt.rel_path))?;
+            }
+            Ok(receipt.rel_path)
+        }
+    }
+}
+
+fn revert_ai_snapshot_with_writer<W>(
+    fs: &VaultFs,
+    db: &VaultDb,
+    snapshots: &SnapshotStore,
+    snapshot_id: &str,
+    mut write_tracked: W,
+) -> Result<Vec<String>, String>
+where
+    W: FnMut(&str, &[u8]) -> Result<WriteReceipt, VaultError>,
+{
     let clean_id = snapshot_id.trim();
     if clean_id.is_empty() {
         return Err("snapshot_id must not be empty".to_string());
     }
 
     let vault_key = canonical_vault_key(fs.root());
-    let snapshot = snapshots.take_for_vault(clean_id, &vault_key)?;
+    let mut snapshot = snapshots.take_for_vault(clean_id, &vault_key)?;
 
     // Pre-validate every path against the Vault sandbox before mutating disk.
     for action in &snapshot.actions {
@@ -169,76 +265,27 @@ pub fn revert_ai_snapshot_with_deps(
     let mut reverted_paths = Vec::new();
     let mut seen = HashSet::new();
 
-    for action in &snapshot.actions {
-        match action {
-            RevertAction::RemoveFile { rel_path } => {
-                let (abs, norm) = fs.resolve_safe(rel_path).map_err(|e| e.to_string())?;
-                if std::fs::symlink_metadata(&abs).is_ok() {
-                    std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
-                }
-                db.remove_note(&norm).map_err(|e| e.to_string())?;
-                if seen.insert(norm.clone()) {
-                    reverted_paths.push(norm);
+    for (idx, action) in snapshot.actions.iter().enumerate() {
+        match apply_single_revert_action(fs, db, action, &mut write_tracked) {
+            Ok(path) => {
+                if seen.insert(path.clone()) {
+                    reverted_paths.push(path);
                 }
             }
-            RevertAction::RestoreFile { rel_path, bytes } => {
-                let receipt = write_note_bytes_with_tracking(fs, self_writes, rel_path, bytes)
-                    .map_err(|e| e.to_string())?;
-                if let Ok(text) = std::str::from_utf8(bytes) {
-                    let meta = extract_note_meta(&receipt.rel_path, text);
-                    db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
-                        .map_err(|e| e.to_string())?;
+            Err(err) => {
+                let remaining_actions = snapshot.actions[idx..].to_vec();
+                let remaining_count = remaining_actions.len();
+                snapshot.actions = remaining_actions;
+                snapshots.restore_entry(snapshot);
+                if reverted_paths.is_empty() {
+                    return Err(format!(
+                        "failed to revert snapshot '{clean_id}': {err} ({remaining_count} action(s) preserved for retry)"
+                    ));
                 }
-                if seen.insert(receipt.rel_path.clone()) {
-                    reverted_paths.push(receipt.rel_path);
-                }
-            }
-            RevertAction::RenameAndRestore {
-                current_rel,
-                original_rel,
-                bytes,
-            } => {
-                let (cur_abs, cur_norm) =
-                    fs.resolve_safe(current_rel).map_err(|e| e.to_string())?;
-                let mut bak_slot: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
-                if std::fs::symlink_metadata(&cur_abs).is_ok() {
-                    if let Some(parent) = cur_abs.parent() {
-                        let seq = REVERT_BAK_COUNTER.fetch_add(1, Ordering::Relaxed);
-                        let tmp_abs = parent.join(format!(
-                            ".mynotion-rev-bak-{}-{seq}.tmp",
-                            std::process::id()
-                        ));
-                        std::fs::rename(&cur_abs, &tmp_abs).map_err(|e| e.to_string())?;
-                        bak_slot = Some((tmp_abs, cur_abs.clone()));
-                    }
-                }
-                let write_res =
-                    write_note_bytes_with_tracking(fs, self_writes, original_rel, bytes);
-                let receipt = match write_res {
-                    Ok(r) => {
-                        if let Some((tmp_abs, _)) = bak_slot {
-                            let _ = std::fs::remove_file(&tmp_abs);
-                        }
-                        r
-                    }
-                    Err(err) => {
-                        if let Some((tmp_abs, orig_cur_abs)) = bak_slot {
-                            let _ = std::fs::rename(&tmp_abs, &orig_cur_abs);
-                        }
-                        return Err(err.to_string());
-                    }
-                };
-                if cur_norm != receipt.rel_path {
-                    db.remove_note(&cur_norm).map_err(|e| e.to_string())?;
-                }
-                if let Ok(text) = std::str::from_utf8(bytes) {
-                    let meta = extract_note_meta(&receipt.rel_path, text);
-                    db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
-                        .map_err(|e| e.to_string())?;
-                }
-                if seen.insert(receipt.rel_path.clone()) {
-                    reverted_paths.push(receipt.rel_path);
-                }
+                return Err(format!(
+                    "partial revert of snapshot '{clean_id}' after reverting [{}]: {err} ({remaining_count} remaining action(s) preserved for retry)",
+                    reverted_paths.join(", ")
+                ));
             }
         }
     }
@@ -445,5 +492,70 @@ mod tests {
             .collect();
         assert!(entries.contains(&"guide.md".to_string()));
         assert!(!entries.contains(&"Guide.md".to_string()));
+    }
+
+    #[test]
+    fn test_snapshot_preserves_unapplied_actions_on_mid_revert_error() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let fs = VaultFs::open(vault_dir).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = SelfWriteTracker::default();
+        let snapshots = SnapshotStore::default();
+
+        fs.write_note_atomic("sub/source.md", "# Source\n").unwrap();
+        fs.write_note_atomic("ref.md", "See [[sub/source]].\n")
+            .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let moved = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "move_or_rename_note",
+            json!({ "from_rel": "sub/source.md", "to_rel": "source.md" }),
+            false,
+        )
+        .unwrap();
+        let snap_id = moved.snapshot_id.unwrap();
+        assert_eq!(fs.read_note("ref.md").unwrap().content, "See [[source]].\n");
+
+        // Simulate an I/O failure on restoring `ref.md` (the final action in the multi-file move).
+        let err = revert_ai_snapshot_with_writer(&fs, &db, &snapshots, &snap_id, |rel, bytes| {
+            if rel == "ref.md" {
+                Err(VaultError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated mid-revert disk error",
+                )))
+            } else {
+                write_note_bytes_with_tracking(&fs, &tracker, rel, bytes)
+            }
+        })
+        .unwrap_err();
+
+        assert!(err.contains("partial revert"));
+        assert!(err.contains("ref.md"));
+        assert!(err.contains("preserved for retry"));
+
+        // `sub/source.md` was already restored and `source.md` removed, while `ref.md` action remains in store!
+        assert_eq!(fs.read_note("sub/source.md").unwrap().content, "# Source\n");
+        assert!(fs.read_note("source.md").is_err());
+        let preserved = snapshots
+            .get(&snap_id)
+            .expect("snapshot must remain available for retry after mid-revert failure");
+        assert_eq!(preserved.actions.len(), 1);
+        assert!(matches!(
+            &preserved.actions[0],
+            RevertAction::RestoreFile { rel_path, .. } if rel_path == "ref.md"
+        ));
+
+        // Retrying revert completes cleanly and consumes the snapshot.
+        let retried =
+            revert_ai_snapshot_with_deps(&fs, &db, &tracker, &snapshots, &snap_id).unwrap();
+        assert_eq!(retried, vec!["ref.md".to_string()]);
+        assert_eq!(fs.read_note("ref.md").unwrap().content, "See [[sub/source]].\n");
+        assert!(snapshots.get(&snap_id).is_none());
     }
 }

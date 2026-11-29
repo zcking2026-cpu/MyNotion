@@ -265,6 +265,20 @@ pub fn vault_tool_llm_definitions() -> Vec<LlmToolDefinition> {
         .collect()
 }
 
+/// Return the default approval policy for `tool_id` when no per-vault override exists in SQLite.
+/// Read-only built-in Vault tools default to `AlwaysAllow`; mutating, MCP, and unknown tools default to `Ask`.
+pub fn default_policy_for_tool(tool_id: &str) -> ApprovalPolicy {
+    let clean = tool_id.trim();
+    if clean.is_empty() {
+        return ApprovalPolicy::Ask;
+    }
+    list_vault_tool_definitions()
+        .into_iter()
+        .find(|def| def.name == clean)
+        .map(|def| def.default_policy)
+        .unwrap_or(ApprovalPolicy::Ask)
+}
+
 /// Dispatch any of the 10 built-in Vault AI tools against `VaultFs` and `VaultDb`.
 /// Enforces per-vault `ApprovalPolicy::Disabled`, validates all paths with `VaultFs::resolve_safe`,
 /// supports `preview_only: true` (unified diffs without disk writes) and `preview_only: false`
@@ -850,6 +864,24 @@ struct ContextualEditPatch {
     expected_occurrences: Option<usize>,
 }
 
+fn normalize_line_endings(text: &str, use_crlf: bool) -> String {
+    let lf = text.replace("\r\n", "\n");
+    if use_crlf {
+        lf.replace('\n', "\r\n")
+    } else {
+        lf
+    }
+}
+
+fn content_uses_crlf(content: &str) -> bool {
+    let crlf_count = content.matches("\r\n").count();
+    if crlf_count == 0 {
+        return false;
+    }
+    let lf_only_count = content.matches('\n').count().saturating_sub(crlf_count);
+    crlf_count >= lf_only_count
+}
+
 fn apply_single_contextual_patch(
     content: &str,
     old_text: &str,
@@ -866,6 +898,9 @@ fn apply_single_contextual_patch(
         return Err("expected_occurrences must be >= 1".to_string());
     }
 
+    let use_crlf = content_uses_crlf(content);
+    let normalized_new = normalize_line_endings(new_text, use_crlf);
+
     let exact_count = content.matches(old_text).count();
     if exact_count > 0 {
         if exact_count != expected {
@@ -873,20 +908,19 @@ fn apply_single_contextual_patch(
                 "ambiguous or mismatched edit in '{rel_path}': expected {expected} occurrence(s) of old_text, found {exact_count}"
             ));
         }
-        return Ok(content.replacen(old_text, new_text, exact_count));
+        return Ok(content.replacen(old_text, &normalized_new, exact_count));
     }
 
-    if content.contains("\r\n") && !old_text.contains("\r\n") {
-        let old_crlf = old_text.replace('\n', "\r\n");
-        let crlf_count = content.matches(&old_crlf).count();
-        if crlf_count > 0 {
-            if crlf_count != expected {
+    let normalized_old = normalize_line_endings(old_text, use_crlf);
+    if normalized_old != old_text {
+        let alt_count = content.matches(&normalized_old).count();
+        if alt_count > 0 {
+            if alt_count != expected {
                 return Err(format!(
-                    "ambiguous or mismatched edit in '{rel_path}': expected {expected} occurrence(s) of old_text, found {crlf_count}"
+                    "ambiguous or mismatched edit in '{rel_path}': expected {expected} occurrence(s) of old_text, found {alt_count}"
                 ));
             }
-            let new_crlf = new_text.replace("\r\n", "\n").replace('\n', "\r\n");
-            return Ok(content.replacen(&old_crlf, &new_crlf, crlf_count));
+            return Ok(content.replacen(&normalized_old, &normalized_new, alt_count));
         }
     }
 
@@ -1570,5 +1604,112 @@ mod tests {
         .unwrap();
         assert!(create_preview.preview_only);
         assert!(!fs.root().join("newdir").exists());
+    }
+
+    #[test]
+    fn test_read_only_tools_default_to_always_allow_and_honor_vault_overrides() {
+        let db = VaultDb::open_in_memory().unwrap();
+        for read_tool in [
+            "list_notes",
+            "search_notes",
+            "read_note",
+            "extract_tasks",
+            "get_backlinks",
+        ] {
+            assert_eq!(
+                default_policy_for_tool(read_tool),
+                ApprovalPolicy::AlwaysAllow
+            );
+            assert_eq!(
+                db.get_tool_approval_policy(read_tool).unwrap(),
+                ApprovalPolicy::AlwaysAllow
+            );
+        }
+
+        for ask_tool in [
+            "create_note",
+            "edit_note",
+            "move_or_rename_note",
+            "update_frontmatter",
+            "delete_note",
+            "mcp__github__create_issue",
+            "unknown_tool",
+        ] {
+            assert_eq!(default_policy_for_tool(ask_tool), ApprovalPolicy::Ask);
+            assert_eq!(
+                db.get_tool_approval_policy(ask_tool).unwrap(),
+                ApprovalPolicy::Ask
+            );
+        }
+
+        // Explicit per-vault override takes precedence over default_policy
+        db.set_tool_approval_policy("read_note", ApprovalPolicy::Ask)
+            .unwrap();
+        assert_eq!(
+            db.get_tool_approval_policy("read_note").unwrap(),
+            ApprovalPolicy::Ask
+        );
+        db.set_tool_approval_policy("read_note", ApprovalPolicy::Disabled)
+            .unwrap();
+        assert_eq!(
+            db.get_tool_approval_policy("read_note").unwrap(),
+            ApprovalPolicy::Disabled
+        );
+    }
+
+    #[test]
+    fn test_edit_note_normalizes_crlf_and_lf_line_endings_consistently() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let fs = VaultFs::open(vault_dir).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = SelfWriteTracker::default();
+        let snapshots = SnapshotStore::default();
+
+        // 1. CRLF note + single-line old_text + multi-line LF new_text -> preserves CRLF only
+        fs.write_note_atomic("crlf.md", "First line\r\nTARGET_LINE\r\nLast line\r\n")
+            .unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "edit_note",
+            json!({
+                "rel_path": "crlf.md",
+                "old_text": "TARGET_LINE",
+                "new_text": "Line A\nLine B"
+            }),
+            false,
+        )
+        .unwrap();
+
+        let crlf_disk = fs.read_note("crlf.md").unwrap().content;
+        assert_eq!(crlf_disk, "First line\r\nLine A\r\nLine B\r\nLast line\r\n");
+
+        // 2. LF-only note + CRLF old_text and CRLF new_text -> matches and stays pure LF
+        fs.write_note_atomic("lf.md", "Alpha\nBeta\nGamma\n")
+            .unwrap();
+        execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "edit_note",
+            json!({
+                "rel_path": "lf.md",
+                "old_text": "Alpha\r\nBeta",
+                "new_text": "Alpha 2\r\nBeta 2"
+            }),
+            false,
+        )
+        .unwrap();
+
+        let lf_disk = fs.read_note("lf.md").unwrap().content;
+        assert_eq!(lf_disk, "Alpha 2\nBeta 2\nGamma\n");
+        assert!(!lf_disk.contains("\r\n"));
     }
 }

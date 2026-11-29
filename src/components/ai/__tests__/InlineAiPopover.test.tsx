@@ -383,4 +383,122 @@ describe("InlineAiPopover & diff utils", () => {
     expect(computeDiffStats(patch)).toEqual({ additions: 2, deletions: 1 });
     expect(applyUnifiedDiff(oldText, patch)).toBe(newText);
   });
+
+  it("preserves outer list items when /ai replaces a nested empty paragraph with multi-block output", async () => {
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="nested-list.md"
+        initialRaw={"- Existing item\n- \n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // Locate the empty paragraph inside the second bullet listItem
+    let emptyNestedPos: number | null = null;
+    editorInstance!.state.doc.descendants((node, pos) => {
+      if (
+        node.type.name === "paragraph" &&
+        node.content.size === 0 &&
+        editorInstance!.state.doc.resolve(pos + 1).depth > 1
+      ) {
+        emptyNestedPos = pos + 1;
+        return false;
+      }
+      return true;
+    });
+    expect(emptyNestedPos).not.toBeNull();
+
+    const trigger: InlineAiTrigger = {
+      selectionText: "",
+      range: { from: emptyNestedPos!, to: emptyNestedPos! },
+      mode: "slash",
+    };
+
+    await act(async () => {
+      applyInlineAiToEditor(
+        editorInstance!,
+        trigger,
+        "First nested paragraph\n\nSecond nested paragraph",
+        "replace",
+      );
+    });
+
+    expect(editorInstance!.state.doc.textContent).toContain("Existing item");
+    expect(editorInstance!.state.doc.textContent).toContain("First nested paragraph");
+    expect(editorInstance!.state.doc.textContent).toContain("Second nested paragraph");
+
+    // Also verify leading heading inside nested listItem does not wipe Existing item
+    await act(async () => {
+      editorInstance!.commands.undo();
+    });
+    expect(editorInstance!.state.doc.textContent).toBe("Existing item");
+
+    await act(async () => {
+      applyInlineAiToEditor(
+        editorInstance!,
+        trigger,
+        "## Generated Section\n\nFollow-up body",
+        "replace",
+      );
+    });
+    expect(editorInstance!.state.doc.textContent).toContain("Existing item");
+    expect(editorInstance!.state.doc.textContent).toContain("Generated Section");
+    expect(editorInstance!.state.doc.textContent).toContain("Follow-up body");
+  });
+
+  it("does not strip --- delimited AI responses as frontmatter or delete selected text", async () => {
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="hr-replace.md"
+        initialRaw={"Keep prefix REPLACE_ME keep suffix\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const text = editorInstance!.state.doc.textContent;
+    const idx = text.indexOf("REPLACE_ME");
+    const from = 1 + idx;
+    const to = from + "REPLACE_ME".length;
+
+    await act(async () => {
+      applyInlineAiToEditor(
+        editorInstance!,
+        {
+          selectionText: "REPLACE_ME",
+          range: { from, to },
+          mode: "selection",
+        },
+        "---\nSection\n---",
+        "replace",
+      );
+    });
+
+    const docJson = editorInstance!.getJSON();
+    const types = (docJson.content ?? []).map((n) => n.type);
+    expect(types).toContain("horizontalRule");
+    expect(editorInstance!.state.doc.textContent).toContain("Section");
+    expect(editorInstance!.state.doc.textContent).toContain("Keep prefix");
+    expect(editorInstance!.state.doc.textContent).toContain("keep suffix");
+
+    await act(async () => {
+      editorInstance!.commands.undo();
+    });
+    expect(editorInstance!.state.doc.textContent).toBe("Keep prefix REPLACE_ME keep suffix");
+  });
 });

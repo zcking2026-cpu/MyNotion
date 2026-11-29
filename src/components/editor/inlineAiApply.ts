@@ -2,7 +2,7 @@ import { posToDOMRect, type Editor } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
 import { TextSelection } from "@tiptap/pm/state";
 import type { InlineAiAcceptMode } from "../../lib/ai/types";
-import { parseMarkdownToTiptap } from "../../lib/markdown";
+import { parseMarkdownBodyToDoc } from "../../lib/markdown";
 import type { InlineAiTrigger } from "./types";
 
 export interface InlineAiAnchorContext {
@@ -59,8 +59,10 @@ export function applyInlineAiToEditor(
     return false;
   }
 
-  const parsed = parseMarkdownToTiptap(text);
-  const parsedDoc = editor.schema.nodeFromJSON(parsed.doc);
+  // Parse body blocks directly without frontmatter stripping so `---`-delimited
+  // AI responses (horizontal rules or YAML snippets) are preserved verbatim.
+  const docJson = parseMarkdownBodyToDoc(text);
+  const parsedDoc = editor.schema.nodeFromJSON(docJson);
   if (parsedDoc.childCount === 0) {
     return false;
   }
@@ -103,7 +105,7 @@ export function applyInlineAiToEditor(
       }
     } else if (
       from === to &&
-      $from.depth >= 1 &&
+      $from.depth === 1 &&
       $from.parent.type.name === "paragraph" &&
       $from.parent.content.size === 0
     ) {
@@ -112,6 +114,43 @@ export function applyInlineAiToEditor(
       tr = tr.replaceWith(blockStart, blockEnd, parsedDoc.content);
       const caretPos = Math.min(
         blockStart + parsedDoc.content.size,
+        tr.doc.content.size,
+      );
+      tr = tr.setSelection(TextSelection.near(tr.doc.resolve(caretPos), -1));
+    } else if (
+      from === to &&
+      $from.depth > 1 &&
+      $from.parent.type.name === "paragraph" &&
+      $from.parent.content.size === 0 &&
+      $from
+        .node($from.depth - 1)
+        .canReplace(
+          $from.index($from.depth - 1),
+          $from.index($from.depth - 1) + 1,
+          parsedDoc.content,
+        )
+    ) {
+      const blockStart = $from.before($from.depth);
+      const blockEnd = $from.after($from.depth);
+      tr = tr.replaceWith(blockStart, blockEnd, parsedDoc.content);
+      const caretPos = Math.min(
+        blockStart + parsedDoc.content.size,
+        tr.doc.content.size,
+      );
+      tr = tr.setSelection(TextSelection.near(tr.doc.resolve(caretPos), -1));
+    } else if (
+      from === to &&
+      $from.depth > 1 &&
+      $from.parent.type.name === "paragraph" &&
+      $from.parent.content.size === 0
+    ) {
+      // Nested empty paragraph whose immediate container (e.g. listItem/taskItem)
+      // rejects the leading block type directly: insert below the outer block
+      // without deleting existing sibling items/containers.
+      const insertPos = $from.after(1);
+      tr = tr.insert(insertPos, parsedDoc.content);
+      const caretPos = Math.min(
+        insertPos + parsedDoc.content.size,
         tr.doc.content.size,
       );
       tr = tr.setSelection(TextSelection.near(tr.doc.resolve(caretPos), -1));
