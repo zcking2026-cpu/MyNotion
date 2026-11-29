@@ -1,10 +1,15 @@
 pub mod app_paths;
 pub mod index;
+pub mod llm;
+pub mod secrets;
 pub mod vault;
 
 use app_paths::AppPaths;
 use index::{GlobalDb, IndexError, VaultDb};
+use llm::StreamRegistry;
+use secrets::SecretStore;
 use std::sync::{Arc, Mutex};
+use tauri::Manager;
 use vault::{SelfWriteTracker, VaultError, VaultFs, VaultWatcher};
 
 impl From<IndexError> for VaultError {
@@ -25,10 +30,12 @@ pub struct ActiveVault {
 }
 
 /// Shared application state managed by Tauri.
-/// Subsequent tasks extend this with SecretStore, LLM, and MCP managers.
+/// Subsequent tasks extend this with AI and MCP managers.
 pub struct AppState {
     pub app_paths: AppPaths,
     pub global_db: GlobalDb,
+    pub secrets: SecretStore,
+    pub llm_streams: StreamRegistry,
     pub active_vault: Mutex<Option<ActiveVault>>,
     pub self_writes: Arc<SelfWriteTracker>,
 }
@@ -38,9 +45,12 @@ impl AppState {
     pub fn try_new(app_paths: AppPaths) -> Result<Self, IndexError> {
         let global_dir = app_paths.ensure_global_dir()?;
         let global_db = GlobalDb::open(&global_dir.join("global.sqlite"))?;
+        let secrets = SecretStore::for_global_dir(&global_dir);
         Ok(Self {
             app_paths,
             global_db,
+            secrets,
+            llm_streams: StreamRegistry::default(),
             active_vault: Mutex::new(None),
             self_writes: Arc::new(SelfWriteTracker::default()),
         })
@@ -61,8 +71,13 @@ impl Default for AppState {
 pub mod commands {
     use crate::app_paths::{sha256_hex, AppPaths};
     use crate::index::{
-        BacklinkHit, DatabaseQuery, DatabaseRow, DatabaseViewSchema, RecentVault, SearchHit,
-        SearchQuery, TaskFilter, TaskItem, VaultDb,
+        BacklinkHit, DatabaseQuery, DatabaseRow, DatabaseViewSchema, LlmProviderRecord,
+        RecentVault, SearchHit, SearchQuery, TaskFilter, TaskItem, VaultDb,
+    };
+    use crate::llm::{
+        delete_llm_provider_impl, list_llm_providers_impl, llm_abort_stream_impl,
+        llm_stream_chat_impl, llm_test_connection_impl, save_llm_provider_impl, LlmChatRequest,
+        LlmConnectionTestResult, LlmError, LlmStreamEvent, SaveLlmProviderInput,
     };
     use crate::vault::{
         apply_move_plan, extract_note_meta, fetch_bookmark_metadata as fetch_bookmark_impl,
@@ -74,6 +89,7 @@ pub mod commands {
     use serde::Serialize;
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use tauri::ipc::Channel;
     use tauri::{AppHandle, Emitter, State};
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -368,6 +384,64 @@ pub mod commands {
         Ok(())
     }
 
+    /// List all configured LLM provider profiles (never returning raw API keys).
+    #[tauri::command]
+    pub fn list_llm_providers(
+        state: State<'_, AppState>,
+    ) -> Result<Vec<LlmProviderRecord>, LlmError> {
+        list_llm_providers_impl(&state.global_db)
+    }
+
+    /// Create or update an LLM provider profile, storing any API key in `SecretStore`.
+    #[tauri::command]
+    pub fn save_llm_provider(
+        input: SaveLlmProviderInput,
+        state: State<'_, AppState>,
+    ) -> Result<LlmProviderRecord, LlmError> {
+        save_llm_provider_impl(&state.global_db, &state.secrets, input)
+    }
+
+    /// Delete an LLM provider profile and its stored secret.
+    #[tauri::command]
+    pub fn delete_llm_provider(id: String, state: State<'_, AppState>) -> Result<(), LlmError> {
+        delete_llm_provider_impl(&state.global_db, &state.secrets, &id)
+    }
+
+    /// Probe connectivity and authentication against a configured LLM provider.
+    #[tauri::command]
+    pub async fn llm_test_connection(
+        provider_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<LlmConnectionTestResult, LlmError> {
+        llm_test_connection_impl(&state.global_db, &state.secrets, &provider_id).await
+    }
+
+    /// Start an SSE streaming chat request, pushing normalized `LlmStreamEvent`s on `on_event`.
+    #[tauri::command]
+    pub async fn llm_stream_chat(
+        request: LlmChatRequest,
+        on_event: Channel<LlmStreamEvent>,
+        state: State<'_, AppState>,
+    ) -> Result<String, String> {
+        llm_stream_chat_impl(
+            &state.global_db,
+            &state.secrets,
+            &state.llm_streams,
+            request,
+            on_event,
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    /// Cancel an in-flight LLM stream by `stream_id`.
+    #[tauri::command]
+    pub async fn llm_abort_stream(
+        stream_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<bool, String> {
+        Ok(llm_abort_stream_impl(&state.llm_streams, &stream_id))
+    }
+
     fn active_fs(state: &AppState) -> Result<VaultFs, VaultError> {
         let guard = state
             .active_vault
@@ -548,16 +622,17 @@ pub mod commands {
 
 pub use commands::{
     app_health, apply_move_note, create_folder, create_note_file, create_starter_vault,
-    delete_vault_entry, extract_tasks, fetch_bookmark_metadata, get_backlinks, get_fold_state,
-    get_folder_view_schema, get_global_setting, get_recent_vaults, list_vault_tree, open_vault,
-    patch_note_frontmatter, plan_move_note, query_database_notes, read_note_file,
-    save_folder_view_schema, save_vault_asset, search_notes, set_fold_state, set_global_setting,
-    write_note_file, AppHealthInfo, VaultInfo,
+    delete_llm_provider, delete_vault_entry, extract_tasks, fetch_bookmark_metadata,
+    get_backlinks, get_fold_state, get_folder_view_schema, get_global_setting, get_recent_vaults,
+    list_llm_providers, list_vault_tree, llm_abort_stream, llm_stream_chat, llm_test_connection,
+    open_vault, patch_note_frontmatter, plan_move_note, query_database_notes, read_note_file,
+    save_folder_view_schema, save_llm_provider, save_vault_asset, search_notes, set_fold_state,
+    set_global_setting, write_note_file, AppHealthInfo, VaultInfo,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(AppState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -587,9 +662,22 @@ pub fn run() {
             commands::query_database_notes,
             commands::get_folder_view_schema,
             commands::save_folder_view_schema,
+            commands::list_llm_providers,
+            commands::save_llm_provider,
+            commands::delete_llm_provider,
+            commands::llm_test_connection,
+            commands::llm_stream_chat,
+            commands::llm_abort_stream,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MyNotion application");
+        .build(tauri::generate_context!())
+        .expect("error while building MyNotion application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = app_handle.state::<AppState>();
+            state.llm_streams.cancel_all();
+        }
+    });
 }
 
 #[cfg(test)]

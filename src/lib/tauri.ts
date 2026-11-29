@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -193,6 +193,84 @@ export type VaultWatchEvent =
   | { kind: "created"; rel_path: string; hash: string }
   | { kind: "modified"; rel_path: string; hash: string }
   | { kind: "removed"; rel_path: string };
+
+export type LlmProviderKind = "openai_compatible" | "anthropic";
+
+export interface LlmProviderConfig {
+  id: string;
+  name: string;
+  kind: LlmProviderKind;
+  base_url: string;
+  model_id: string;
+  context_window: number | null;
+  temperature: number | null;
+  has_api_key: boolean;
+  is_default: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SaveLlmProviderInput {
+  id?: string | null;
+  name: string;
+  kind: LlmProviderKind;
+  base_url: string;
+  model_id: string;
+  context_window?: number | null;
+  temperature?: number | null;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+  is_default?: boolean;
+}
+
+export interface LlmConnectionTestResult {
+  ok: boolean;
+  message: string;
+  latency_ms: number;
+}
+
+export type LlmMessageRole = "system" | "user" | "assistant" | "tool";
+
+export interface LlmToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface LlmMessage {
+  role: LlmMessageRole;
+  content: string;
+  tool_calls?: LlmToolCall[];
+  tool_call_id?: string | null;
+  name?: string | null;
+  is_error?: boolean | null;
+}
+
+export interface LlmToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface LlmChatRequest {
+  provider_id: string;
+  stream_id?: string | null;
+  system?: string | null;
+  messages: LlmMessage[];
+  tools?: LlmToolDefinition[];
+  max_tokens?: number | null;
+  temperature?: number | null;
+}
+
+export type LlmStreamEvent =
+  | { type: "text_delta"; text: string }
+  | { type: "reasoning_delta"; text: string }
+  | { type: "tool_call_start"; id: string; name: string }
+  | { type: "tool_call_args_delta"; id: string; args_delta: string }
+  | { type: "tool_call_end"; id: string }
+  | { type: "usage"; input_tokens: number; output_tokens: number }
+  | { type: "done"; stop_reason: string }
+  | { type: "error"; message: string };
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -488,6 +566,99 @@ export async function saveFolderViewSchema(
     return;
   }
   await invoke<void>("save_folder_view_schema", { folderRel, schema });
+}
+
+/**
+ * List all configured global LLM provider profiles (without plaintext API keys).
+ */
+export async function listLlmProviders(): Promise<LlmProviderConfig[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<LlmProviderConfig[]>("list_llm_providers");
+}
+
+/**
+ * Create or update a global LLM provider profile; any API key is isolated in Rust `SecretStore`.
+ */
+export async function saveLlmProvider(
+  input: SaveLlmProviderInput,
+): Promise<LlmProviderConfig> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    const trimmedKey = input.api_key?.trim() ?? "";
+    return {
+      id: input.id?.trim() || `mock-${now}`,
+      name: input.name.trim(),
+      kind: input.kind,
+      base_url: input.base_url.trim().replace(/\/+$/, ""),
+      model_id: input.model_id.trim(),
+      context_window: input.context_window ?? null,
+      temperature: input.temperature ?? null,
+      has_api_key: !input.clear_api_key && trimmedKey.length > 0,
+      is_default: Boolean(input.is_default),
+      created_at: now,
+      updated_at: now,
+    };
+  }
+  return invoke<LlmProviderConfig>("save_llm_provider", { input });
+}
+
+/**
+ * Delete a global LLM provider profile and its stored secret.
+ */
+export async function deleteLlmProvider(id: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("delete_llm_provider", { id });
+}
+
+/**
+ * Test connectivity and authentication against a configured LLM provider.
+ */
+export async function llmTestConnection(
+  providerId: string,
+): Promise<LlmConnectionTestResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      message: "LLM proxy requires the Tauri desktop runtime.",
+      latency_ms: 0,
+    };
+  }
+  return invoke<LlmConnectionTestResult>("llm_test_connection", { providerId });
+}
+
+/**
+ * Start a CORS-free streaming LLM chat request via Rust and receive normalized `LlmStreamEvent`s.
+ * Returns the `stream_id` which can be passed to `llmAbortStream`.
+ */
+export async function llmStreamChat(
+  request: LlmChatRequest,
+  onEvent: (event: LlmStreamEvent) => void,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    const id = request.stream_id ?? `mock-stream-${Date.now()}`;
+    onEvent({
+      type: "error",
+      message: "LLM streaming requires the Tauri desktop runtime.",
+    });
+    return id;
+  }
+  const channel = new Channel<LlmStreamEvent>();
+  channel.onmessage = onEvent;
+  return invoke<string>("llm_stream_chat", { request, onEvent: channel });
+}
+
+/**
+ * Abort an in-flight LLM streaming request by `streamId`.
+ */
+export async function llmAbortStream(streamId: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  return invoke<boolean>("llm_abort_stream", { streamId });
 }
 
 export async function pickVaultFolder(options?: {

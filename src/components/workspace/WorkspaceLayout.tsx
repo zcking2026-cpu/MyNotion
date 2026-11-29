@@ -4,7 +4,7 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import {
   EmbeddedDatabaseView,
   FolderDatabaseView,
@@ -22,6 +22,7 @@ import {
   useEditorStore,
 } from "../../stores/editorStore";
 import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
+import { SettingsModal, type SettingsTabId } from "../settings/SettingsModal";
 import { CommandPalette } from "./CommandPalette";
 import { ConflictBanner } from "./ConflictBanner";
 import { OutlineBacklinksDrawer } from "./OutlineBacklinksDrawer";
@@ -37,6 +38,7 @@ export interface WorkspaceLayoutProps {
     onChangeYaml: (nextYaml: string) => void,
   ) => ReactNode;
   renderRightAiPanel?: () => ReactNode;
+  renderMcpSettingsTab?: () => ReactNode;
   onOpenSettings?: () => void;
 }
 
@@ -44,8 +46,11 @@ export function WorkspaceLayout({
   renderFolderDatabaseView,
   renderDatabaseBlock,
   renderRightAiPanel,
+  renderMcpSettingsTab,
   onOpenSettings,
 }: WorkspaceLayoutProps) {
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>("llm");
   const vaultPath = useVaultStore((s) => s.vaultPath);
   const openTabs = useVaultStore((s) => s.openTabs);
   const activeTabId = useVaultStore((s) => s.activeTabId);
@@ -99,7 +104,16 @@ export function WorkspaceLayout({
     };
   }, [vaultPath, handleExternalFsEvent]);
 
-  // Global keyboard shortcuts: Ctrl+K, Ctrl+S, Ctrl+\
+  const handleOpenSettings = useCallback(
+    (tab: SettingsTabId = "llm") => {
+      setSettingsTab(tab);
+      setSettingsOpen(true);
+      onOpenSettings?.();
+    },
+    [onOpenSettings],
+  );
+
+  // Global keyboard shortcuts: Ctrl+K, Ctrl+S, Ctrl+\, Ctrl+,
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -116,11 +130,14 @@ export function WorkspaceLayout({
       } else if (e.key === "\\") {
         e.preventDefault();
         toggleSplitPane();
+      } else if (e.key === ",") {
+        e.preventDefault();
+        handleOpenSettings("llm");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [flushSave, toggleCommandPalette, toggleSplitPane]);
+  }, [flushSave, handleOpenSettings, toggleCommandPalette, toggleSplitPane]);
 
   // Flush dirty non-conflicted tabs on Tauri window close & browser beforeunload
   useEffect(() => {
@@ -264,7 +281,7 @@ export function WorkspaceLayout({
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--mn-bg)] text-[var(--mn-text)]">
-      {sidebarOpen && <Sidebar onOpenSettings={onOpenSettings} />}
+      {sidebarOpen && <Sidebar onOpenSettings={() => handleOpenSettings("llm")} />}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <TabBar hasAiPanel={Boolean(renderRightAiPanel)} />
@@ -358,7 +375,13 @@ export function WorkspaceLayout({
         </div>
       </div>
 
-      <CommandPalette onOpenSettings={onOpenSettings} />
+      <CommandPalette onOpenSettings={() => handleOpenSettings("llm")} />
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        initialTab={settingsTab}
+        renderMcpTab={renderMcpSettingsTab}
+      />
     </div>
   );
 }

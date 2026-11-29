@@ -394,6 +394,35 @@ impl GlobalDb {
         Ok(rows)
     }
 
+    /// Fetch a single configured LLM provider profile by ID.
+    pub fn get_llm_provider(&self, id: &str) -> Result<Option<LlmProviderRecord>, IndexError> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT id, name, kind, base_url, model_id, context_window, temperature,
+                    has_api_key, is_default, created_at, updated_at
+             FROM llm_providers
+             WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(LlmProviderRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    kind: row.get(2)?,
+                    base_url: row.get(3)?,
+                    model_id: row.get(4)?,
+                    context_window: row.get(5)?,
+                    temperature: row.get(6)?,
+                    has_api_key: row.get::<_, i64>(7)? != 0,
+                    is_default: row.get::<_, i64>(8)? != 0,
+                    created_at: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(IndexError::from)
+    }
+
     /// Insert or update an LLM provider profile.
     pub fn upsert_llm_provider(&self, provider: &LlmProviderRecord) -> Result<(), IndexError> {
         let mut conn = self.lock_conn();
