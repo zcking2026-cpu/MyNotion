@@ -1,9 +1,10 @@
-import { Cpu, Plug, Settings, X } from "lucide-react";
+import { Cpu, Plug, Settings, SlidersHorizontal, X } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
+import { GeneralSettings } from "./GeneralSettings";
 import { LlmSettings } from "./LlmSettings";
 import { McpSettings } from "./McpSettings";
 
-export type SettingsTabId = "llm" | "mcp";
+export type SettingsTabId = "general" | "llm" | "mcp";
 
 export interface SettingsModalProps {
   open: boolean;
@@ -54,26 +55,28 @@ export function SettingsModal({
           onClose();
         }
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-xs"
     >
-      <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--mn-border)] bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-2xl">
+      <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)]">
         {/* Modal Header */}
         <div className="flex items-center justify-between border-b border-[var(--mn-border)] px-5 py-3.5">
           <div className="flex items-center gap-2">
-            <Settings className="h-4 w-4 text-[var(--mn-muted)]" />
-            <h2 className="text-sm font-semibold">Settings</h2>
+            <Settings className="h-4 w-4 text-[var(--mn-muted)]" strokeWidth={1.6} />
+            <h2 className="text-[14px] font-semibold tracking-[-0.01em]">
+              Settings
+            </h2>
           </div>
           <button
             type="button"
             aria-label="Close Settings"
             onClick={onClose}
-            className="rounded-md p-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            className="rounded-lg p-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
-            <X className="h-4 w-4" />
+            <X className="h-4 w-4" strokeWidth={1.6} />
           </button>
         </div>
 
-        {/* Clean Tab Bar (leaving MCP tab slot ready for Task 12) */}
+        {/* Segmented Tab Bar */}
         <div
           role="tablist"
           aria-label="Settings Sections"
@@ -82,15 +85,30 @@ export function SettingsModal({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === "llm"}
-            onClick={() => setActiveTab("llm")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-              activeTab === "llm"
-                ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-2xs ring-1 ring-[var(--mn-border)]"
+            aria-selected={activeTab === "general"}
+            onClick={() => setActiveTab("general")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${
+              activeTab === "general"
+                ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] ring-1 ring-[var(--mn-border)]"
                 : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
           >
-            <Cpu className="h-3.5 w-3.5" />
+            <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <span>General</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "llm"}
+            onClick={() => setActiveTab("llm")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${
+              activeTab === "llm"
+                ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] ring-1 ring-[var(--mn-border)]"
+                : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            }`}
+          >
+            <Cpu className="h-3.5 w-3.5" strokeWidth={1.6} />
             <span>AI Models</span>
           </button>
 
@@ -99,20 +117,22 @@ export function SettingsModal({
             role="tab"
             aria-selected={activeTab === "mcp"}
             onClick={() => setActiveTab("mcp")}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${
               activeTab === "mcp"
-                ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-2xs ring-1 ring-[var(--mn-border)]"
+                ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] ring-1 ring-[var(--mn-border)]"
                 : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
             }`}
           >
-            <Plug className="h-3.5 w-3.5" />
+            <Plug className="h-3.5 w-3.5" strokeWidth={1.6} />
             <span>MCP Servers</span>
           </button>
         </div>
 
         {/* Tab Body */}
         <div className="flex-1 overflow-y-auto p-5">
-          {activeTab === "llm" ? (
+          {activeTab === "general" ? (
+            <GeneralSettings />
+          ) : activeTab === "llm" ? (
             <LlmSettings />
           ) : renderMcpTab ? (
             renderMcpTab()

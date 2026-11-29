@@ -36,7 +36,7 @@ function renderHighlightedSnippet(rawSnippet: string): ReactNode {
       return (
         <mark
           key={idx}
-          className="rounded bg-amber-300/60 px-0.5 text-inherit dark:bg-amber-500/35"
+          className="rounded bg-[var(--mn-accent-soft)] px-0.5 font-medium text-[var(--mn-accent)]"
         >
           {part.slice(6, -7)}
         </mark>
@@ -87,7 +87,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
       {
         id: "cmd:new-note",
         label: "Create New Note",
-        icon: <FilePlus className="h-4 w-4" />,
+        icon: <FilePlus className="h-4 w-4" strokeWidth={1.6} />,
         run: async () => {
           await createNote("", "Untitled");
         },
@@ -96,7 +96,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
         id: "cmd:save",
         label: "Save All Open Notes",
         shortcut: "Ctrl+S",
-        icon: <Save className="h-4 w-4" />,
+        icon: <Save className="h-4 w-4" strokeWidth={1.6} />,
         run: async () => {
           await flushSave();
         },
@@ -105,7 +105,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
         id: "cmd:split",
         label: "Toggle Split Pane",
         shortcut: "Ctrl+\\",
-        icon: <Columns2 className="h-4 w-4" />,
+        icon: <Columns2 className="h-4 w-4" strokeWidth={1.6} />,
         run: () => {
           toggleSplitPane();
         },
@@ -116,9 +116,9 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
           theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme",
         icon:
           theme === "dark" ? (
-            <Sun className="h-4 w-4" />
+            <Sun className="h-4 w-4" strokeWidth={1.6} />
           ) : (
-            <Moon className="h-4 w-4" />
+            <Moon className="h-4 w-4" strokeWidth={1.6} />
           ),
         run: async () => {
           await toggleTheme();
@@ -127,7 +127,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
       {
         id: "cmd:sidebar",
         label: "Toggle Sidebar",
-        icon: <PanelLeft className="h-4 w-4" />,
+        icon: <PanelLeft className="h-4 w-4" strokeWidth={1.6} />,
         run: () => {
           toggleSidebar();
         },
@@ -135,7 +135,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
       {
         id: "cmd:outline",
         label: "Toggle Outline & Backlinks Drawer",
-        icon: <ListTree className="h-4 w-4" />,
+        icon: <ListTree className="h-4 w-4" strokeWidth={1.6} />,
         run: () => {
           toggleRightDrawer();
         },
@@ -143,7 +143,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
       {
         id: "cmd:switch-vault",
         label: "Switch Vault / Return to Welcome",
-        icon: <FolderOpen className="h-4 w-4" />,
+        icon: <FolderOpen className="h-4 w-4" strokeWidth={1.6} />,
         run: async () => {
           await closeVault();
         },
@@ -154,7 +154,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
       list.push({
         id: "cmd:settings",
         label: "Open Settings",
-        icon: <Settings className="h-4 w-4" />,
+        icon: <Settings className="h-4 w-4" strokeWidth={1.6} />,
         run: () => {
           onOpenSettings();
         },
@@ -195,7 +195,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
         (n): SearchHit => ({
           rel_path: n.relPath,
           title: n.title,
-          icon: n.icon ?? null,
+          icon: null,
           snippet: n.relPath,
           score: 0,
           tags: [],
@@ -260,11 +260,11 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
           setCommandPaletteOpen(false);
         }
       }}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 px-4 pt-20"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/25 px-4 pt-20 backdrop-blur-xs"
     >
-      <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-[var(--mn-border)] bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-2xl">
-        <div className="flex items-center gap-2 border-b border-[var(--mn-border)] px-3.5 py-2.5">
-          <Search className="h-4 w-4 shrink-0 text-[var(--mn-muted)]" />
+      <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+        <div className="flex items-center gap-2.5 border-b border-[var(--mn-border)] px-4 py-3">
+          <Search className="h-4 w-4 shrink-0 text-[var(--mn-muted)]" strokeWidth={1.6} />
           <input
             type="text"
             value={query}
@@ -292,10 +292,10 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
             }}
             placeholder="Search notes, tags, headings, or type > for commands..."
             aria-label="Search notes and commands"
-            className="min-w-0 flex-1 bg-transparent text-sm placeholder:text-[var(--mn-muted)] focus:outline-none"
+            className="min-w-0 flex-1 bg-transparent text-[13.5px] placeholder:text-[var(--mn-muted)] focus:outline-none"
             autoFocus
           />
-          <kbd className="rounded border border-[var(--mn-border)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)]">
+          <kbd className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-elevated)]/80 px-1.5 py-0.5 font-mono text-[10px] text-[var(--mn-muted)]">
             ESC
           </kbd>
         </div>
@@ -316,25 +316,24 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
                     type="button"
                     onMouseEnter={() => setSelectedIndex(idx)}
                     onClick={() => executeEntry(entry)}
-                    className={`flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left text-xs ${
+                    className={`flex w-full items-start gap-2.5 rounded-[10px] px-3 py-2 text-left text-xs transition-colors ${
                       isSelected
-                        ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
-                        : "hover:bg-[var(--mn-hover)]/60"
+                        ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+                        : "hover:bg-[var(--mn-hover)]"
                     }`}
                   >
                     <span className="mt-0.5 shrink-0">
-                      {hit.icon ? (
-                        <span className="text-sm">{hit.icon}</span>
-                      ) : (
-                        <FileText className="h-4 w-4 text-[var(--mn-muted)]" />
-                      )}
+                      <FileText
+                        className="h-4 w-4 text-[var(--mn-muted)]"
+                        strokeWidth={1.6}
+                      />
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="flex items-center justify-between gap-2">
-                        <span className="truncate font-medium">
+                        <span className="truncate font-medium text-[var(--mn-text)]">
                           {hit.title}
                         </span>
-                        <span className="shrink-0 text-[10px] text-[var(--mn-muted)]">
+                        <span className="shrink-0 text-[10.5px] text-[var(--mn-muted)]">
                           {hit.rel_path}
                         </span>
                       </span>
@@ -348,7 +347,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
                           {hit.tags.slice(0, 4).map((tag) => (
                             <span
                               key={tag}
-                              className="rounded bg-[var(--mn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)]"
+                              className="rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)]"
                             >
                               #{tag}
                             </span>
@@ -367,23 +366,25 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
                   type="button"
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onClick={() => executeEntry(entry)}
-                  className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs ${
+                  className={`flex w-full items-center justify-between rounded-[10px] px-3 py-2 text-left text-xs transition-colors ${
                     isSelected
-                      ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
-                      : "hover:bg-[var(--mn-hover)]/60"
+                      ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+                      : "hover:bg-[var(--mn-hover)]"
                   }`}
                 >
                   <span className="flex items-center gap-2.5">
                     <span className="text-[var(--mn-muted)]">{cmd.icon}</span>
-                    <span className="font-medium">{cmd.label}</span>
+                    <span className="font-medium text-[var(--mn-text)]">
+                      {cmd.label}
+                    </span>
                   </span>
                   <span className="flex items-center gap-1.5 text-[10px] text-[var(--mn-muted)]">
                     {cmd.shortcut && (
-                      <kbd className="rounded border border-[var(--mn-border)] px-1 py-0.5">
+                      <kbd className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-elevated)]/80 px-1.5 py-0.5 font-mono">
                         {cmd.shortcut}
                       </kbd>
                     )}
-                    <Terminal className="h-3 w-3 opacity-50" />
+                    <Terminal className="h-3 w-3 opacity-45" />
                   </span>
                 </button>
               );

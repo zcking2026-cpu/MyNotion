@@ -111,10 +111,13 @@ export function ConflictBanner({
     <>
       <div
         role="alert"
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300/70 bg-amber-50 px-4 py-2 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-100"
+        className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/8 px-4 py-2 text-xs text-[var(--mn-text)]"
       >
         <div className="flex items-center gap-2">
-          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <AlertTriangle
+            className="h-4 w-4 shrink-0 text-[#b25000] dark:text-[#ff9f0a]"
+            strokeWidth={1.7}
+          />
           <span>
             <strong className="font-semibold">{relPath}</strong> changed on disk
             while you have unsaved edits. Auto-save is paused until you choose:
@@ -125,7 +128,7 @@ export function ConflictBanner({
           <button
             type="button"
             onClick={onReload}
-            className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2.5 py-1 font-medium text-amber-950 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-900/60 dark:text-amber-50 dark:hover:bg-amber-900"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] transition-colors hover:bg-[var(--mn-hover)]"
           >
             <RefreshCw className="h-3 w-3" />
             <span>Reload</span>
@@ -133,7 +136,7 @@ export function ConflictBanner({
           <button
             type="button"
             onClick={onKeepMine}
-            className="inline-flex items-center gap-1 rounded bg-amber-900 px-2.5 py-1 font-medium text-white hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500"
+            className="inline-flex items-center gap-1 rounded-lg bg-[#b25000] px-2.5 py-1 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 dark:bg-[#ff9f0a] dark:text-[#1c1c1e]"
           >
             <ShieldCheck className="h-3 w-3" />
             <span>Keep Mine</span>
@@ -141,7 +144,7 @@ export function ConflictBanner({
           <button
             type="button"
             onClick={() => setDiffOpen((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded border border-amber-300 bg-transparent px-2.5 py-1 font-medium text-amber-900 hover:bg-amber-100/70 dark:border-amber-700 dark:text-amber-100 dark:hover:bg-amber-900/50"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-transparent px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
             <FileDiff className="h-3 w-3" />
             <span>View Diff</span>
@@ -153,9 +156,9 @@ export function ConflictBanner({
         <div
           role="dialog"
           aria-label={`Diff for ${relPath}`}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-xs"
         >
-          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-2xl">
+          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)]">
             <div className="flex items-center justify-between border-b border-[var(--mn-border)] px-4 py-3">
               <div>
                 <h3 className="text-sm font-semibold">
@@ -169,7 +172,7 @@ export function ConflictBanner({
                 type="button"
                 aria-label="Close diff"
                 onClick={() => setDiffOpen(false)}
-                className="rounded p-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+                className="rounded-lg p-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -212,7 +215,7 @@ export function ConflictBanner({
               <button
                 type="button"
                 onClick={() => setDiffOpen(false)}
-                className="rounded border border-[var(--mn-border)] px-3 py-1.5 text-xs hover:bg-[var(--mn-hover)]"
+                className="rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs transition-colors hover:bg-[var(--mn-hover)]"
               >
                 Close
               </button>
@@ -222,7 +225,7 @@ export function ConflictBanner({
                   setDiffOpen(false);
                   onReload();
                 }}
-                className="rounded border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-800 hover:bg-red-100 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+                className="rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-500/15 dark:text-red-300"
               >
                 Reload Disk Version
               </button>
@@ -232,7 +235,7 @@ export function ConflictBanner({
                   setDiffOpen(false);
                   onKeepMine();
                 }}
-                className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
+                className="rounded-lg bg-[var(--mn-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
               >
                 Keep My Version
               </button>

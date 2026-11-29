@@ -97,7 +97,7 @@ export function WorkspaceLayout({
   onRunMcpPrompt,
 }: WorkspaceLayoutProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTabId>("llm");
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
   const [inlineAiSession, setInlineAiSession] =
     useState<InlineAiSession | null>(null);
   const [addPropertyRequest, setAddPropertyRequest] = useState<{
@@ -180,7 +180,7 @@ export function WorkspaceLayout({
   }, [vaultPath, handleExternalFsEvent]);
 
   const handleOpenSettings = useCallback(
-    (tab: SettingsTabId = "llm") => {
+    (tab: SettingsTabId = "general") => {
       setSettingsTab(tab);
       setSettingsOpen(true);
       onOpenSettings?.();
@@ -207,7 +207,7 @@ export function WorkspaceLayout({
         toggleSplitPane();
       } else if (e.key === ",") {
         e.preventDefault();
-        handleOpenSettings("llm");
+        handleOpenSettings("general");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -430,7 +430,7 @@ export function WorkspaceLayout({
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--mn-bg)] text-[var(--mn-text)]">
-      {sidebarOpen && <Sidebar onOpenSettings={() => handleOpenSettings("llm")} />}
+      {sidebarOpen && <Sidebar onOpenSettings={() => handleOpenSettings("general")} />}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <TabBar hasAiPanel={true} />
@@ -577,7 +577,7 @@ export function WorkspaceLayout({
         />
       )}
 
-      <CommandPalette onOpenSettings={() => handleOpenSettings("llm")} />
+      <CommandPalette onOpenSettings={() => handleOpenSettings("general")} />
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}

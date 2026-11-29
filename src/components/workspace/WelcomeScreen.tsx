@@ -1,15 +1,20 @@
 import {
-  BookOpen,
-  Clock,
   FolderOpen,
   FolderPlus,
   Moon,
   Sun,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { getAppHealth, isTauriRuntime, pickVaultFolder, type AppHealthInfo } from "../../lib/tauri";
+import {
+  type AppHealthInfo,
+  getAppHealth,
+  isTauriRuntime,
+  pickVaultFolder,
+  toggleMaximizeWindow,
+} from "../../lib/tauri";
 import { useEditorStore } from "../../stores/editorStore";
 import { useVaultStore } from "../../stores/vaultStore";
+import { WindowControls } from "./WindowControls";
 
 export function WelcomeScreen() {
   const recentVaults = useVaultStore((s) => s.recentVaults);
@@ -83,155 +88,184 @@ export function WelcomeScreen() {
     }
   };
 
-  return (
-    <main className="relative flex min-h-screen flex-col items-center justify-center bg-[var(--mn-bg)] px-6 py-10 text-[var(--mn-text)]">
-      <button
-        type="button"
-        onClick={() => void toggleTheme()}
-        aria-label="Toggle Light/Dark theme"
-        className="absolute top-5 right-5 inline-flex items-center gap-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-3 py-1.5 text-xs text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-      >
-        {theme === "dark" ? (
-          <>
-            <Sun className="h-3.5 w-3.5" />
-            <span>Light</span>
-          </>
-        ) : (
-          <>
-            <Moon className="h-3.5 w-3.5" />
-            <span>Dark</span>
-          </>
-        )}
-      </button>
+  const handleTopBarDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a, input")) {
+      return;
+    }
+    void toggleMaximizeWindow().catch(() => {});
+  };
 
-      <div className="w-full max-w-lg rounded-2xl border border-[var(--mn-border)] bg-[var(--mn-surface)] p-8 shadow-sm">
-        <div className="mb-5 flex items-center gap-3.5">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--mn-accent)] text-[var(--mn-accent-fg)] shadow-xs">
-            <BookOpen className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight">MyNotion</h1>
-            <p className="text-xs text-[var(--mn-muted)]">
-              Local-First Markdown Workspace · Notion Blocks · Databases · AI &amp; MCP
+  return (
+    <main className="flex min-h-screen flex-col bg-[var(--mn-bg)] text-[var(--mn-text)]">
+      {/* Ultra-minimal transparent draggable top strip */}
+      <div
+        data-tauri-drag-region
+        onDoubleClick={handleTopBarDoubleClick}
+        className="flex h-9 w-full shrink-0 items-center justify-end gap-1 px-3 select-none"
+      >
+        <button
+          type="button"
+          onClick={() => void toggleTheme()}
+          aria-label="Toggle Light/Dark theme"
+          className="inline-flex h-[26px] items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+        >
+          {theme === "dark" ? (
+            <>
+              <Sun className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span>Light</span>
+            </>
+          ) : (
+            <>
+              <Moon className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span>Dark</span>
+            </>
+          )}
+        </button>
+        <WindowControls showDivider />
+      </div>
+
+      {/* Airy centered editorial onboarding */}
+      <div className="flex flex-1 flex-col items-center justify-center px-6 py-12">
+        <div className="w-full max-w-lg">
+          <div className="mb-8 text-center">
+            <h1 className="text-[32px] leading-[1.15] font-bold tracking-[-0.035em] text-[var(--mn-text)]">
+              MyNotion
+            </h1>
+            <p className="mt-2 text-[14px] text-[var(--mn-muted)]">
+              Local-First Markdown Workspace · Nested Pages · Databases · AI
+            </p>
+            <p className="mt-2.5 text-[13px] leading-relaxed text-[var(--mn-muted)]">
+              Choose any local folder as your Vault. Notes stay clean{" "}
+              <code className="rounded bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[12px] text-[var(--mn-text-secondary)]">
+                .md
+              </code>{" "}
+              files on disk while indexes live quietly in AppData.
             </p>
           </div>
-        </div>
 
-        <p className="mb-6 text-sm leading-relaxed text-[var(--mn-muted)]">
-          Choose any local folder as your Markdown Vault. Notes stay clean{" "}
-          <code className="rounded bg-[var(--mn-hover)] px-1 py-0.5 text-xs">.md</code>{" "}
-          files on disk while indexes live cleanly in AppData.
-        </p>
-
-        {vaultError && (
-          <div
-            role="alert"
-            className="mb-4 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
-          >
-            {vaultError}
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <button
-            type="button"
-            disabled={isLoadingVault}
-            onClick={() => void handleOpenFolder()}
-            className="flex items-center gap-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-bg)] px-4 py-3 text-left transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
-          >
-            <FolderOpen className="h-5 w-5 shrink-0 text-blue-600 dark:text-blue-400" />
-            <span>
-              <span className="block text-sm font-medium">Open Existing Folder</span>
-              <span className="block text-[11px] text-[var(--mn-muted)]">
-                Index &amp; edit existing .md notes
-              </span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            disabled={isLoadingVault}
-            onClick={() => void handleCreateVault()}
-            className="flex items-center gap-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-bg)] px-4 py-3 text-left transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
-          >
-            <FolderPlus className="h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-            <span>
-              <span className="block text-sm font-medium">Create New Vault</span>
-              <span className="block text-[11px] text-[var(--mn-muted)]">
-                Start with 3 sample Notion notes
-              </span>
-            </span>
-          </button>
-        </div>
-
-        <div className="mt-3 flex items-center justify-end">
-          <button
-            type="button"
-            onClick={() => setManualMode((m) => (m ? null : "open"))}
-            className="text-[11px] text-[var(--mn-muted)] underline-offset-2 hover:underline"
-          >
-            {manualMode ? "Hide path input" : "Enter folder path manually..."}
-          </button>
-        </div>
-
-        {manualMode && (
-          <form onSubmit={(e) => void handleManualSubmit(e)} className="mt-3 flex gap-2">
-            <input
-              type="text"
-              value={manualPath}
-              onChange={(e) => setManualPath(e.target.value)}
-              placeholder="C:\\Users\\you\\Documents\\MyVault"
-              aria-label="Vault folder path"
-              className="min-w-0 flex-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-3 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={isLoadingVault}
-              className="rounded-lg bg-[var(--mn-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] hover:opacity-90"
+          {vaultError && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-red-500/20 bg-red-500/8 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300"
             >
-              {manualMode === "create" ? "Create" : "Open"}
-            </button>
-          </form>
-        )}
-
-        {recentVaults.length > 0 && (
-          <div className="mt-6 border-t border-[var(--mn-border)] pt-4">
-            <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-[var(--mn-muted)]">
-              <Clock className="h-3.5 w-3.5" />
-              <span>Recent Vaults</span>
+              {vaultError}
             </div>
-            <ul className="space-y-1">
-              {recentVaults.map((vault) => (
-                <li key={vault.vault_hash}>
-                  <button
-                    type="button"
-                    disabled={isLoadingVault}
-                    onClick={() => void openVault(vault.root_path).catch(() => {})}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--mn-hover)]"
-                  >
-                    <span className="min-w-0">
-                      <span className="block truncate text-xs font-medium">
-                        {vault.display_name}
-                      </span>
-                      <span className="block truncate text-[11px] text-[var(--mn-muted)]">
-                        {vault.root_path}
-                      </span>
-                    </span>
-                    <span className="ml-3 shrink-0 text-[11px] text-[var(--mn-muted)]">
-                      Open
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+          )}
 
-        {health && (
-          <p className="mt-5 text-[11px] text-[var(--mn-muted)]">
-            v{health.version} · {health.platform}
-          </p>
-        )}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <button
+              type="button"
+              disabled={isLoadingVault}
+              onClick={() => void handleOpenFolder()}
+              className="flex items-center gap-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] px-4 py-3.5 text-left transition-colors duration-150 hover:border-[var(--mn-border-strong)] hover:bg-[var(--mn-elevated)]/65 disabled:opacity-50"
+            >
+              <FolderOpen
+                className="h-5 w-5 shrink-0 text-[var(--mn-accent)]"
+                strokeWidth={1.6}
+              />
+              <span>
+                <span className="block text-[13px] font-medium text-[var(--mn-text)]">
+                  Open Existing Folder
+                </span>
+                <span className="mt-0.5 block text-[11.5px] text-[var(--mn-muted)]">
+                  Index &amp; edit existing .md pages
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isLoadingVault}
+              onClick={() => void handleCreateVault()}
+              className="flex items-center gap-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] px-4 py-3.5 text-left transition-colors duration-150 hover:border-[var(--mn-border-strong)] hover:bg-[var(--mn-elevated)]/65 disabled:opacity-50"
+            >
+              <FolderPlus
+                className="h-5 w-5 shrink-0 text-[var(--mn-muted)]"
+                strokeWidth={1.6}
+              />
+              <span>
+                <span className="block text-[13px] font-medium text-[var(--mn-text)]">
+                  Create New Vault
+                </span>
+                <span className="mt-0.5 block text-[11.5px] text-[var(--mn-muted)]">
+                  Start with sample nested pages
+                </span>
+              </span>
+            </button>
+          </div>
+
+          <div className="mt-3 flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => setManualMode((m) => (m ? null : "open"))}
+              className="text-[11.5px] text-[var(--mn-muted)] underline-offset-3 transition-colors hover:text-[var(--mn-text)] hover:underline"
+            >
+              {manualMode ? "Hide path input" : "Enter folder path manually..."}
+            </button>
+          </div>
+
+          {manualMode && (
+            <form
+              onSubmit={(e) => void handleManualSubmit(e)}
+              className="mt-3 flex gap-2"
+            >
+              <input
+                type="text"
+                value={manualPath}
+                onChange={(e) => setManualPath(e.target.value)}
+                placeholder="C:\\Users\\you\\Documents\\MyVault"
+                aria-label="Vault folder path"
+                className="min-w-0 flex-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-3 py-1.5 text-xs text-[var(--mn-text)] transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={isLoadingVault}
+                className="rounded-lg bg-[var(--mn-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                {manualMode === "create" ? "Create" : "Open"}
+              </button>
+            </form>
+          )}
+
+          {recentVaults.length > 0 && (
+            <div className="mt-8">
+              <div className="mb-2 px-1 text-[10.5px] font-semibold tracking-[0.06em] text-[var(--mn-muted)] uppercase">
+                Recent Vaults
+              </div>
+              <ul className="divide-y divide-[var(--mn-border)] overflow-hidden rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)]/50">
+                {recentVaults.map((vault) => (
+                  <li key={vault.vault_hash}>
+                    <button
+                      type="button"
+                      disabled={isLoadingVault}
+                      onClick={() => void openVault(vault.root_path).catch(() => {})}
+                      className="flex w-full items-center justify-between px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
+                    >
+                      <span className="min-w-0">
+                        <span className="block truncate text-[12.5px] font-medium text-[var(--mn-text)]">
+                          {vault.display_name}
+                        </span>
+                        <span className="block truncate text-[11px] text-[var(--mn-muted)]">
+                          {vault.root_path}
+                        </span>
+                      </span>
+                      <span className="ml-3 shrink-0 text-[11.5px] text-[var(--mn-muted)]">
+                        Open
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {health && (
+            <p className="mt-8 text-center text-[11px] text-[var(--mn-muted)]/75">
+              v{health.version} · {health.platform}
+            </p>
+          )}
+        </div>
       </div>
     </main>
   );

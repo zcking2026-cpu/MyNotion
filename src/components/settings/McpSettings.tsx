@@ -389,28 +389,28 @@ function renderStatusBadge(status: McpConnectionState) {
   switch (status) {
     case "connected":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
           <CheckCircle2 className="h-2.5 w-2.5" />
           <span>Connected</span>
         </span>
       );
     case "connecting":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-accent)]">
           <Loader2 className="h-2.5 w-2.5 animate-spin" />
           <span>Connecting</span>
         </span>
       );
     case "auth_required":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
           <KeyRound className="h-2.5 w-2.5" />
           <span>Auth Required</span>
         </span>
       );
     case "error":
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:text-red-300">
+        <span className="inline-flex items-center gap-1 rounded-md bg-red-500/12 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:text-red-300">
           <AlertCircle className="h-2.5 w-2.5" />
           <span>Error</span>
         </span>
@@ -418,7 +418,7 @@ function renderStatusBadge(status: McpConnectionState) {
     case "disconnected":
     default:
       return (
-        <span className="inline-flex items-center gap-1 rounded bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
+        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
           <span>Disconnected</span>
         </span>
       );
@@ -734,7 +734,7 @@ export function McpSettings() {
         <button
           type="button"
           onClick={() => addKeyValueRow(field)}
-          className="inline-flex items-center gap-1 rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 text-[11px] hover:bg-[var(--mn-hover)]"
+          className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 text-[11px] transition-colors hover:bg-[var(--mn-hover)]"
         >
           <Plus className="h-3 w-3" />
           <span>Add {field === "env" ? "Env Var" : "Header"}</span>
@@ -765,7 +765,7 @@ export function McpSettings() {
                     field === "env" ? "ENV_VAR_NAME" : "Authorization"
                   }
                   aria-label={`${field} key`}
-                  className="min-w-[130px] flex-1 rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 font-mono text-[11px] focus:border-blue-500 focus:outline-none"
+                  className="min-w-[130px] flex-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 font-mono text-[11px] transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
                 />
 
                 <div className="flex min-w-[180px] flex-[2] items-center gap-1.5">
@@ -790,12 +790,12 @@ export function McpSettings() {
                         ? `${field} value for ${row.key.trim()}`
                         : `${field} value`
                     }
-                    className="min-w-0 flex-1 rounded border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 font-mono text-[11px] focus:border-blue-500 focus:outline-none"
+                    className="min-w-0 flex-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 font-mono text-[11px] transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
                   />
                   {isMaskedSecret && (
                     <span
                       data-testid="secret-masked-badge"
-                      className="inline-flex shrink-0 items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
                     >
                       <Lock className="h-2.5 w-2.5" />
                       <span>Secret Masked</span>
@@ -822,7 +822,7 @@ export function McpSettings() {
   const renderInlineServerForm = (draft: ServerDraft) => (
     <form
       onSubmit={(e) => void handleSaveInlineServer(e)}
-      className="space-y-4 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-bg)] p-4"
+      className="space-y-4 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-elevated)]/50 p-4"
     >
       <div className="flex items-center justify-between">
         <h4 className="text-xs font-semibold">
@@ -831,7 +831,7 @@ export function McpSettings() {
         <button
           type="button"
           onClick={closeInlineEditor}
-          className="text-xs text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
+          className="text-xs text-[var(--mn-muted)] transition-colors hover:text-[var(--mn-text)]"
         >
           Cancel
         </button>
@@ -851,7 +851,7 @@ export function McpSettings() {
             }
             placeholder="e.g. github"
             required
-            className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none disabled:opacity-60"
+            className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none disabled:opacity-60"
           />
         </label>
 
@@ -866,7 +866,7 @@ export function McpSettings() {
               )
             }
             placeholder="e.g. GitHub"
-            className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+            className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
           />
         </label>
 
@@ -886,7 +886,7 @@ export function McpSettings() {
                   : prev,
               )
             }
-            className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+            className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
           >
             <option value="stdio">Local Process (stdio)</option>
             <option value="http">Remote (Streamable HTTP / SSE)</option>
@@ -903,6 +903,7 @@ export function McpSettings() {
                   prev ? { ...prev, enabled: e.target.checked } : prev,
                 )
               }
+              className="accent-[var(--mn-accent)]"
             />
             <span>Enabled Globally</span>
           </label>
@@ -922,7 +923,7 @@ export function McpSettings() {
                 }
                 placeholder="e.g. npx"
                 required
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               />
             </label>
 
@@ -937,7 +938,7 @@ export function McpSettings() {
                   )
                 }
                 placeholder={"-y\n@modelcontextprotocol/server-filesystem\nD:\\Notes"}
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               />
             </label>
           </>
@@ -955,7 +956,7 @@ export function McpSettings() {
                 }
                 placeholder="https://mcp.example.com/mcp"
                 required
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               />
             </label>
 
@@ -976,7 +977,7 @@ export function McpSettings() {
                       : prev,
                   )
                 }
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               >
                 <option value="none">None</option>
                 <option value="headers">Headers / Bearer Token</option>
@@ -998,7 +999,7 @@ export function McpSettings() {
                     )
                   }
                   placeholder="Dynamic Client Registration if blank"
-                  className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
+                  className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
                 />
               </label>
             )}
@@ -1018,14 +1019,14 @@ export function McpSettings() {
         <button
           type="button"
           onClick={closeInlineEditor}
-          className="rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs hover:bg-[var(--mn-hover)]"
+          className="rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs transition-colors hover:bg-[var(--mn-hover)]"
         >
           Cancel
         </button>
         <button
           type="submit"
           disabled={isSavingConfig}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] hover:opacity-90 disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
         >
           {isSavingConfig ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1059,7 +1060,7 @@ export function McpSettings() {
               onClick={() => handleSwitchMode("form")}
               className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                 mode === "form"
-                  ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-2xs"
+                  ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] ring-1 ring-[var(--mn-border)]"
                   : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
               }`}
             >
@@ -1072,7 +1073,7 @@ export function McpSettings() {
               onClick={() => handleSwitchMode("json")}
               className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                 mode === "json"
-                  ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-2xs"
+                  ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] ring-1 ring-[var(--mn-border)]"
                   : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
               }`}
             >
@@ -1087,7 +1088,7 @@ export function McpSettings() {
             onClick={() => void loadAll()}
             aria-label="Refresh MCP servers"
             title="Refresh servers & capabilities"
-            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs hover:bg-[var(--mn-hover)] disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`}
@@ -1098,7 +1099,7 @@ export function McpSettings() {
             <button
               type="button"
               onClick={openAddServerForm}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] hover:opacity-90"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>Add Server</span>
@@ -1110,15 +1111,15 @@ export function McpSettings() {
       {displayError && (
         <div
           role="alert"
-          className="flex items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-100"
+          className="flex items-center gap-2 rounded-xl border border-red-500/20 bg-red-500/8 px-3 py-2 text-xs text-red-700 dark:text-red-300"
         >
-          <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
+          <AlertCircle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
           <span className="min-w-0 flex-1 break-words">{displayError}</span>
         </div>
       )}
 
       {mode === "json" ? (
-        <div className="space-y-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-bg)] p-4">
+        <div className="space-y-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-elevated)]/50 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h4 className="text-xs font-semibold">
@@ -1142,7 +1143,7 @@ export function McpSettings() {
               setRawJsonDraft(e.target.value);
               setLocalError(null);
             }}
-            className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-3 font-mono text-xs leading-relaxed text-[var(--mn-text)] focus:border-blue-500 focus:outline-none"
+            className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-3 font-mono text-xs leading-relaxed text-[var(--mn-text)] transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
           />
 
           <div className="flex items-center justify-end gap-2">
@@ -1150,7 +1151,7 @@ export function McpSettings() {
               type="button"
               disabled={isSavingConfig}
               onClick={() => void handleSaveRawJson()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] hover:opacity-90 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
             >
               {isSavingConfig ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1164,7 +1165,7 @@ export function McpSettings() {
       ) : (
         <div className="space-y-3">
           {hasUnsavedFormEdits && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50/70 px-3 py-2 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-xs text-[var(--mn-text)]">
               <span>
                 You have unsaved MCP configuration changes from the JSON editor.
               </span>
@@ -1172,7 +1173,7 @@ export function McpSettings() {
                 type="button"
                 disabled={isSavingConfig}
                 onClick={() => void handleSaveFormDrafts()}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] hover:opacity-90 disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
               >
                 <Save className="h-3 w-3" />
                 <span>Save Configuration</span>
@@ -1256,7 +1257,7 @@ export function McpSettings() {
                 <div
                   key={draft.id}
                   data-mcp-server-id={draft.id}
-                  className="space-y-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-bg)] p-3.5"
+                  className="space-y-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-elevated)]/40 p-3.5"
                 >
                   {isEditingThis ? (
                     renderInlineServerForm(editorDraft)
@@ -1274,17 +1275,17 @@ export function McpSettings() {
                                 ({draft.id})
                               </span>
                             )}
-                            <span className="rounded bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] font-medium uppercase text-[var(--mn-muted)]">
+                            <span className="rounded-md bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] font-medium uppercase text-[var(--mn-muted)]">
                               {draft.transport}
                             </span>
                             {renderStatusBadge(status)}
                             {!draft.enabled && (
-                              <span className="rounded bg-stone-500/15 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 dark:text-stone-300">
+                              <span className="rounded-md bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
                                 Disabled Globally
                               </span>
                             )}
                             {info?.oauth_authenticated && (
-                              <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                              <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                                 <Shield className="h-2.5 w-2.5" />
                                 <span>OAuth Authorized</span>
                               </span>
@@ -1317,7 +1318,7 @@ export function McpSettings() {
                                 <span
                                   key={row.id}
                                   data-testid="secret-masked-indicator"
-                                  className="inline-flex items-center gap-1 rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-1.5 py-0.5 text-[10px]"
+                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-1.5 py-0.5 text-[10px]"
                                 >
                                   <Lock className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
                                   <span className="font-mono font-medium">
@@ -1344,7 +1345,7 @@ export function McpSettings() {
                               onClick={() =>
                                 runStoreAction(disconnectServer(draft.id))
                               }
-                              className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--mn-hover)] disabled:opacity-50"
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
                             >
                               {busyAction === "disconnecting" ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -1360,7 +1361,7 @@ export function McpSettings() {
                               onClick={() =>
                                 runStoreAction(connectServer(draft.id))
                               }
-                              className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--mn-hover)] disabled:opacity-50"
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
                             >
                               {busyAction === "connecting" ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -1379,7 +1380,7 @@ export function McpSettings() {
                                 onClick={() =>
                                   runStoreAction(oauthLogin(draft.id))
                                 }
-                                className="inline-flex items-center gap-1 rounded-md bg-purple-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-purple-700 disabled:opacity-50"
+                                className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
                               >
                                 {busyAction === "oauth_login" ? (
                                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -1396,7 +1397,7 @@ export function McpSettings() {
                                   onClick={() =>
                                     runStoreAction(oauthLogin(draft.id))
                                   }
-                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--mn-hover)] disabled:opacity-50"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
                                 >
                                   <span>Re-authorize</span>
                                 </button>
@@ -1406,7 +1407,7 @@ export function McpSettings() {
                                   onClick={() =>
                                     runStoreAction(oauthLogout(draft.id))
                                   }
-                                  className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] text-red-600 transition-colors hover:border-red-500/30 hover:bg-red-500/10 dark:text-red-400 disabled:opacity-50"
                                 >
                                   <span>Sign Out</span>
                                 </button>
@@ -1417,7 +1418,7 @@ export function McpSettings() {
                             type="button"
                             aria-label={`Edit ${displayName}`}
                             onClick={() => openEditServerForm(draft)}
-                            className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                            className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                           >
                             <Pencil className="h-3 w-3" />
                           </button>
@@ -1426,7 +1427,7 @@ export function McpSettings() {
                             type="button"
                             aria-label={`Delete ${displayName}`}
                             onClick={() => void handleDeleteServer(draft.id)}
-                            className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-[var(--mn-muted)] hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                            className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-[var(--mn-muted)] transition-colors hover:border-red-500/30 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -1434,7 +1435,7 @@ export function McpSettings() {
                       </div>
 
                       {info?.error && (
-                        <div className="rounded-lg border border-amber-300/70 bg-amber-50/60 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                        <div className="rounded-lg border border-amber-500/25 bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
                           {info.error}
                         </div>
                       )}
@@ -1458,6 +1459,7 @@ export function McpSettings() {
                                       ),
                                     )
                                   }
+                                  className="accent-[var(--mn-accent)]"
                                 />
                                 <span>Enabled in active Vault</span>
                               </label>
@@ -1471,7 +1473,7 @@ export function McpSettings() {
                                         setVaultOverride(draft.id, null),
                                       )
                                     }
-                                    className="rounded border border-[var(--mn-border)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                                    className="rounded-md border border-[var(--mn-border)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                                   >
                                     Reset to Global
                                   </button>
@@ -1559,7 +1561,7 @@ export function McpSettings() {
                                                 ),
                                               )
                                             }
-                                            className="rounded border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 text-[11px] focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                                            className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5 text-[11px] transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none disabled:opacity-50"
                                           >
                                             <option value="ask">Ask</option>
                                             <option value="always_allow">

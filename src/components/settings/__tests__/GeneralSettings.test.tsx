@@ -1,0 +1,140 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as tauriApi from "../../../lib/tauri";
+import { useEditorStore } from "../../../stores/editorStore";
+import { useVaultStore } from "../../../stores/vaultStore";
+import { SettingsModal } from "../SettingsModal";
+
+describe("SettingsModal & GeneralSettings", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    useVaultStore.getState().resetStore?.();
+    useEditorStore.setState({
+      theme: "light",
+      tabsEnabled: false,
+      sidebarOpen: true,
+      rightDrawerOpen: false,
+      rightAiPanelOpen: false,
+      commandPaletteOpen: false,
+    });
+    useEditorStore.getState().clearToast();
+  });
+
+  it("test_navigation_tabs_switch_persists_setting_and_collapses_tabs_safely", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-gen",
+      app_data_dir: "D:/appdata/vh-gen",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const setGlobalSpy = vi
+      .spyOn(tauriApi, "setGlobalSetting")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "a.md",
+        content: "Alpha body",
+        hash: "h-a",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "b.md",
+        content: "Beta body",
+        hash: "h-b",
+        mtime_ms: 1000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "c.md",
+        content: "Gamma body",
+        hash: "h-c",
+        mtime_ms: 1000,
+      });
+
+    // Render SettingsModal on the new "general" tab
+    render(<SettingsModal open={true} initialTab="general" onClose={vi.fn()} />);
+
+    const generalTab = screen.getByRole("tab", { name: "General" });
+    expect(generalTab.getAttribute("aria-selected")).toBe("true");
+
+    const tabsSwitch = screen.getByRole("switch", { name: "Navigation Tabs" });
+    expect(tabsSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(useEditorStore.getState().tabsEnabled).toBe(false);
+
+    // 1. Toggle Navigation Tabs ON
+    await act(async () => {
+      fireEvent.click(tabsSwitch);
+    });
+
+    expect(setGlobalSpy).toHaveBeenCalledWith("ui.tabs_enabled", "true");
+    expect(useEditorStore.getState().tabsEnabled).toBe(true);
+    expect(tabsSwitch.getAttribute("aria-checked")).toBe("true");
+
+    // 2. Seed 3 open tabs: active A, clean B, conflicted C
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("a.md");
+      await useVaultStore.getState().openNoteTab("b.md");
+      await useVaultStore.getState().openNoteTab("c.md");
+    });
+
+    const [tabA, , tabC] = useVaultStore.getState().openTabs;
+    expect(useVaultStore.getState().openTabs).toHaveLength(3);
+
+    act(() => {
+      useVaultStore.setState({ activeTabId: tabA.id });
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === tabC.id
+            ? {
+                ...t,
+                isDirty: true,
+                content: "Gamma local edit",
+                conflict: {
+                  diskContent: "Gamma disk edit",
+                  diskHash: "h-c-disk",
+                  diskMtimeMs: 2000,
+                  detectedAt: 2000,
+                },
+              }
+            : t,
+        ),
+      }));
+    });
+
+    // 3. Toggle Navigation Tabs OFF -> collapses clean B, preserves active A + conflicted C, shows warning toast
+    await act(async () => {
+      fireEvent.click(tabsSwitch);
+    });
+
+    expect(setGlobalSpy).toHaveBeenCalledWith("ui.tabs_enabled", "false");
+    expect(useEditorStore.getState().tabsEnabled).toBe(false);
+    expect(tabsSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await waitFor(() => {
+      expect(
+        useVaultStore.getState().openTabs.map((t) => t.relPath),
+      ).toEqual(["a.md", "c.md"]);
+    });
+
+    expect(useEditorStore.getState().statusToast?.kind).toBe("warning");
+    expect(useEditorStore.getState().statusToast?.message).toBeTruthy();
+
+    // 4. Switch Appearance to Dark (and back to Light)
+    const darkBtn = screen.getByRole("button", { name: "Dark" });
+    await act(async () => {
+      fireEvent.click(darkBtn);
+    });
+    expect(useEditorStore.getState().theme).toBe("dark");
+    expect(setGlobalSpy).toHaveBeenCalledWith("ui.theme", "dark");
+
+    const lightBtn = screen.getByRole("button", { name: "Light" });
+    await act(async () => {
+      fireEvent.click(lightBtn);
+    });
+    expect(useEditorStore.getState().theme).toBe("light");
+    expect(setGlobalSpy).toHaveBeenCalledWith("ui.theme", "light");
+  });
+});

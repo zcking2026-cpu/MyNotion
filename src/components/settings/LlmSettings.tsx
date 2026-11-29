@@ -307,7 +307,7 @@ export function LlmSettings() {
                 aria-label="Active LLM provider"
                 value={activeProviderId ?? ""}
                 onChange={(e) => void setActiveProviderId(e.target.value)}
-                className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1 text-xs focus:border-blue-500 focus:outline-none"
+                className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1 text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               >
                 {providers.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -322,7 +322,7 @@ export function LlmSettings() {
             <button
               type="button"
               onClick={openNewForm}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] hover:opacity-90"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>Add Provider</span>
@@ -334,9 +334,9 @@ export function LlmSettings() {
       {displayError && (
         <div
           role="alert"
-          className="flex items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-100"
+          className="flex items-center gap-2 rounded-xl border border-red-500/20 bg-red-500/8 px-3 py-2 text-xs text-red-700 dark:text-red-300"
         >
-          <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
+          <AlertCircle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
           <span>{displayError}</span>
         </div>
       )}
@@ -361,8 +361,8 @@ export function LlmSettings() {
                   data-provider-id={provider.id}
                   className={`rounded-xl border p-3.5 transition-colors ${
                     isActive
-                      ? "border-blue-500/50 bg-blue-500/5"
-                      : "border-[var(--mn-border)] bg-[var(--mn-bg)]"
+                      ? "border-[var(--mn-accent)]/40 bg-[var(--mn-accent-soft)]/50"
+                      : "border-[var(--mn-border)] bg-[var(--mn-elevated)]/40"
                   }`}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
@@ -372,21 +372,21 @@ export function LlmSettings() {
                         <span className="text-xs font-semibold">
                           {provider.name}
                         </span>
-                        <span className="rounded bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
+                        <span className="rounded-md bg-[var(--mn-hover)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-muted)]">
                           {provider.kind === "anthropic"
                             ? "Anthropic"
                             : "OpenAI Compatible"}
                         </span>
                         {provider.is_default && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                          <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
                             <Star className="h-2.5 w-2.5 fill-current" />
                             <span>Default</span>
                           </span>
                         )}
                         <span
-                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
                             provider.has_api_key
-                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
                               : "bg-[var(--mn-hover)] text-[var(--mn-muted)]"
                           }`}
                         >
@@ -418,7 +418,7 @@ export function LlmSettings() {
                         type="button"
                         disabled={isTesting}
                         onClick={() => void testProviderConnection(provider.id)}
-                        className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--mn-hover)] disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
                       >
                         {isTesting ? (
                           <Loader2 className="h-3 w-3 animate-spin" />
@@ -434,7 +434,7 @@ export function LlmSettings() {
                         <button
                           type="button"
                           onClick={() => void setDefaultProvider(provider.id)}
-                          className="inline-flex items-center gap-1 rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] hover:bg-[var(--mn-hover)]"
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] transition-colors hover:bg-[var(--mn-hover)]"
                         >
                           <Check className="h-3 w-3" />
                           <span>Set Default</span>
@@ -445,7 +445,7 @@ export function LlmSettings() {
                         type="button"
                         aria-label={`Edit ${provider.name}`}
                         onClick={() => openEditForm(provider)}
-                        className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                        className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
                       >
                         <Pencil className="h-3 w-3" />
                       </button>
@@ -465,7 +465,7 @@ export function LlmSettings() {
                             })
                             .catch(() => {});
                         }}
-                        className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-[var(--mn-muted)] hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                        className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] p-1.5 text-[var(--mn-muted)] transition-colors hover:border-red-500/30 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
@@ -505,7 +505,7 @@ export function LlmSettings() {
       {showForm && (
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className="space-y-4 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-bg)] p-4"
+          className="space-y-4 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-elevated)]/50 p-4"
         >
           <div className="flex items-center justify-between">
             <h4 className="text-xs font-semibold">
@@ -515,7 +515,7 @@ export function LlmSettings() {
               <button
                 type="button"
                 onClick={() => closeForm(false)}
-                className="text-xs text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
+                className="text-xs text-[var(--mn-muted)] transition-colors hover:text-[var(--mn-text)]"
               >
                 Cancel
               </button>
@@ -533,7 +533,7 @@ export function LlmSettings() {
                     key={preset.id}
                     type="button"
                     onClick={() => applyPreset(preset)}
-                    className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] hover:bg-[var(--mn-hover)]"
+                    className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] transition-colors hover:border-[var(--mn-border-strong)] hover:bg-[var(--mn-hover)]"
                   >
                     {preset.label}
                   </button>
@@ -553,7 +553,7 @@ export function LlmSettings() {
                 }
                 placeholder="e.g. DeepSeek Chat"
                 required
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               />
             </label>
 
@@ -565,7 +565,7 @@ export function LlmSettings() {
                   const nextKind = e.target.value as LlmProviderKind;
                   setForm((prev) => ({ ...prev, kind: nextKind }));
                 }}
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               >
                 <option value="openai_compatible">OpenAI Compatible</option>
                 <option value="anthropic">Anthropic Messages</option>
@@ -582,7 +582,7 @@ export function LlmSettings() {
                 }
                 placeholder="https://api.openai.com/v1"
                 required
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               />
             </label>
 
@@ -596,7 +596,7 @@ export function LlmSettings() {
                 }
                 placeholder="gpt-4o"
                 required
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               />
             </label>
 
@@ -618,7 +618,7 @@ export function LlmSettings() {
                         ? "Optional for local Ollama / LM Studio"
                         : "sk-ant-..."
                   }
-                  className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                  className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 font-mono text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none disabled:opacity-50"
                 />
               </label>
               {form.hasExistingKey && (
@@ -633,6 +633,7 @@ export function LlmSettings() {
                         apiKey: e.target.checked ? "" : prev.apiKey,
                       }))
                     }
+                    className="accent-[var(--mn-accent)]"
                   />
                   <span>Clear stored API key</span>
                 </label>
@@ -650,7 +651,7 @@ export function LlmSettings() {
                   setForm((prev) => ({ ...prev, contextWindow: e.target.value }))
                 }
                 placeholder="128000"
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               />
             </label>
 
@@ -666,7 +667,7 @@ export function LlmSettings() {
                   setForm((prev) => ({ ...prev, temperature: e.target.value }))
                 }
                 placeholder="0.3"
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs transition-colors focus:border-[var(--mn-accent)] focus:ring-2 focus:ring-[var(--mn-accent)]/15 focus:outline-none"
               />
             </label>
           </div>
@@ -679,6 +680,7 @@ export function LlmSettings() {
                 onChange={(e) =>
                   setForm((prev) => ({ ...prev, isDefault: e.target.checked }))
                 }
+                className="accent-[var(--mn-accent)]"
               />
               <span>Set as default provider</span>
             </label>
@@ -688,7 +690,7 @@ export function LlmSettings() {
                 <button
                   type="button"
                   onClick={() => closeForm(false)}
-                  className="rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs hover:bg-[var(--mn-hover)]"
+                  className="rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs transition-colors hover:bg-[var(--mn-hover)]"
                 >
                   Cancel
                 </button>
@@ -696,7 +698,7 @@ export function LlmSettings() {
               <button
                 type="submit"
                 disabled={isSavingProvider}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] hover:opacity-90 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
               >
                 {isSavingProvider && (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />

@@ -1,11 +1,22 @@
 import { Link2, ListTree, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { parseFrontmatter } from "../../lib/markdown";
 import { type BacklinkHit, getBacklinks } from "../../lib/tauri";
 import {
   scrollToEditorHeading,
   useEditorStore,
 } from "../../stores/editorStore";
 import { useVaultStore } from "../../stores/vaultStore";
+
+function computeBodyStats(rawContent: string): { words: number; chars: number } {
+  const { body } = parseFrontmatter(rawContent);
+  const trimmed = body.trim();
+  if (!trimmed) {
+    return { words: 0, chars: 0 };
+  }
+  const words = trimmed.split(/\s+/).filter(Boolean).length;
+  return { words, chars: trimmed.length };
+}
 
 export function OutlineBacklinksDrawer() {
   const openTabs = useVaultStore((s) => s.openTabs);
@@ -30,6 +41,12 @@ export function OutlineBacklinksDrawer() {
 
   const relPath = activeTab?.relPath ?? null;
   const lastSavedAt = activeTab?.lastSavedAt ?? null;
+  const activeContent = activeTab?.content ?? "";
+
+  const stats = useMemo(
+    () => computeBodyStats(activeContent),
+    [activeContent],
+  );
 
   useEffect(() => {
     if (!rightDrawerOpen || !relPath) {
@@ -67,32 +84,35 @@ export function OutlineBacklinksDrawer() {
   return (
     <aside
       aria-label="Outline and Backlinks"
-      className="flex w-72 shrink-0 flex-col border-l border-[var(--mn-border)] bg-[var(--mn-surface)] text-xs text-[var(--mn-text)]"
+      className="flex w-72 shrink-0 flex-col border-l border-[var(--mn-border)] bg-[var(--mn-sidebar)] text-xs text-[var(--mn-text)]"
     >
-      <div className="flex h-10 items-center justify-between border-b border-[var(--mn-border)] px-2">
-        <div className="flex items-center gap-1">
+      {/* Segmented Switcher & Close */}
+      <div className="flex h-10 items-center justify-between border-b border-[var(--mn-border)] px-2.5">
+        <div className="inline-flex items-center rounded-lg border border-[var(--mn-border)] bg-[var(--mn-elevated)]/70 p-0.5">
           <button
             type="button"
+            aria-pressed={rightDrawerTab === "outline"}
             onClick={() => setRightDrawerTab("outline")}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 ${
               rightDrawerTab === "outline"
-                ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
+                ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)]"
                 : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
             }`}
           >
-            <ListTree className="h-3.5 w-3.5" />
+            <ListTree className="h-3 w-3" strokeWidth={1.6} />
             <span>Outline</span>
           </button>
           <button
             type="button"
+            aria-pressed={rightDrawerTab === "backlinks"}
             onClick={() => setRightDrawerTab("backlinks")}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 ${
               rightDrawerTab === "backlinks"
-                ? "bg-[var(--mn-hover)] text-[var(--mn-text)]"
+                ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)]"
                 : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
             }`}
           >
-            <Link2 className="h-3.5 w-3.5" />
+            <Link2 className="h-3 w-3" strokeWidth={1.6} />
             <span>Backlinks ({backlinks.length})</span>
           </button>
         </div>
@@ -101,11 +121,27 @@ export function OutlineBacklinksDrawer() {
           type="button"
           aria-label="Close drawer"
           onClick={() => setRightDrawerOpen(false)}
-          className="rounded p-1 text-[var(--mn-muted)] hover:bg-[var(--mn-hover)]"
+          className="rounded-md p-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="h-3.5 w-3.5" strokeWidth={1.6} />
         </button>
       </div>
+
+      {/* Quiet Note Header & Word/Char Stats */}
+      {activeTab && (
+        <div
+          data-testid="outline-note-stats"
+          className="flex items-center justify-between border-b border-[var(--mn-border)] px-3 py-1.5 text-[11px] text-[var(--mn-muted)]"
+        >
+          <span className="truncate font-medium text-[var(--mn-text-secondary)]">
+            {activeTab.title || "Untitled"}
+          </span>
+          <span className="ml-2 shrink-0 tabular-nums">
+            {stats.words} {stats.words === 1 ? "word" : "words"} · {stats.chars}{" "}
+            chars
+          </span>
+        </div>
+      )}
 
       <div className="flex-1 overflow-y-auto p-3">
         {!activeTab ? (
@@ -114,32 +150,40 @@ export function OutlineBacklinksDrawer() {
           </p>
         ) : rightDrawerTab === "outline" ? (
           headings.length === 0 ? (
-            <p className="py-6 text-center text-[var(--mn-muted)]">
-              No headings yet. Add # H1–H3 headings to generate a table of contents.
+            <p className="py-6 text-center leading-relaxed text-[var(--mn-muted)]">
+              No headings yet. Add # H1–H3 headings to generate a table of
+              contents.
             </p>
           ) : (
             <nav aria-label="Document Outline" className="space-y-0.5">
-              {headings.map((h) => (
-                <button
-                  key={`${h.id}-${h.pos}`}
-                  type="button"
-                  onClick={() => scrollToEditorHeading(activeTab.id, h, focusedPane)}
-                  style={{ paddingLeft: `${(h.level - 1) * 12 + 8}px` }}
-                  className="flex w-full items-center gap-1.5 rounded-md py-1.5 pr-2 text-left text-[var(--mn-text)] hover:bg-[var(--mn-hover)]"
-                >
-                  <span className="shrink-0 text-[10px] font-mono text-[var(--mn-muted)]">
-                    H{h.level}
-                  </span>
-                  <span className="truncate">
-                    {h.text || "Untitled heading"}
-                  </span>
-                  {h.collapsed && (
-                    <span className="ml-auto text-[10px] text-[var(--mn-muted)]">
-                      folded
+              {headings.map((h) => {
+                const levelTone =
+                  h.level === 1
+                    ? "font-medium text-[var(--mn-text)]"
+                    : h.level === 2
+                      ? "text-[var(--mn-text-secondary)]"
+                      : "text-[var(--mn-muted)]";
+                return (
+                  <button
+                    key={`${h.id}-${h.pos}`}
+                    type="button"
+                    onClick={() =>
+                      scrollToEditorHeading(activeTab.id, h, focusedPane)
+                    }
+                    style={{ paddingLeft: `${(h.level - 1) * 12 + 8}px` }}
+                    className={`flex w-full items-center gap-1.5 rounded-[7px] py-1.5 pr-2 text-left text-[12.5px] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] ${levelTone}`}
+                  >
+                    <span className="truncate">
+                      {h.text || "Untitled heading"}
                     </span>
-                  )}
-                </button>
-              ))}
+                    {h.collapsed && (
+                      <span className="ml-auto shrink-0 text-[10px] text-[var(--mn-muted)]">
+                        folded
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </nav>
           )
         ) : loadingBacklinks ? (
@@ -147,7 +191,7 @@ export function OutlineBacklinksDrawer() {
             Loading backlinks...
           </p>
         ) : backlinks.length === 0 ? (
-          <p className="py-6 text-center text-[var(--mn-muted)]">
+          <p className="py-6 text-center leading-relaxed text-[var(--mn-muted)]">
             No incoming [[wikilinks]] point to this page yet.
           </p>
         ) : (
@@ -157,21 +201,21 @@ export function OutlineBacklinksDrawer() {
                 <button
                   type="button"
                   onClick={() => void openNoteTab(hit.source_rel_path)}
-                  className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] p-2.5 text-left transition-colors hover:bg-[var(--mn-hover)]"
+                  className="w-full rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] p-2.5 text-left transition-colors hover:border-[var(--mn-border-strong)] hover:bg-[var(--mn-hover)]"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate font-medium text-[var(--mn-text)]">
                       {hit.source_title}
                     </span>
-                    <span className="shrink-0 text-[10px] text-[var(--mn-muted)]">
+                    <span className="shrink-0 font-mono text-[10px] text-[var(--mn-muted)]">
                       L{hit.line}
                     </span>
                   </div>
-                  <div className="mt-0.5 truncate text-[10px] text-[var(--mn-muted)]">
+                  <div className="mt-0.5 truncate text-[10.5px] text-[var(--mn-muted)]">
                     {hit.source_rel_path}
                   </div>
                   {hit.snippet && (
-                    <p className="mt-1.5 line-clamp-2 text-[11px] text-[var(--mn-muted)]">
+                    <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-[var(--mn-text-secondary)]">
                       {hit.snippet}
                     </p>
                   )}
