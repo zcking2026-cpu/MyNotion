@@ -2650,4 +2650,104 @@ describe("NotionEditor", () => {
       window.matchMedia = originalMatchMedia;
     }
   });
+
+  it("test_ai_diff_note_switch_invalidated_nonce_and_phrasing_dom", async () => {
+    const onAiDiffInvalidated = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { container, rerender } = render(
+      <NotionEditor
+        tabId="tab-a"
+        notePath="notes/a.md"
+        initialRaw={"Keep **formatted** phrase here.\n"}
+        onContentChange={vi.fn()}
+        onAiDiffInvalidated={onAiDiffInvalidated}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // Multi-line slice diff anchored inside paragraph must only nest phrasing tags inside <span>
+    const sliceTarget = resolveEditTargetRange(
+      editorInstance!,
+      { selectionText: "", range: { from: 6, to: 15 }, mode: "selection" },
+      "selection",
+    );
+    const sliceDiff = computeInNoteDiffHunks(
+      editorInstance!,
+      sliceTarget,
+      "## Nested Preview\nLine one\n```\ncode()\n```",
+    );
+
+    await act(async () => {
+      setAiDiffDecorations(editorInstance!, sliceDiff.hunks);
+    });
+    expect(container.querySelector(".mn-ai-diff-add-block")).not.toBeNull();
+    expect(container.querySelector("span div, span pre")).toBeNull();
+
+    // (a) Manual edit invalidates diff -> invalidatedNonce becomes 1 and fires callback once
+    await act(async () => {
+      editorInstance!.chain().focus("end").insertContent(" manual").run();
+    });
+    expect(onAiDiffInvalidated).toHaveBeenCalledTimes(1);
+    onAiDiffInvalidated.mockClear();
+
+    // Switching to Note B when NO diff is active must NOT fire onAiDiffInvalidated on nonce reset (1 -> 0)
+    rerender(
+      <NotionEditor
+        tabId="tab-b"
+        notePath="notes/b.md"
+        initialRaw={"Second note body text.\n"}
+        onContentChange={vi.fn()}
+        onAiDiffInvalidated={onAiDiffInvalidated}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance!.getText()).toContain("Second note body text.");
+    });
+    expect(onAiDiffInvalidated).not.toHaveBeenCalled();
+
+    // (b) Switching to Note C while a diff IS active clears decorations and notifies once
+    const targetB = resolveEditTargetRange(
+      editorInstance!,
+      { selectionText: "Second note body text.", range: { from: 1, to: 23 }, mode: "selection" },
+      "selection",
+    );
+    const diffB = computeInNoteDiffHunks(
+      editorInstance!,
+      targetB,
+      "Updated second note body text.",
+    );
+    await act(async () => {
+      setAiDiffDecorations(editorInstance!, diffB.hunks);
+    });
+    expect(container.querySelectorAll(".mn-ai-diff-add").length).toBeGreaterThan(0);
+
+    rerender(
+      <NotionEditor
+        tabId="tab-c"
+        notePath="notes/c.md"
+        initialRaw={"Third note body.\n"}
+        onContentChange={vi.fn()}
+        onAiDiffInvalidated={onAiDiffInvalidated}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance!.getText()).toContain("Third note body.");
+    });
+    expect(onAiDiffInvalidated).toHaveBeenCalledTimes(1);
+    expect(container.querySelectorAll(".mn-ai-diff-del").length).toBe(0);
+    expect(container.querySelectorAll(".mn-ai-diff-add").length).toBe(0);
+  });
 });

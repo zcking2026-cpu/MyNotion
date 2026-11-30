@@ -186,27 +186,38 @@ export function formatIndexedBlocksForDiscuss(
     return compactedStr;
   }
 
-  // Pass 3: Tight budget fallback preserving headings and focus block first.
-  const priorityLines: string[] = [];
-  let runningLen = 0;
+  // Pass 3: Tight budget fallback reserving focus block first, then filling headings in doc order.
+  const focusBlock = blocks[focusArrayIdx];
+  const focusMaxText = Math.max(40, Math.min(400, maxChars - 32));
+  let focusEntry = formatBlockEntry(focusBlock, focusMaxText);
+  if (focusEntry.length > maxChars) {
+    focusEntry = clampLinesToMaxChars([focusEntry], maxChars);
+  }
+
+  const selected: Array<{ idx: number; line: string }> = [
+    { idx: focusArrayIdx, line: focusEntry },
+  ];
+  let remainingBudget = Math.max(0, maxChars - focusEntry.length);
+
   for (let idx = 0; idx < blocks.length; idx += 1) {
-    const block = blocks[idx];
-    if (block.nodeType !== "heading" && idx !== focusArrayIdx) {
+    if (idx === focusArrayIdx) {
       continue;
     }
-    const entry = formatBlockEntry(
-      block,
-      idx === focusArrayIdx ? 400 : 100,
-    );
-    const needed = entry.length + (priorityLines.length > 0 ? 1 : 0);
-    if (runningLen + needed <= maxChars) {
-      priorityLines.push(entry);
-      runningLen += needed;
+    const block = blocks[idx];
+    if (block.nodeType !== "heading") {
+      continue;
+    }
+    const entry = formatBlockEntry(block, 100);
+    const needed = entry.length + 1;
+    if (needed <= remainingBudget) {
+      selected.push({ idx, line: entry });
+      remainingBudget -= needed;
     }
   }
 
-  if (priorityLines.length > 0) {
-    return priorityLines.join("\n");
+  selected.sort((a, b) => a.idx - b.idx);
+  if (selected.length > 0) {
+    return selected.map((item) => item.line).join("\n");
   }
   return clampLinesToMaxChars(compacted, maxChars);
 }
@@ -226,24 +237,23 @@ function pushTextSegment(
   }
 }
 
-export function parseDiscussAnchors(
-  text: string,
+function scanPlainTextAnchors(
+  plainText: string,
   knownBlockIds: ReadonlySet<string>,
-): ParsedDiscussSegment[] {
-  if (!text) {
-    return [];
+  segments: ParsedDiscussSegment[],
+): void {
+  if (!plainText) {
+    return;
   }
-
-  const segments: ParsedDiscussSegment[] = [];
   const tokenRegex = /\[\[#([Pp]\d+)(?:\|([^\]]*))?\]\]|\[(P\d+)\](?!\()/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
-  while ((match = tokenRegex.exec(text)) !== null) {
+  while ((match = tokenRegex.exec(plainText)) !== null) {
     const matchStart = match.index;
     const matchEnd = matchStart + match[0].length;
     if (matchStart > lastIndex) {
-      pushTextSegment(segments, text.slice(lastIndex, matchStart));
+      pushTextSegment(segments, plainText.slice(lastIndex, matchStart));
     }
 
     const rawId = (match[1] ?? match[3] ?? "").toUpperCase();
@@ -271,8 +281,158 @@ export function parseDiscussAnchors(
     lastIndex = matchEnd;
   }
 
-  if (lastIndex < text.length) {
-    pushTextSegment(segments, text.slice(lastIndex));
+  if (lastIndex < plainText.length) {
+    pushTextSegment(segments, plainText.slice(lastIndex));
+  }
+}
+
+function isEscapedIndex(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function findMatchingInlineCodeEnd(
+  text: string,
+  openEnd: number,
+  tickCount: number,
+): number {
+  let pos = openEnd;
+  while (pos < text.length) {
+    if (text[pos] === "\n" && text[pos + 1] === "\n") {
+      return -1;
+    }
+    if (text[pos] === "`") {
+      let runEnd = pos + 1;
+      while (runEnd < text.length && text[runEnd] === "`") {
+        runEnd += 1;
+      }
+      if (runEnd - pos === tickCount) {
+        return runEnd;
+      }
+      pos = runEnd;
+      continue;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function matchFenceLineOpen(
+  text: string,
+  lineStart: number,
+): { char: "`" | "~"; len: number } | null {
+  let lineEnd = text.indexOf("\n", lineStart);
+  if (lineEnd === -1) {
+    lineEnd = text.length;
+  }
+  const line = text.slice(lineStart, lineEnd).replace(/\r$/, "");
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if (!m) {
+    return null;
+  }
+  const fence = m[1];
+  const char = fence[0] as "`" | "~";
+  if (char === "`" && m[2].includes("`")) {
+    return null;
+  }
+  return { char, len: fence.length };
+}
+
+function findFenceCloseEnd(
+  text: string,
+  afterOpenLineStart: number,
+  char: "`" | "~",
+  minLen: number,
+): number {
+  let pos = afterOpenLineStart;
+  while (pos < text.length) {
+    let lineEnd = text.indexOf("\n", pos);
+    const hasNewline = lineEnd !== -1;
+    if (!hasNewline) {
+      lineEnd = text.length;
+    }
+    const line = text.slice(pos, lineEnd).replace(/\r$/, "");
+    const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+    if (
+      closeMatch &&
+      closeMatch[1][0] === char &&
+      closeMatch[1].length >= minLen
+    ) {
+      return hasNewline ? lineEnd + 1 : lineEnd;
+    }
+    pos = hasNewline ? lineEnd + 1 : text.length;
+  }
+  return text.length;
+}
+
+export function parseDiscussAnchors(
+  text: string,
+  knownBlockIds: ReadonlySet<string>,
+): ParsedDiscussSegment[] {
+  if (!text) {
+    return [];
+  }
+
+  const segments: ParsedDiscussSegment[] = [];
+  let plainStart = 0;
+  let pos = 0;
+
+  while (pos < text.length) {
+    const atLineStart = pos === 0 || text[pos - 1] === "\n";
+    if (atLineStart) {
+      const fence = matchFenceLineOpen(text, pos);
+      if (fence) {
+        if (pos > plainStart) {
+          scanPlainTextAnchors(
+            text.slice(plainStart, pos),
+            knownBlockIds,
+            segments,
+          );
+        }
+        const firstNewline = text.indexOf("\n", pos);
+        const closeEnd =
+          firstNewline === -1
+            ? text.length
+            : findFenceCloseEnd(text, firstNewline + 1, fence.char, fence.len);
+        pushTextSegment(segments, text.slice(pos, closeEnd));
+        pos = closeEnd;
+        plainStart = closeEnd;
+        continue;
+      }
+    }
+
+    if (text[pos] === "`" && !isEscapedIndex(text, pos)) {
+      let runEnd = pos + 1;
+      while (runEnd < text.length && text[runEnd] === "`") {
+        runEnd += 1;
+      }
+      const tickCount = runEnd - pos;
+      const codeCloseEnd = findMatchingInlineCodeEnd(text, runEnd, tickCount);
+      if (codeCloseEnd !== -1) {
+        if (pos > plainStart) {
+          scanPlainTextAnchors(
+            text.slice(plainStart, pos),
+            knownBlockIds,
+            segments,
+          );
+        }
+        pushTextSegment(segments, text.slice(pos, codeCloseEnd));
+        pos = codeCloseEnd;
+        plainStart = codeCloseEnd;
+        continue;
+      }
+      pos = runEnd;
+      continue;
+    }
+
+    pos += 1;
+  }
+
+  if (plainStart < text.length) {
+    scanPlainTextAnchors(text.slice(plainStart), knownBlockIds, segments);
   }
 
   return segments;

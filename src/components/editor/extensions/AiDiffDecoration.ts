@@ -52,6 +52,7 @@ function appendFormattedPreviewLines(
   container: HTMLElement,
   insertedText: string,
   inlineOnly: boolean,
+  useBlockTags: boolean,
 ): void {
   if (inlineOnly) {
     const span = document.createElement("span");
@@ -69,10 +70,12 @@ function appendFormattedPreviewLines(
     if (codeBuffer.length === 0) {
       return;
     }
-    const pre = document.createElement("pre");
-    pre.className = "mn-ai-diff-preview-code";
-    pre.textContent = codeBuffer.join("\n");
-    container.appendChild(pre);
+    const codeEl = document.createElement(useBlockTags ? "pre" : "code");
+    codeEl.className = useBlockTags
+      ? "mn-ai-diff-preview-code"
+      : "mn-ai-diff-preview-code mn-ai-diff-preview-phrasing";
+    codeEl.textContent = codeBuffer.join("\n");
+    container.appendChild(codeEl);
     codeBuffer = [];
   };
 
@@ -98,15 +101,19 @@ function appendFormattedPreviewLines(
 
     const headingMatch = line.match(/^\s*(#{1,6})\s+(.*)$/);
     if (headingMatch) {
-      const headingEl = document.createElement("div");
-      headingEl.className = "mn-ai-diff-preview-heading";
+      const headingEl = document.createElement(useBlockTags ? "div" : "span");
+      headingEl.className = useBlockTags
+        ? "mn-ai-diff-preview-heading"
+        : "mn-ai-diff-preview-heading mn-ai-diff-preview-phrasing";
       headingEl.textContent = headingMatch[2];
       container.appendChild(headingEl);
       continue;
     }
 
-    const lineEl = document.createElement("div");
-    lineEl.className = "mn-ai-diff-preview-line";
+    const lineEl = document.createElement(useBlockTags ? "div" : "span");
+    lineEl.className = useBlockTags
+      ? "mn-ai-diff-preview-line"
+      : "mn-ai-diff-preview-line mn-ai-diff-preview-phrasing";
     lineEl.textContent = line;
     container.appendChild(lineEl);
   }
@@ -116,8 +123,10 @@ function appendFormattedPreviewLines(
   }
 
   if (container.childElementCount === 0) {
-    const fallback = document.createElement("div");
-    fallback.className = "mn-ai-diff-preview-line";
+    const fallback = document.createElement(useBlockTags ? "div" : "span");
+    fallback.className = useBlockTags
+      ? "mn-ai-diff-preview-line"
+      : "mn-ai-diff-preview-line mn-ai-diff-preview-phrasing";
     fallback.textContent = insertedText;
     container.appendChild(fallback);
   }
@@ -142,15 +151,15 @@ function createHunkWidgetElement(
     root.className = "mn-ai-diff-action-pill";
   } else if (hunk.kind === "inline") {
     root.className = "mn-ai-diff-add";
-    appendFormattedPreviewLines(root, hunk.insertedText, true);
+    appendFormattedPreviewLines(root, hunk.insertedText, true, useDiv);
   } else if (isBlockLevel) {
     root.className = isDepthZero
       ? "mn-ai-diff-add-block"
       : "mn-ai-diff-add mn-ai-diff-add-block";
-    appendFormattedPreviewLines(root, hunk.insertedText, false);
+    appendFormattedPreviewLines(root, hunk.insertedText, false, useDiv);
   } else {
     root.className = "mn-ai-diff-add";
-    appendFormattedPreviewLines(root, hunk.insertedText, true);
+    appendFormattedPreviewLines(root, hunk.insertedText, true, useDiv);
   }
 
   if (showActions) {
@@ -314,7 +323,7 @@ function buildAiDiffDecorations(
   widgetRenderGeneration += 1;
   const renderGen = widgetRenderGeneration;
   const hasHandlers = Boolean(handlers.onAcceptHunk || handlers.onRejectHunk);
-  const showActions = hasHandlers || activeHunks.length >= 2;
+  const showActions = hasHandlers;
   const docSize = doc.content.size;
   const decorations: Decoration[] = [];
 
@@ -484,7 +493,7 @@ export const AiDiffDecoration = Extension.create<AiDiffDecorationOptions>({
               if (
                 prev &&
                 next &&
-                next.invalidatedNonce !== prev.invalidatedNonce
+                next.invalidatedNonce > prev.invalidatedNonce
               ) {
                 options.onAiDiffInvalidated?.();
               }

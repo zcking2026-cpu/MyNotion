@@ -950,6 +950,10 @@
   white-space: pre-wrap;
 }
 
+.mn-ai-diff-preview-phrasing {
+  display: block;
+}
+
 .mn-ai-diff-preview-code {
   margin: 0.3rem 0;
   padding: 0.45rem 0.65rem;
@@ -958,6 +962,10 @@
   border: 1px solid var(--mn-border);
   font-size: 0.85em;
   overflow-x: auto;
+}
+
+.mn-ai-diff-preview-code.mn-ai-diff-preview-phrasing {
+  white-space: pre;
 }
 
 .mn-ai-diff-action-pill {

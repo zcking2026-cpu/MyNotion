@@ -24,6 +24,8 @@ import { InlineAiPopover } from "../ai/InlineAiPopover";
 import { BubbleMenuBar } from "./BubbleMenuBar";
 import { DragHandleMenu } from "./DragHandleMenu";
 import {
+  aiDiffDecorationPluginKey,
+  clearAiDiffDecorations,
   clearEditorBlockAnchor,
   createNotionExtensions,
   HEADING_FOLD_PLUGIN_KEY,
@@ -497,6 +499,11 @@ export function NotionEditor({
       const nextDoc = editor.schema.nodeFromJSON(parsed.doc);
       if (noteSwitched) {
         clearEditorBlockAnchor(editor);
+        const activeDiffState = aiDiffDecorationPluginKey.getState(editor.state);
+        if (activeDiffState && activeDiffState.hunks.length > 0) {
+          clearAiDiffDecorations(editor);
+          onAiDiffInvalidatedRef.current?.();
+        }
         // Fresh EditorState resets prosemirror-history and heading fold state atomically.
         const freshState = EditorState.create({
           schema: editor.state.schema,

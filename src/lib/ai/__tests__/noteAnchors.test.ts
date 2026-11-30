@@ -180,4 +180,66 @@ describe("noteAnchors engine", () => {
     expect(formatted).toContain(`[${focusBlock.id}]`);
     expect(formatted).toContain(`Paragraph ${focusBlock.index - 2}`);
   });
+
+  it("skips inline code spans and fenced code blocks in parseDiscussAnchors while preserving real anchors", () => {
+    const known = new Set(["P1", "P2", "P3"]);
+    const reply = [
+      "Check `items[P1]` and ``nested ` [[#P2|test]] `` before [[#P1|Real Link]].",
+      "",
+      "```ts",
+      'const arr = items[P1];',
+      "// [[#P2|test]]",
+      "```",
+      "",
+      "~~~md",
+      "[P3] inside tilde fence",
+      "~~~",
+      "",
+      "Finally review [P3].",
+    ].join("\n");
+
+    const segments = parseDiscussAnchors(reply, known);
+    const anchors = segments.filter((s) => s.type === "anchor");
+
+    expect(anchors).toEqual([
+      { type: "anchor", blockId: "P1", label: "P1 · Real Link" },
+      { type: "anchor", blockId: "P3", label: "P3" },
+    ]);
+
+    const plainText = segments
+      .filter((s) => s.type === "text")
+      .map((s) => s.text)
+      .join("");
+    expect(plainText).toContain("`items[P1]`");
+    expect(plainText).toContain("[[#P2|test]]");
+    expect(plainText).toContain("[P3] inside tilde fence");
+  });
+
+  it("reserves Pass 3 budget for a late focusBlockId when a huge note has many headings", () => {
+    const blocks = Array.from({ length: 60 }, (_, idx) => {
+      const n = idx + 1;
+      const isHeading = idx < 50;
+      return {
+        id: `P${n}`,
+        index: n,
+        from: idx * 10,
+        to: idx * 10 + 9,
+        nodeType: isHeading ? "heading" : "paragraph",
+        text: isHeading
+          ? `Heading number ${n} with a moderately long title for budget stress testing`
+          : `Late focused paragraph ${n} containing critical analysis details`,
+        snippet: `Block ${n}`,
+      };
+    });
+
+    const lateFocus = blocks[57]; // P58
+    const formatted = formatIndexedBlocksForDiscuss(blocks, {
+      focusBlockId: lateFocus.id,
+      maxChars: 500,
+    });
+
+    expect(formatted.length).toBeLessThanOrEqual(500);
+    expect(formatted).toContain(`[${lateFocus.id}]`);
+    expect(formatted).toContain("Late focused paragraph 58");
+  });
 });
