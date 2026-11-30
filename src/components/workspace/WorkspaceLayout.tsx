@@ -14,7 +14,6 @@ import type { AppToolHost } from "../../lib/ai/appTools";
 import { applyInNoteDiffHunksToEditor } from "../../lib/ai/inNoteDiff";
 import { resolveAnchorBlockPos } from "../../lib/ai/noteAnchors";
 import type {
-  InNoteAiMode,
   InNoteChatMessage,
   McpPromptItem,
   McpResourceItem,
@@ -109,7 +108,6 @@ interface InlineAiSession {
   noteContext: string;
   trigger: InlineAiTrigger;
   anchorRect: { left: number; top: number; bottom: number } | null;
-  initialMode: InNoteAiMode;
   restoredChatId?: string | null;
   restoredMessages?: InNoteChatMessage[] | null;
 }
@@ -356,7 +354,6 @@ export function WorkspaceLayout({
           noteContext,
           trigger,
           anchorRect,
-          initialMode: "edit",
           restoredChatId: null,
           restoredMessages: null,
         };
@@ -909,7 +906,6 @@ export function WorkspaceLayout({
       noteContext,
       trigger,
       anchorRect,
-      initialMode: "discuss",
       restoredChatId: saved.chatId,
       restoredMessages: saved.messages,
     });
@@ -1620,7 +1616,6 @@ export function WorkspaceLayout({
           notePath={inlineAiSession.notePath}
           noteContext={inlineAiSession.noteContext}
           anchorRect={inlineAiSession.anchorRect}
-          initialMode={inlineAiSession.initialMode}
           restoredChatId={inlineAiSession.restoredChatId}
           restoredMessages={inlineAiSession.restoredMessages}
           diffInvalidatedNonce={diffInvalidatedNonce}

@@ -1412,8 +1412,14 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       .mockResolvedValue(null);
     vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
       queueMicrotask(() => {
-        onEvent({ type: "text_delta", text: "AI output" });
-        onEvent({ type: "done", stop_reason: "stop" });
+        onEvent({ type: "tool_call_start", id: "tc-ws-1", name: "propose_note_edit" });
+        onEvent({
+          type: "tool_call_args_delta",
+          id: "tc-ws-1",
+          args_delta: JSON.stringify({ scope: "cursor", replacement_markdown: "AI output" }),
+        });
+        onEvent({ type: "tool_call_end", id: "tc-ws-1" });
+        onEvent({ type: "done", stop_reason: "tool_calls" });
       });
       return "ws-preai-stream";
     });
@@ -1574,7 +1580,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     ).toBeTruthy();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^续写下文$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^扩写润色$/i }));
     });
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
@@ -1666,8 +1672,14 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
 
     vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
       queueMicrotask(() => {
-        onEvent({ type: "text_delta", text: "Updated AI text" });
-        onEvent({ type: "done", stop_reason: "stop" });
+        onEvent({ type: "tool_call_start", id: "tc-ws-2", name: "propose_note_edit" });
+        onEvent({
+          type: "tool_call_args_delta",
+          id: "tc-ws-2",
+          args_delta: JSON.stringify({ scope: "paragraph", replacement_markdown: "Updated AI text" }),
+        });
+        onEvent({ type: "tool_call_end", id: "tc-ws-2" });
+        onEvent({ type: "done", stop_reason: "tool_calls" });
       });
       return "ws-preai-order";
     });
@@ -1765,7 +1777,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^扩写润色$/i }));
     });
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();

@@ -13,6 +13,7 @@ import {
   computeInNoteDiffHunks,
   resolveEditTargetRange,
 } from "../../../lib/ai/inNoteDiff";
+import { PROPOSE_NOTE_EDIT_TOOL_NAME } from "../../../lib/ai/inNoteRouter";
 import * as tauriApi from "../../../lib/tauri";
 import { useAiStore } from "../../../stores/aiStore";
 import { getTabEditor, useEditorStore } from "../../../stores/editorStore";
@@ -23,9 +24,7 @@ import { NotionEditor } from "../../editor/NotionEditor";
 import type { InlineAiTrigger } from "../../editor/types";
 import { WorkspaceLayout } from "../../workspace/WorkspaceLayout";
 import {
-  IN_NOTE_DISCUSS_PRESETS,
-  IN_NOTE_EDIT_PRESETS,
-  IN_NOTE_WHOLE_NOTE_PRESETS,
+  IN_NOTE_QUICK_ACTIONS,
   InNoteAiOverlay,
 } from "../InNoteAiOverlay";
 
@@ -74,6 +73,37 @@ function mockWorkspaceBaselineApis() {
   vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
   vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
   vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+}
+
+function emitProposeEditToolCall(
+  onEvent: (event: tauriApi.LlmStreamEvent) => void,
+  payload: {
+    scope: "selection" | "paragraph" | "cursor" | "block" | "whole_note";
+    block_id?: string;
+    replacement_markdown: string;
+    summary?: string;
+  },
+  callId = "tc-edit-1",
+) {
+  const json = JSON.stringify(payload);
+  const splitAt = Math.max(1, Math.floor(json.length / 2));
+  onEvent({
+    type: "tool_call_start",
+    id: callId,
+    name: PROPOSE_NOTE_EDIT_TOOL_NAME,
+  });
+  onEvent({
+    type: "tool_call_args_delta",
+    id: callId,
+    args_delta: json.slice(0, splitAt),
+  });
+  onEvent({
+    type: "tool_call_args_delta",
+    id: callId,
+    args_delta: json.slice(splitAt),
+  });
+  onEvent({ type: "tool_call_end", id: callId });
+  onEvent({ type: "done", stop_reason: "tool_calls" });
 }
 
 describe("InNoteAiOverlay & diff utils", () => {
@@ -213,20 +243,107 @@ describe("InNoteAiOverlay & diff utils", () => {
     );
   });
 
-  it("Flow 1: renders in-document red/green diff without mutating doc, commits with pre_ai snapshot & single Ctrl+Z undo, and discards cleanly", async () => {
+  it("renders minimal capsule with zero manual mode/scope toggle buttons, conditional pills, and zero emojis", async () => {
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    const emojiRe = /\p{Extended_Pictographic}/u;
+    expect(IN_NOTE_QUICK_ACTIONS).toHaveLength(5);
+    for (const action of IN_NOTE_QUICK_ACTIONS) {
+      expect(emojiRe.test(action.label)).toBe(false);
+      expect(emojiRe.test(action.description)).toBe(false);
+    }
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/minimal.md"
+        initialRaw={"Sample paragraph text\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const onOpenSettings = vi.fn();
+
+    // Case 1: Unconfigured provider + collapsed cursor -> shows 配置模型, hides 已选 N 字, zero manual toggles
+    let rerenderOverlay!: (ui: React.ReactElement) => void;
+    await act(async () => {
+      const rendered = render(
+        <InNoteAiOverlay
+          editor={editorInstance}
+          trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+          notePath="notes/minimal.md"
+          onCommitDiff={vi.fn()}
+          onClose={vi.fn()}
+          onOpenSettings={onOpenSettings}
+        />,
+      );
+      rerenderOverlay = rendered.rerender;
+    });
+
+    expect(screen.queryByRole("button", { name: /笔记模式/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /对话模式/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^光标处$/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^整篇笔记$/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^当前段落$/i })).toBeNull();
+    expect(screen.queryByText(/已选 \d+ 字/)).toBeNull();
+
+    const configBtn = screen.getByRole("button", { name: /配置模型/i });
+    fireEvent.click(configBtn);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    for (const label of ["扩写润色", "精简提炼", "找出段落问题", "校对语病", "整理成表格"]) {
+      expect(screen.getByRole("button", { name: label })).toBeTruthy();
+    }
+    expect(emojiRe.test(screen.getByRole("dialog", { name: "笔记 AI 助手" }).textContent ?? "")).toBe(false);
+
+    // Case 2: Configured provider + selection -> hides 配置模型, shows 已选 N 字
+    await act(async () => {
+      seedTestProvider("prov-min");
+      rerenderOverlay(
+        <InNoteAiOverlay
+          editor={editorInstance}
+          trigger={{
+            selectionText: "Sample paragraph",
+            range: { from: 1, to: 17 },
+            mode: "selection",
+          }}
+          notePath="notes/minimal.md"
+          onCommitDiff={vi.fn()}
+          onClose={vi.fn()}
+          onOpenSettings={onOpenSettings}
+        />,
+      );
+    });
+
+    expect(screen.queryByRole("button", { name: /配置模型/i })).toBeNull();
+    expect(screen.getByText("已选 15 字")).toBeTruthy();
+  });
+
+  it("Flow 1: Turn 1 edit intent calls propose_note_edit -> in-doc red/green diff without mutating doc, commits with pre_ai snapshot & single Ctrl+Z undo, and discards cleanly", async () => {
     mockWorkspaceBaselineApis();
     seedTestProvider("prov-flow1");
     const saveVersionSpy = vi
       .spyOn(tauriApi, "saveNoteVersion")
       .mockResolvedValue(null);
 
-    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
-      queueMicrotask(() => {
-        onEvent({ type: "text_delta", text: "Hello shiny new world" });
-        onEvent({ type: "done", stop_reason: "stop" });
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        expect(req.tools?.map((t) => t.name)).toContain(PROPOSE_NOTE_EDIT_TOOL_NAME);
+        queueMicrotask(() => {
+          emitProposeEditToolCall(onEvent, {
+            scope: "selection",
+            replacement_markdown: "Hello shiny new world",
+            summary: "润色选中句式",
+          });
+        });
+        return "stream-flow1";
       });
-      return "stream-flow1";
-    });
 
     useVaultStore.setState({
       vaultPath: "D:/MockVault",
@@ -263,7 +380,6 @@ describe("InNoteAiOverlay & diff utils", () => {
     const originalText = ed.getText();
     expect(originalText).toBe("Hello old phrase world");
 
-    // Select the sentence and press Ctrl+J
     const from = 1;
     const to = 1 + originalText.length;
     await act(async () => {
@@ -273,17 +389,19 @@ describe("InNoteAiOverlay & diff utils", () => {
 
     const dialog = await screen.findByRole("dialog", { name: "笔记 AI 助手" });
     expect(dialog.getAttribute("aria-modal")).toBe("false");
+    expect(screen.getByText(/已选 \d+ 字/)).toBeTruthy();
 
-    // Run 扩写内容 preset
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /扩写内容/i }));
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
     });
 
-    // Wait for ProseMirror red/green diff decorations directly inside editor
     await waitFor(() => {
       expect(container.querySelectorAll(".mn-ai-diff-del").length).toBeGreaterThan(0);
       expect(container.querySelectorAll(".mn-ai-diff-add").length).toBeGreaterThan(0);
     });
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("修改预览 · 选中文本")).toBeTruthy();
+    expect(screen.getByText("润色选中句式")).toBeTruthy();
 
     // Underlying document MUST NOT change before confirmation
     expect(ed.getText()).toBe("Hello old phrase world");
@@ -314,14 +432,14 @@ describe("InNoteAiOverlay & diff utils", () => {
     });
     expect(ed.getText()).toBe("Hello old phrase world");
 
-    // Reopen Ctrl+J -> run -> click 放弃 / Escape -> leaves document untouched & clears decorations
+    // Reopen Ctrl+J -> run -> Escape -> leaves document untouched & clears decorations
     await act(async () => {
       ed.chain().focus().setTextSelection({ from, to }).run();
       fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
     });
     await screen.findByRole("dialog", { name: "笔记 AI 助手" });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /扩写内容/i }));
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
     });
     await waitFor(() => {
       expect(container.querySelectorAll(".mn-ai-diff-del").length).toBeGreaterThan(0);
@@ -338,7 +456,7 @@ describe("InNoteAiOverlay & diff utils", () => {
     expect(container.querySelectorAll(".mn-ai-diff-add").length).toBe(0);
   });
 
-  it("Flow 2: supports per-hunk accept/reject on multi-block edits, double-click & re-submit guard during slow save, and stale diff cancellation", async () => {
+  it("Flow 2: supports whole_note per-hunk accept/reject, isAccepting lock during slow save, and manual-edit invalidation", async () => {
     mockWorkspaceBaselineApis();
     seedTestProvider("prov-flow2");
 
@@ -364,8 +482,11 @@ describe("InNoteAiOverlay & diff utils", () => {
 
     vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
       queueMicrotask(() => {
-        onEvent({ type: "text_delta", text: proposedDoc });
-        onEvent({ type: "done", stop_reason: "stop" });
+        emitProposeEditToolCall(onEvent, {
+          scope: "whole_note",
+          replacement_markdown: proposedDoc,
+          summary: "全文润色",
+        });
       });
       return "stream-flow2";
     });
@@ -421,19 +542,18 @@ describe("InNoteAiOverlay & diff utils", () => {
 
     await screen.findByRole("dialog", { name: "笔记 AI 助手" });
 
-    // Switch to whole-note scope and run 润色全文
+    // User types instruction directly without touching any scope toggle
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(cmdInput, { target: { value: "帮我润色整篇笔记" } });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^整篇笔记$/i }));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^润色全文$/i }));
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
     });
 
-    // Two block hunks render in the editor
     await waitFor(() => {
       expect(container.querySelectorAll(".mn-ai-diff-del-block")).toHaveLength(2);
       expect(container.querySelectorAll(".mn-ai-diff-add-block")).toHaveLength(2);
     });
+    expect(screen.getByText("修改预览 · 整篇笔记")).toBeTruthy();
 
     // Reject the second hunk; primary button switches to 应用已选修改
     const rejectBtns = screen.getAllByRole("button", { name: /拒绝修改/i });
@@ -447,15 +567,10 @@ describe("InNoteAiOverlay & diff utils", () => {
       name: /应用已选修改/i,
     }) as HTMLButtonElement;
 
-    // Click twice while saveNoteVersion is deferred -> only 1 call, all controls disabled
     fireEvent.click(applySelectedBtn);
     fireEvent.click(applySelectedBtn);
     expect(saveVersionSpy).toHaveBeenCalledTimes(1);
     expect(applySelectedBtn.disabled).toBe(true);
-    expect(
-      (screen.getByRole("button", { name: /^对话模式$/i }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(true);
     expect(
       (screen.getByRole("button", { name: /^继续调整$/i }) as HTMLButtonElement)
         .disabled,
@@ -475,7 +590,6 @@ describe("InNoteAiOverlay & diff utils", () => {
       expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
     });
 
-    // Only hunk 0 was applied; hunk 1 remained original!
     expect(ed.getText()).toContain("First paragraph refined cleanly.");
     expect(ed.getText()).toContain("Second paragraph original.");
     expect(ed.getText()).not.toContain("Second paragraph rewritten heavily.");
@@ -486,11 +600,10 @@ describe("InNoteAiOverlay & diff utils", () => {
       fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
     });
     await screen.findByRole("dialog", { name: "笔记 AI 助手" });
+    const cmdInput2 = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(cmdInput2, { target: { value: "润色全文" } });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^整篇笔记$/i }));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^润色全文$/i }));
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
     });
     await waitFor(() => {
       expect(container.querySelectorAll(".mn-ai-diff-add-block").length).toBeGreaterThan(0);
@@ -506,7 +619,7 @@ describe("InNoteAiOverlay & diff utils", () => {
     });
   });
 
-  it("Flow 3: supports 对话模式 paragraph anchor jump, Back-to-Chat restore (Alt+ArrowLeft / ‹), and Forward-to-Anchor (Alt+ArrowRight / ›)", async () => {
+  it("Flow 3: Turn 1 diagnostic stays in Discuss with clickable anchors -> Back/Forward restore -> Turn 2 pivots autonomously to block P2 diff", async () => {
     mockWorkspaceBaselineApis();
     seedTestProvider("prov-flow3");
 
@@ -515,17 +628,31 @@ describe("InNoteAiOverlay & diff utils", () => {
     HTMLElement.prototype.scrollIntoView = scrollSpy;
 
     try {
-      vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
-        expect(req.system).toContain("[[#P");
-        queueMicrotask(() => {
-          onEvent({
-            type: "text_delta",
-            text: "第2段逻辑跳跃：[[#P2|第2段：缺少过渡]]，建议补充前后衔接。",
+      let turn = 0;
+      const streamSpy = vi
+        .spyOn(tauriApi, "llmStreamChat")
+        .mockImplementation(async (req, onEvent) => {
+          turn += 1;
+          expect(req.system).toContain("[[#P");
+          expect(req.tools?.map((t) => t.name)).toContain(PROPOSE_NOTE_EDIT_TOOL_NAME);
+          queueMicrotask(() => {
+            if (turn === 1) {
+              onEvent({
+                type: "text_delta",
+                text: "第2段逻辑跳跃：[[#P2|第2段：缺少过渡]]，建议补充前后衔接。",
+              });
+              onEvent({ type: "done", stop_reason: "stop" });
+            } else {
+              emitProposeEditToolCall(onEvent, {
+                scope: "block",
+                block_id: "P2",
+                replacement_markdown: "承接引言后，这是第二段顺畅过渡的内容。",
+                summary: "补充第2段前后过渡",
+              });
+            }
           });
-          onEvent({ type: "done", stop_reason: "stop" });
+          return `stream-flow3-${turn}`;
         });
-        return "stream-flow3";
-      });
 
       const content = [
         "# 引言",
@@ -577,22 +704,18 @@ describe("InNoteAiOverlay & diff utils", () => {
 
       await screen.findByRole("dialog", { name: "笔记 AI 助手" });
 
-      // Switch to 对话模式
+      // Turn 1: diagnostic preset -> stays in Discuss without diff dock
       await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: /^对话模式$/i }));
-      });
-
-      // Run 找出段落问题 preset
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: /找出段落问题/i }));
+        fireEvent.click(screen.getByRole("button", { name: "找出段落问题" }));
       });
 
       const anchorBtn = await screen.findByRole("button", {
         name: /P2 · 第2段：缺少过渡/i,
       });
       expect(anchorBtn).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /采用全部修改/i })).toBeNull();
 
-      // Click anchor pill -> overlay closes, P2 gets .mn-ai-anchor-highlight, return chip appears, navBackStack has in_note_ai_chat
+      // Click anchor pill -> overlay closes, P2 gets .mn-ai-anchor-highlight, return chip appears
       await act(async () => {
         fireEvent.click(anchorBtn);
       });
@@ -614,7 +737,7 @@ describe("InNoteAiOverlay & diff utils", () => {
         }),
       );
 
-      // Press Alt+ArrowLeft -> InNoteAiOverlay reopens in 对话模式 with exact preserved user + assistant messages
+      // Press Alt+ArrowLeft -> InNoteAiOverlay reopens directly in unified Discuss thread
       await act(async () => {
         fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
       });
@@ -623,40 +746,80 @@ describe("InNoteAiOverlay & diff utils", () => {
         expect(screen.getByRole("dialog", { name: "笔记 AI 助手" })).toBeTruthy();
       });
       expect(screen.queryByTestId("anchor-return-chip")).toBeNull();
-      expect(
-        screen.getByRole("button", { name: /^对话模式$/i }).getAttribute("aria-pressed"),
-      ).toBe("true");
-      expect(screen.getByText("找出段落问题")).toBeTruthy();
       expect(screen.getByRole("button", { name: /P2 · 第2段：缺少过渡/i })).toBeTruthy();
 
-      // Press Alt+ArrowRight -> closes overlay and jumps back to P2 with highlight again
+      // Press Alt+ArrowRight -> jumps back to P2 highlight, then Alt+ArrowLeft restores again
       await act(async () => {
         fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
       });
-
       await waitFor(() => {
         expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
         expect(container.querySelectorAll(".mn-ai-anchor-highlight")).toHaveLength(1);
       });
-      expect(screen.getByTestId("anchor-return-chip")).toBeTruthy();
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+      });
+      await waitFor(() => {
+        expect(screen.getByRole("dialog", { name: "笔记 AI 助手" })).toBeTruthy();
+      });
+
+      // Turn 2: User confirms edit inside the same conversation -> AI calls propose_note_edit(block P2)
+      const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+      fireEvent.change(cmdInput, { target: { value: "好，帮我把第2段按你的建议改了" } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
+      });
+
+      await waitFor(() => {
+        expect(streamSpy).toHaveBeenCalledTimes(2);
+        expect(screen.getByText("修改预览 · 第 2 段")).toBeTruthy();
+        expect(screen.getByText("补充第2段前后过渡")).toBeTruthy();
+        expect(container.querySelectorAll(".mn-ai-diff-del").length).toBeGreaterThan(0);
+        expect(container.querySelectorAll(".mn-ai-diff-add").length).toBeGreaterThan(0);
+      });
+
+      // Only P2 is edited on commit; P1 and P3 stay completely untouched!
+      vi.spyOn(tauriApi, "saveNoteVersion").mockResolvedValue(null);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /采用全部修改/i }));
+      });
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
+      });
+      expect(ed.getText()).toContain("引言");
+      expect(ed.getText()).toContain("承接引言后，这是第二段顺畅过渡的内容。");
+      expect(ed.getText()).toContain("这是第三段收尾。");
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
   });
 
-  it("Flow 4: hands off from 对话模式 anchor to 笔记模式 targeted at block P2 with issue pre-filled", async () => {
+  it("Flow 4: secondary PenLine anchor action submits targeted edit prompt in unified conversation and enters block P2 diff", async () => {
     seedTestProvider("prov-flow4");
 
-    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
-      queueMicrotask(() => {
-        onEvent({
-          type: "text_delta",
-          text: "问题定位：[[#P2|第2段：缺少过渡]]",
+    let turn = 0;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (_req, onEvent) => {
+        turn += 1;
+        queueMicrotask(() => {
+          if (turn === 1) {
+            onEvent({
+              type: "text_delta",
+              text: "问题定位：[[#P2|第2段：缺少过渡]]",
+            });
+            onEvent({ type: "done", stop_reason: "stop" });
+          } else {
+            emitProposeEditToolCall(onEvent, {
+              scope: "block",
+              block_id: "P2",
+              replacement_markdown: "第2段改进后过渡正文",
+              summary: "修改第2段过渡",
+            });
+          }
         });
-        onEvent({ type: "done", stop_reason: "stop" });
+        return `stream-flow4-${turn}`;
       });
-      return "stream-flow4";
-    });
 
     let editorInstance: Editor | null = null;
     render(
@@ -679,54 +842,46 @@ describe("InNoteAiOverlay & diff utils", () => {
         editor={editorInstance}
         trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
         notePath="notes/handoff.md"
-        initialMode="discuss"
-        onCommitDiff={vi.fn()}
+        onCommitDiff={(hunks, applyPending) => {
+          applyInNoteDiffHunksToEditor(editorInstance!, hunks, {
+            applyPendingAsAccepted: applyPending,
+          });
+        }}
         onClose={vi.fn()}
       />,
     );
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /找出段落问题/i }));
+      fireEvent.click(screen.getByRole("button", { name: "找出段落问题" }));
     });
 
     const handoffBtn = await screen.findByRole("button", {
-      name: /在笔记模式中修改此段/i,
+      name: "修改此段",
     });
     await act(async () => {
       fireEvent.click(handoffBtn);
     });
 
-    // Switched to 笔记模式, targeted at P2, and instruction input pre-filled with anchor issue
-    expect(
-      screen.getByRole("button", { name: /^笔记模式$/i }).getAttribute("aria-pressed"),
-    ).toBe("true");
-    const editInput = screen.getByLabelText("笔记修改指令") as HTMLInputElement;
-    expect(editInput.value).toContain("第2段：缺少过渡");
+    await waitFor(() => {
+      expect(streamSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("修改预览 · 第 2 段")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /采用全部修改/i })).toBeTruthy();
+    });
 
-    // Visible scope pill 当前段落 is active (aria-pressed="true") and toggling 整篇笔记 <-> 当前段落 works
-    const paraPill = screen.getByRole("button", { name: /^当前段落$/i });
-    const wholePill = screen.getByRole("button", { name: /^整篇笔记$/i });
-    expect(paraPill.getAttribute("aria-pressed")).toBe("true");
-    expect(wholePill.getAttribute("aria-pressed")).toBe("false");
+    const secondReq = streamSpy.mock.calls[1]?.[0];
+    expect(secondReq?.messages.at(-1)).toMatchObject({
+      role: "user",
+      content: "请按刚才的建议修改第 2 段（P2 · 第2段：缺少过渡）",
+    });
 
     await act(async () => {
-      fireEvent.click(wholePill);
+      fireEvent.click(screen.getByRole("button", { name: /采用全部修改/i }));
     });
-    expect(wholePill.getAttribute("aria-pressed")).toBe("true");
-    expect(paraPill.getAttribute("aria-pressed")).toBe("false");
-
-    await act(async () => {
-      fireEvent.click(paraPill);
-    });
-    expect(paraPill.getAttribute("aria-pressed")).toBe("true");
-    expect(wholePill.getAttribute("aria-pressed")).toBe("false");
-
-    // Editor selection now spans P2 content
-    const { from, to } = editorInstance!.state.selection;
-    expect(editorInstance!.state.doc.textBetween(from, to)).toBe("第2段原始正文");
+    expect(editorInstance!.getText()).toContain("第2段改进后过渡正文");
+    expect(editorInstance!.getText()).toContain("第3段内容");
   });
 
-  it("handles unchanged diff notice, Stop/abort, mode switch clearing decorations, IME guard, and notePath reset", async () => {
+  it("supports <mynotion_edit> fallback directive, degrades malformed tool calls safely, handles unchanged diff, IME guard, Stop/unmount abort, and notePath reset", async () => {
     seedTestProvider("prov-misc");
 
     const abortSpy = vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
@@ -736,17 +891,41 @@ describe("InNoteAiOverlay & diff utils", () => {
       .mockImplementation(async (req, onEvent) => {
         callIdx += 1;
         if (callIdx === 1) {
+          // 1. Unchanged edit proposal
           queueMicrotask(() => {
-            onEvent({ type: "text_delta", text: "Original paragraph text" });
-            onEvent({ type: "done", stop_reason: "stop" });
+            emitProposeEditToolCall(onEvent, {
+              scope: "selection",
+              replacement_markdown: "Original paragraph text",
+            });
           });
         } else if (callIdx === 2) {
+          // 2. Malformed tool call + helpful prose -> degrades safely to prose
           queueMicrotask(() => {
-            onEvent({ type: "text_delta", text: "Updated paragraph text" });
+            onEvent({ type: "text_delta", text: "我可以帮你直接调整这段表述。" });
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-bad",
+              name: PROPOSE_NOTE_EDIT_TOOL_NAME,
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-bad",
+              args_delta: "{malformed",
+            });
+            onEvent({ type: "tool_call_end", id: "tc-bad" });
+            onEvent({ type: "done", stop_reason: "stop" });
+          });
+        } else if (callIdx === 3) {
+          // 3. Fallback <mynotion_edit> directive for non-tool-calling models
+          queueMicrotask(() => {
+            onEvent({
+              type: "text_delta",
+              text: '<mynotion_edit scope="whole_note" summary="兜底指令润色">Updated paragraph text</mynotion_edit>',
+            });
             onEvent({ type: "done", stop_reason: "stop" });
           });
         } else {
-          // Leaves stream pending so Stop/unmount abort can be verified
+          // 4. Leaves stream pending for Stop / unmount abort
           queueMicrotask(() => {
             onEvent({ type: "text_delta", text: "Partial stream..." });
           });
@@ -792,7 +971,7 @@ describe("InNoteAiOverlay & diff utils", () => {
 
     // 1. Unchanged output shows calm notice instead of entering empty diff review
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /润色改写/i }));
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
     });
     await waitFor(() => {
       expect(screen.getByText("AI 未提出实质改动")).toBeTruthy();
@@ -800,33 +979,41 @@ describe("InNoteAiOverlay & diff utils", () => {
     expect(screen.queryByRole("button", { name: /采用全部修改/i })).toBeNull();
 
     // 2. IME composition Enter does not submit while composing
-    const editInput = screen.getByLabelText("笔记修改指令") as HTMLInputElement;
-    fireEvent.compositionStart(editInput);
-    fireEvent.change(editInput, { target: { value: "改成更清晰的表述" } });
-    fireEvent.keyDown(editInput, { key: "Enter" });
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.compositionStart(cmdInput);
+    fireEvent.change(cmdInput, { target: { value: "改成更清晰的表述" } });
+    fireEvent.keyDown(cmdInput, { key: "Enter" });
     expect(streamSpy).toHaveBeenCalledTimes(1);
-    fireEvent.compositionEnd(editInput);
+    fireEvent.compositionEnd(cmdInput);
 
-    // 3. Submit produces diff decoration; switching to 对话模式 clears AiDiffDecoration cleanly
+    // 3. Submit receives malformed tool call -> degrades safely to prose without crash or diff
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "发送修改指令" }));
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
     });
     await waitFor(() => {
-      expect(
-        aiDiffDecorationPluginKey.getState(editorInstance!.state)?.hunks.length,
-      ).toBeGreaterThan(0);
+      expect(screen.getByText("我可以帮你直接调整这段表述。")).toBeTruthy();
+    });
+    expect(aiDiffDecorationPluginKey.getState(editorInstance!.state)?.hunks.length ?? 0).toBe(0);
+
+    // 4. Fallback <mynotion_edit> directive triggers diff review cleanly
+    fireEvent.change(cmdInput, { target: { value: "全文润色" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("修改预览 · 整篇笔记")).toBeTruthy();
+      expect(screen.getByText("兜底指令润色")).toBeTruthy();
+      expect(aiDiffDecorationPluginKey.getState(editorInstance!.state)?.hunks.length).toBeGreaterThan(0);
     });
 
+    // 5. Clicking 继续调整 -> Stop aborts pending stream; notePath reset clears decorations & history; unmount aborts active stream
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^对话模式$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^继续调整$/i }));
     });
-    expect(
-      aiDiffDecorationPluginKey.getState(editorInstance!.state)?.hunks.length ?? 0,
-    ).toBe(0);
-
-    // 4. Start pending stream in 对话模式, then Stop aborts it; rerender with new notePath resets state; unmount aborts active stream
+    const followInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(followInput, { target: { value: "再精简" } });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /找出段落问题/i }));
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
     });
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "停止生成" })).toBeTruthy();
@@ -846,47 +1033,54 @@ describe("InNoteAiOverlay & diff utils", () => {
       />,
     );
     expect(screen.queryByText(/Partial stream/)).toBeNull();
-    expect(
-      screen.getByRole("button", { name: /^笔记模式$/i }).getAttribute("aria-pressed"),
-    ).toBe("true");
+    expect(screen.getByRole("button", { name: "扩写润色" })).toBeTruthy();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^对话模式$/i }));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /找出段落问题/i }));
+      fireEvent.click(screen.getByRole("button", { name: "找出段落问题" }));
     });
     unmount();
     expect(abortSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("supports 继续调整 follow-up, 重新生成, provider settings shortcut, and zero decorative emojis across presets", async () => {
-    // Zero decorative emojis across all preset definitions
-    const emojiRe = /\p{Extended_Pictographic}/u;
-    for (const p of [...IN_NOTE_EDIT_PRESETS, ...IN_NOTE_WHOLE_NOTE_PRESETS]) {
-      expect(emojiRe.test(p.label)).toBe(false);
-      expect(emojiRe.test(p.description)).toBe(false);
-    }
-    for (const p of IN_NOTE_DISCUSS_PRESETS) {
-      expect(emojiRe.test(p.label)).toBe(false);
-      expect(emojiRe.test(p.description)).toBe(false);
-    }
-
+  it("supports 继续调整 follow-up keeping unified tool history, 重新生成, and cursor insertion via propose_note_edit", async () => {
     seedTestProvider("prov-refine");
     let callNum = 0;
     const streamSpy = vi
       .spyOn(tauriApi, "llmStreamChat")
       .mockImplementation(async (req, onEvent) => {
         callNum += 1;
-        const text =
-          callNum === 1
-            ? "First expanded version"
-            : callNum === 2
-              ? "Tighter refined version"
-              : "Regenerated final version";
         queueMicrotask(() => {
-          onEvent({ type: "text_delta", text });
-          onEvent({ type: "done", stop_reason: "stop" });
+          if (callNum === 1) {
+            emitProposeEditToolCall(
+              onEvent,
+              {
+                scope: "selection",
+                replacement_markdown: "First expanded version",
+                summary: "初版扩写",
+              },
+              "tc-1",
+            );
+          } else if (callNum === 2) {
+            emitProposeEditToolCall(
+              onEvent,
+              {
+                scope: "selection",
+                replacement_markdown: "Tighter refined version",
+                summary: "精简调整",
+              },
+              "tc-2",
+            );
+          } else {
+            emitProposeEditToolCall(
+              onEvent,
+              {
+                scope: "cursor",
+                replacement_markdown: " and regenerated continuation",
+                summary: "光标续写",
+              },
+              "tc-3",
+            );
+          }
         });
         return req.stream_id ?? `s-${callNum}`;
       });
@@ -906,7 +1100,6 @@ describe("InNoteAiOverlay & diff utils", () => {
       expect(editorInstance).not.toBeNull();
     });
 
-    const onOpenSettings = vi.fn();
     render(
       <InNoteAiOverlay
         editor={editorInstance}
@@ -922,28 +1115,24 @@ describe("InNoteAiOverlay & diff utils", () => {
           });
         }}
         onClose={vi.fn()}
-        onOpenSettings={onOpenSettings}
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /当前模型：gpt-4o/i }));
-    expect(onOpenSettings).toHaveBeenCalledTimes(1);
-
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /扩写内容/i }));
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
     });
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /采用全部修改/i })).toBeTruthy();
     });
 
-    // Follow-up refinement keeps conversation history
+    // Follow-up refinement keeps unified conversation history (assistant tool_call + tool result)
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /^继续调整$/i }));
     });
-    const followInput = screen.getByLabelText("笔记修改指令") as HTMLInputElement;
+    const followInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
     fireEvent.change(followInput, { target: { value: "再精简一点" } });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "发送修改指令" }));
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
     });
 
     await waitFor(() => {
@@ -952,34 +1141,168 @@ describe("InNoteAiOverlay & diff utils", () => {
     const secondReq = streamSpy.mock.calls[1]?.[0];
     expect(
       secondReq?.messages.some(
-        (m) => m.role === "assistant" && m.content === "First expanded version",
+        (m) =>
+          m.role === "assistant" &&
+          m.tool_calls?.some((tc) => tc.arguments.includes("First expanded version")),
       ),
     ).toBe(true);
+    expect(secondReq?.messages.some((m) => m.role === "tool")).toBe(true);
     expect(secondReq?.messages.at(-1)).toMatchObject({
       role: "user",
       content: "再精简一点",
     });
 
-    // Regenerate re-runs cleanly and updates the diff preview
+    // Regenerate re-runs cleanly with cursor scope -> renders 修改预览 · 光标处
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /^重新生成$/i }));
     });
     await waitFor(() => {
       expect(streamSpy).toHaveBeenCalledTimes(3);
-      expect(
-        aiDiffDecorationPluginKey.getState(editorInstance!.state)?.hunks[0]
-          ?.insertedText,
-      ).toContain("Regenerated");
+      expect(screen.getByText("修改预览 · 光标处")).toBeTruthy();
     });
 
-    // Commit applies final refined version while doc stayed untouched during review
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /采用全部修改/i }));
     });
-    expect(editorInstance!.getText()).toBe("Regenerated final version");
+    expect(editorInstance!.getText()).toBe("Seed sentence and regenerated continuation");
   });
 
-  it("aborts stale saveNoteVersion commit on mid-flight close/reopen, closes on Folder DB view, and supports return chip & TabBar ‹/› navigation", async () => {
+  it("resets conversation on manual-edit invalidation so next prompt sends fresh post-edit doc, and keeps isAccepting locked during slow saveNoteVersion", async () => {
+    mockWorkspaceBaselineApis();
+    seedTestProvider("prov-race");
+
+    let resolveSlowSave!: (val: tauriApi.NoteVersionSummary | null) => void;
+    const saveVersionSpy = vi
+      .spyOn(tauriApi, "saveNoteVersion")
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveSlowSave = resolve;
+          }),
+      );
+
+    let callIdx = 0;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        callIdx += 1;
+        const replacement =
+          callIdx === 1
+            ? "Stale proposal before edit"
+            : "Fresh proposal after slow save settled";
+        queueMicrotask(() => {
+          emitProposeEditToolCall(onEvent, {
+            scope: "paragraph",
+            replacement_markdown: replacement,
+          });
+        });
+        return req.stream_id ?? `race-${callIdx}`;
+      });
+
+    useVaultStore.setState({
+      vaultPath: "D:/MockVault",
+      vaultHash: "hash-race",
+      openTabs: [
+        {
+          id: "tab-race",
+          relPath: "notes/race.md",
+          title: "Race",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "Original race paragraph\n",
+          savedContent: "Original race paragraph\n",
+          diskHash: "hr",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-race",
+      focusedPane: "primary",
+    });
+
+    render(<WorkspaceLayout />);
+    await waitFor(() => {
+      expect(getTabEditor("tab-race", "primary")).not.toBeNull();
+    });
+    const ed = getTabEditor("tab-race", "primary")!;
+
+    await act(async () => {
+      ed.chain().focus(1).run();
+      fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
+    });
+    await screen.findByRole("dialog", { name: "笔记 AI 助手" });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
+    });
+
+    // Click 采用全部修改 -> saveNoteVersion is now pending
+    fireEvent.click(screen.getByRole("button", { name: /^采用全部修改$/i }));
+    expect(saveVersionSpy).toHaveBeenCalledTimes(1);
+
+    // Manually edit doc WHILE saveNoteVersion is still pending
+    await act(async () => {
+      ed.chain().focus("end").insertContent(" MID_SAVE_EDIT").run();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/文档已手动修改，AI 建议已重置/)).toBeTruthy();
+    });
+
+    // While saveNoteVersion is still pending, submit & presets MUST remain disabled
+    const inputWhilePending = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    expect(inputWhilePending.disabled).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "扩写润色" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Settle slow saveNoteVersion -> stale commit aborts cleanly, and isAccepting releases
+    await act(async () => {
+      resolveSlowSave(null);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        (screen.getByLabelText("笔记 AI 指令") as HTMLInputElement).disabled,
+      ).toBe(false);
+    });
+    expect(ed.getText()).toBe("Original race paragraph MID_SAVE_EDIT");
+    expect(ed.getText()).not.toContain("Stale proposal");
+
+    // Next generation gets fresh post-edit doc in system prompt without stale history
+    saveVersionSpy.mockResolvedValueOnce(null);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
+    });
+    await waitFor(() => {
+      expect(streamSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
+    });
+    const secondReq = streamSpy.mock.calls[1]?.[0];
+    expect(secondReq?.system).toContain("MID_SAVE_EDIT");
+    expect(secondReq?.messages).toHaveLength(1);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^采用全部修改$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
+    });
+    expect(ed.getText()).toBe("Fresh proposal after slow save settled");
+  });
+
+  it("aborts stale saveNoteVersion commit on mid-flight close/reopen, closes on Folder DB view, guards Escape on modal, and persists partial discuss on error", async () => {
     mockWorkspaceBaselineApis();
     vi.spyOn(tauriApi, "getFolderViewSchema").mockResolvedValue(null);
     vi.spyOn(tauriApi, "saveFolderViewSchema").mockResolvedValue();
@@ -996,19 +1319,27 @@ describe("InNoteAiOverlay & diff utils", () => {
           }),
       );
 
+    let callSeq = 0;
     vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      callSeq += 1;
       queueMicrotask(() => {
-        if (req.system?.includes("[[#P")) {
+        if (callSeq === 2) {
           onEvent({
             type: "text_delta",
             text: "第1段提示：[[#P1|第1段：首段定位]]",
           });
+          onEvent({ type: "done", stop_reason: "stop" });
+        } else if (callSeq === 4) {
+          onEvent({ type: "text_delta", text: "Partial insight [[#P1|首段]]" });
+          onEvent({ type: "error", message: "Upstream reset" });
         } else {
-          onEvent({ type: "text_delta", text: "Updated safe body" });
+          emitProposeEditToolCall(onEvent, {
+            scope: "paragraph",
+            replacement_markdown: "Updated safe body",
+          });
         }
-        onEvent({ type: "done", stop_reason: "stop" });
       });
-      return req.stream_id ?? "ws-edge";
+      return req.stream_id ?? `ws-edge-${callSeq}`;
     });
 
     useVaultStore.setState({
@@ -1061,7 +1392,7 @@ describe("InNoteAiOverlay & diff utils", () => {
     });
     await screen.findByRole("dialog", { name: "笔记 AI 助手" });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
     });
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /采用全部修改/i })).toBeTruthy();
@@ -1080,7 +1411,6 @@ describe("InNoteAiOverlay & diff utils", () => {
     });
     await screen.findByRole("dialog", { name: "笔记 AI 助手" });
 
-    // Resolving stale saveNoteVersion must NOT mutate doc or close new overlay
     await act(async () => {
       resolveSaveVersion(null);
       await Promise.resolve();
@@ -1089,12 +1419,9 @@ describe("InNoteAiOverlay & diff utils", () => {
     expect(ed.getText()).toBe("Original body");
     expect(screen.getByRole("dialog", { name: "笔记 AI 助手" })).toBeTruthy();
 
-    // 2. Test anchor jump -> corner return chip click -> TabBar Forward button -> dismiss chip
+    // 2. Anchor jump -> corner return chip -> TabBar Forward -> dismiss chip
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^对话模式$/i }));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /找出段落问题/i }));
+      fireEvent.click(screen.getByRole("button", { name: "找出段落问题" }));
     });
     const anchorPill = await screen.findByRole("button", {
       name: /P1 · 第1段：首段定位/i,
@@ -1102,11 +1429,8 @@ describe("InNoteAiOverlay & diff utils", () => {
     await act(async () => {
       fireEvent.click(anchorPill);
     });
+    expect(await screen.findByTestId("anchor-return-chip")).toBeTruthy();
 
-    const chip = await screen.findByTestId("anchor-return-chip");
-    expect(chip).toBeTruthy();
-
-    // Click corner return chip -> restores 对话模式
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /返回 AI 对话/i }));
     });
@@ -1115,328 +1439,28 @@ describe("InNoteAiOverlay & diff utils", () => {
     });
     expect(screen.getByRole("button", { name: /P1 · 第1段：首段定位/i })).toBeTruthy();
 
-    // Click TabBar Go Forward (›) button -> returns to P1 highlight & shows chip again
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Go Forward" }));
     });
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
       expect(container.querySelectorAll(".mn-ai-anchor-highlight")).toHaveLength(1);
-      expect(screen.getByTestId("anchor-return-chip")).toBeTruthy();
     });
-
-    // Dismiss chip via X button
     fireEvent.click(screen.getByRole("button", { name: "关闭返回提示" }));
     expect(screen.queryByTestId("anchor-return-chip")).toBeNull();
 
-    // 3. Switching to Folder Database view closes open InNoteAiOverlay and clears diff decorations
+    // 3. Escape modal guard + Folder DB view auto-close
     await act(async () => {
       fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
     });
     await screen.findByRole("dialog", { name: "笔记 AI 助手" });
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
     });
     await waitFor(() => {
       expect(aiDiffDecorationPluginKey.getState(ed.state)?.hunks.length).toBeGreaterThan(0);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Page actions for work" }));
-    await act(async () => {
-      fireEvent.click(screen.getByRole("menuitem", { name: "Table view" }));
-    });
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
-    });
-    expect(aiDiffDecorationPluginKey.getState(ed.state)?.hunks.length ?? 0).toBe(0);
-  });
-
-  it("resets editConversationRef on manual-edit invalidation so next prompt sends fresh post-edit document text", async () => {
-    mockWorkspaceBaselineApis();
-    seedTestProvider("prov-fresh-ctx");
-
-    let callCount = 0;
-    const streamSpy = vi
-      .spyOn(tauriApi, "llmStreamChat")
-      .mockImplementation(async (req, onEvent) => {
-        callCount += 1;
-        const text =
-          callCount === 1 ? "First AI draft" : "Second AI draft after manual edit";
-        queueMicrotask(() => {
-          onEvent({ type: "text_delta", text });
-          onEvent({ type: "done", stop_reason: "stop" });
-        });
-        return req.stream_id ?? `ctx-${callCount}`;
-      });
-
-    useVaultStore.setState({
-      vaultPath: "D:/MockVault",
-      vaultHash: "hash-fresh-ctx",
-      openTabs: [
-        {
-          id: "tab-ctx",
-          relPath: "notes/ctx.md",
-          title: "Ctx",
-          icon: null,
-          cover: null,
-          fullWidth: false,
-          content: "Initial paragraph\n",
-          savedContent: "Initial paragraph\n",
-          diskHash: "hc",
-          diskMtimeMs: 1000,
-          isDirty: false,
-          isSaving: false,
-          lastSavedAt: null,
-          saveError: null,
-          conflict: null,
-          deletedOnDisk: false,
-        },
-      ],
-      activeTabId: "tab-ctx",
-      focusedPane: "primary",
-    });
-
-    render(<WorkspaceLayout />);
-    await waitFor(() => {
-      expect(getTabEditor("tab-ctx", "primary")).not.toBeNull();
-    });
-    const ed = getTabEditor("tab-ctx", "primary")!;
-
-    await act(async () => {
-      ed.chain().focus(1).run();
-      fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
-    });
-    await screen.findByRole("dialog", { name: "笔记 AI 助手" });
-
-    // Generate initial diff
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
-    });
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
-    });
-
-    // Manually edit the document while diff is open -> invalidates diff and clears editConversationRef
-    await act(async () => {
-      ed.chain().focus("end").insertContent(" EXTRA_USER_TEXT").run();
-    });
-    await waitFor(() => {
-      expect(screen.getByText(/文档已手动修改，AI 建议已重置/)).toBeTruthy();
-    });
-
-    // Submit a new instruction -> must NOT send stale First AI draft as assistant history,
-    // and must include fresh post-edit EXTRA_USER_TEXT in the new single-turn prompt.
-    const editInput = screen.getByLabelText("笔记修改指令") as HTMLInputElement;
-    fireEvent.change(editInput, { target: { value: "根据最新内容润色" } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "发送修改指令" }));
-    });
-
-    await waitFor(() => {
-      expect(streamSpy).toHaveBeenCalledTimes(2);
-    });
-    const secondReq = streamSpy.mock.calls[1]?.[0];
-    expect(secondReq?.messages).toHaveLength(1);
-    expect(secondReq?.messages[0]?.role).toBe("user");
-    expect(secondReq?.messages[0]?.content).toContain("EXTRA_USER_TEXT");
-    expect(secondReq?.messages[0]?.content).not.toContain("First AI draft");
-  });
-
-  it("keeps isAccepting locked during slow saveNoteVersion even if manual edit invalidates diff, releases cleanly on settle, and allows next generation", async () => {
-    mockWorkspaceBaselineApis();
-    seedTestProvider("prov-race");
-
-    let resolveSlowSave!: (val: tauriApi.NoteVersionSummary | null) => void;
-    const saveVersionSpy = vi
-      .spyOn(tauriApi, "saveNoteVersion")
-      .mockImplementation(
-        () =>
-          new Promise((resolve) => {
-            resolveSlowSave = resolve;
-          }),
-      );
-
-    let callIdx = 0;
-    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
-      callIdx += 1;
-      const text =
-        callIdx === 1
-          ? "Stale proposal before edit"
-          : "Fresh proposal after slow save settled";
-      queueMicrotask(() => {
-        onEvent({ type: "text_delta", text });
-        onEvent({ type: "done", stop_reason: "stop" });
-      });
-      return req.stream_id ?? `race-${callIdx}`;
-    });
-
-    useVaultStore.setState({
-      vaultPath: "D:/MockVault",
-      vaultHash: "hash-race",
-      openTabs: [
-        {
-          id: "tab-race",
-          relPath: "notes/race.md",
-          title: "Race",
-          icon: null,
-          cover: null,
-          fullWidth: false,
-          content: "Original race paragraph\n",
-          savedContent: "Original race paragraph\n",
-          diskHash: "hr",
-          diskMtimeMs: 1000,
-          isDirty: false,
-          isSaving: false,
-          lastSavedAt: null,
-          saveError: null,
-          conflict: null,
-          deletedOnDisk: false,
-        },
-      ],
-      activeTabId: "tab-race",
-      focusedPane: "primary",
-    });
-
-    render(<WorkspaceLayout />);
-    await waitFor(() => {
-      expect(getTabEditor("tab-race", "primary")).not.toBeNull();
-    });
-    const ed = getTabEditor("tab-race", "primary")!;
-
-    await act(async () => {
-      ed.chain().focus(1).run();
-      fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
-    });
-    await screen.findByRole("dialog", { name: "笔记 AI 助手" });
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
-    });
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
-    });
-
-    // Click 采用全部修改 -> saveNoteVersion is now pending
-    fireEvent.click(screen.getByRole("button", { name: /^采用全部修改$/i }));
-    expect(saveVersionSpy).toHaveBeenCalledTimes(1);
-
-    // Manually edit doc WHILE saveNoteVersion is still pending
-    await act(async () => {
-      ed.chain().focus("end").insertContent(" MID_SAVE_EDIT").run();
-    });
-
-    await waitFor(() => {
-      expect(screen.getByText(/文档已手动修改，AI 建议已重置/)).toBeTruthy();
-    });
-
-    // Crucial: while saveNoteVersion is still pending, submit & presets MUST remain disabled (isAccepting still locked)
-    const editInputWhilePending = screen.getByLabelText("笔记修改指令") as HTMLInputElement;
-    expect(editInputWhilePending.disabled).toBe(true);
-    expect(
-      (screen.getByRole("button", { name: /^扩写内容$/i }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(true);
-
-    // Settle slow saveNoteVersion -> stale commit aborts cleanly, and isAccepting releases
-    await act(async () => {
-      resolveSlowSave(null);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    await waitFor(() => {
-      expect(
-        (screen.getByLabelText("笔记修改指令") as HTMLInputElement).disabled,
-      ).toBe(false);
-    });
-    expect(ed.getText()).toBe("Original race paragraph MID_SAVE_EDIT");
-    expect(ed.getText()).not.toContain("Stale proposal");
-
-    // Subsequent generation succeeds cleanly and commits with a fresh saveNoteVersion
-    saveVersionSpy.mockResolvedValueOnce(null);
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
-    });
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^采用全部修改$/i }));
-    });
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
-    });
-    expect(ed.getText()).toBe("Fresh proposal after slow save settled");
-  });
-
-  it("shows pressed 光标处 pill on 续写下文 from selection, closes via window Escape on ProseMirror focus, persists partial discuss on error, and resets standalone NotionEditor sessions", async () => {
-    seedTestProvider("prov-polish");
-
-    let streamSeq = 0;
-    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
-      streamSeq += 1;
-      if (streamSeq === 1) {
-        queueMicrotask(() => {
-          onEvent({ type: "text_delta", text: " continued text" });
-          onEvent({ type: "done", stop_reason: "stop" });
-        });
-      } else {
-        queueMicrotask(() => {
-          onEvent({ type: "text_delta", text: "Partial insight [[#P1|首段]]" });
-          onEvent({ type: "error", message: "Upstream reset" });
-        });
-      }
-      return req.stream_id ?? `pol-${streamSeq}`;
-    });
-
-    let editorInstance: Editor | null = null;
-    render(
-      <NotionEditor
-        notePath="notes/polish.md"
-        initialRaw={"Seed phrase\n"}
-        onContentChange={vi.fn()}
-        onEditorReady={(ed) => {
-          editorInstance = ed;
-        }}
-      />,
-    );
-    await waitFor(() => {
-      expect(editorInstance).not.toBeNull();
-    });
-
-    // 1. Standalone NotionEditor Ctrl+J opens InNoteAiOverlay and resets cleanly across triggers
-    await act(async () => {
-      editorInstance!.chain().focus().setTextSelection({ from: 1, to: 12 }).run();
-      fireEvent.keyDown(editorInstance!.view.dom, { key: "j", ctrlKey: true });
-    });
-    await screen.findByRole("dialog", { name: "笔记 AI 助手" });
-    expect(
-      screen.getByRole("button", { name: /选中文本/i }).getAttribute("aria-pressed"),
-    ).toBe("true");
-
-    // Run 续写下文 from selection -> switches activeTrigger/editScope so 光标处 pill is visible and pressed
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^续写下文$/i }));
-    });
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
-    });
-    const cursorPill = screen.getByRole("button", { name: /^光标处$/i });
-    expect(cursorPill.getAttribute("aria-pressed")).toBe("true");
-
-    // Re-triggering standalone Ctrl+J while focus is on ProseMirror resets via key={sessionId}
-    editorInstance!.view.dom.focus();
-    await act(async () => {
-      editorInstance!.chain().focus().setTextSelection({ from: 1, to: 12 }).run();
-      fireEvent.keyDown(editorInstance!.view.dom, { key: "j", ctrlKey: true });
-    });
-    expect(screen.queryByRole("button", { name: /^采用全部修改$/i })).toBeNull();
-    expect(
-      screen.getByRole("button", { name: /选中文本/i }).getAttribute("aria-pressed"),
-    ).toBe("true");
-
-    // 2. Pressing Escape when a modal [aria-modal="true"] is open does NOT close InNoteAiOverlay;
-    //    without a modal open, Escape on ProseMirror closes overlay and clears diff decorations.
     const modalStub = document.createElement("div");
     modalStub.setAttribute("role", "dialog");
     modalStub.setAttribute("aria-modal", "true");
@@ -1450,35 +1474,44 @@ describe("InNoteAiOverlay & diff utils", () => {
       modalStub.remove();
     }
 
-    editorInstance!.view.dom.focus();
+    fireEvent.click(screen.getByRole("button", { name: "Page actions for work" }));
     await act(async () => {
-      fireEvent.keyDown(editorInstance!.view.dom, { key: "Escape" });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Table view" }));
     });
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
     });
-    expect(
-      aiDiffDecorationPluginKey.getState(editorInstance!.state)?.hunks.length ?? 0,
-    ).toBe(0);
+    expect(aiDiffDecorationPluginKey.getState(ed.state)?.hunks.length ?? 0).toBe(0);
 
-    // 3. Discuss stream error with partial text calls onSaveDiscussSession
+    // 4. Stream error with partial text calls onSaveDiscussSession
+    let standaloneEditor: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="work/demo-error.md"
+        initialRaw={"Original body\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed2) => {
+          standaloneEditor = ed2;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(standaloneEditor).not.toBeNull();
+    });
     const onSaveDiscussSession = vi.fn();
     render(
       <InNoteAiOverlay
-        editor={editorInstance}
+        editor={standaloneEditor}
         trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
-        notePath="notes/polish.md"
-        initialMode="discuss"
+        notePath="work/demo-error.md"
         onCommitDiff={vi.fn()}
         onSaveDiscussSession={onSaveDiscussSession}
         onClose={vi.fn()}
       />,
     );
-
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /找出段落问题/i }));
+      fireEvent.click(screen.getByRole("button", { name: "找出段落问题" }));
     });
-
     await waitFor(() => {
       expect(screen.getByRole("alert").textContent).toContain("Upstream reset");
     });

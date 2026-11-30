@@ -222,5 +222,6 @@ export interface InNoteChatMessage {
   role: "user" | "assistant";
   text: string;
   reasoning?: string;
+  isNotice?: boolean;
   createdAt: number;
 }
