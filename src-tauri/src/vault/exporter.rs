@@ -362,11 +362,13 @@ fn rewrite_body_media_links(content: &str, collector: &mut AssetCollector<'_>) -
     let mut out_lines = Vec::with_capacity(raw_lines.len());
     let mut fence: Option<(char, usize)> = None;
     let mut in_math_block = false;
+    let mut idx = 0usize;
 
-    for (idx, raw_line) in raw_lines.iter().enumerate() {
-        let line = raw_line.trim_end_matches('\r');
+    while idx < raw_lines.len() {
+        let line = raw_lines[idx].trim_end_matches('\r');
         if fm_end_idx.is_some_and(|end| idx <= end) {
             out_lines.push(line.to_string());
+            idx += 1;
             continue;
         }
 
@@ -376,27 +378,42 @@ fn rewrite_body_media_links(content: &str, collector: &mut AssetCollector<'_>) -
                 fence = None;
             }
             out_lines.push(line.to_string());
+            idx += 1;
             continue;
         }
         if let Some((f_char, f_len)) = detect_opening_fence(trimmed) {
             fence = Some((f_char, f_len));
             out_lines.push(line.to_string());
+            idx += 1;
             continue;
         }
 
         if trimmed == "$$" {
             in_math_block = !in_math_block;
             out_lines.push(line.to_string());
+            idx += 1;
             continue;
         }
         if in_math_block {
             out_lines.push(line.to_string());
+            idx += 1;
+            continue;
+        }
+
+        if let Some((end_idx, chunk)) = collect_multiline_media_tag_chunk(&raw_lines, idx) {
+            let with_md_imgs = rewrite_markdown_images_on_line(&chunk, collector);
+            let with_html_media = rewrite_html_media_tags_on_line(&with_md_imgs, collector);
+            for rewritten_line in with_html_media.split('\n') {
+                out_lines.push(rewritten_line.to_string());
+            }
+            idx = end_idx + 1;
             continue;
         }
 
         let with_md_imgs = rewrite_markdown_images_on_line(line, collector);
         let with_html_media = rewrite_html_media_tags_on_line(&with_md_imgs, collector);
         out_lines.push(with_html_media);
+        idx += 1;
     }
 
     if ends_with_nl && out_lines.last().is_some_and(String::is_empty) {
@@ -407,6 +424,55 @@ fn rewrite_body_media_links(content: &str, collector: &mut AssetCollector<'_>) -
         joined.push_str(newline);
     }
     joined
+}
+
+fn collect_multiline_media_tag_chunk(
+    raw_lines: &[&str],
+    start_idx: usize,
+) -> Option<(usize, String)> {
+    let first = raw_lines[start_idx].trim_end_matches('\r');
+    if !has_unclosed_media_tag(first) {
+        return None;
+    }
+
+    let mut joined = first.to_string();
+    for (idx, raw_line) in raw_lines.iter().enumerate().skip(start_idx + 1) {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if detect_opening_fence(trimmed).is_some() || trimmed == "$$" {
+            return None;
+        }
+        joined.push('\n');
+        joined.push_str(line);
+        if !has_unclosed_media_tag(&joined) {
+            return Some((idx, joined));
+        }
+    }
+    None
+}
+
+fn has_unclosed_media_tag(text: &str) -> bool {
+    let masked = mask_inline_code_spans(text);
+    let mut cursor = 0usize;
+    while let Some(rel_lt) = masked[cursor..].find('<') {
+        let tag_start = cursor + rel_lt;
+        let after_lt = &masked[tag_start + 1..];
+        let is_media_tag_start = match_media_tag_name(after_lt).is_some()
+            || ["video", "source", "img"]
+                .iter()
+                .any(|tag| after_lt.eq_ignore_ascii_case(tag));
+        if is_media_tag_start {
+            match find_html_tag_end(&masked, tag_start) {
+                Some(tag_end) => {
+                    cursor = tag_end + 1;
+                }
+                None => return true,
+            }
+        } else {
+            cursor = tag_start + 1;
+        }
+    }
+    false
 }
 
 fn is_escaped_at(s: &str, byte_idx: usize) -> bool {
@@ -1154,9 +1220,9 @@ fn render_blocks_to_html(lines: &[String], bundled_assets: &HashSet<String>) -> 
             }
         }
 
-        if let Some(video_html) = try_render_standalone_video(trimmed, bundled_assets) {
+        if let Some((video_html, next_idx)) = try_render_video_block(lines, i, bundled_assets) {
             out.push(video_html);
-            i += 1;
+            i = next_idx;
             continue;
         }
 
@@ -1236,7 +1302,7 @@ fn starts_block_construct(lines: &[String], idx: usize) -> bool {
         || parse_atx_heading_for_html(trimmed).is_some()
         || trimmed.starts_with('>')
         || parse_list_marker(line).is_some()
-        || parse_standalone_video_attrs(trimmed).is_some()
+        || parse_video_block(lines, idx).is_some()
         || parse_standalone_img_attrs(trimmed).is_some()
         || parse_standalone_md_image(trimmed).is_some()
     {
@@ -1507,7 +1573,13 @@ fn parse_inline_details(line: &str) -> Option<(String, String)> {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if !prefix.is_ascii() {
+        return None;
+    }
+    if s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -1515,11 +1587,31 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-        Some(&s[..s.len() - suffix.len()])
+    if !suffix.is_ascii() {
+        return None;
+    }
+    let start = s.len().checked_sub(suffix.len())?;
+    if s.as_bytes()
+        .get(start..)
+        .is_some_and(|b| b.eq_ignore_ascii_case(suffix.as_bytes()))
+    {
+        Some(&s[..start])
     } else {
         None
     }
+}
+
+fn starts_html_tag_ci(s: &str, tag: &str) -> bool {
+    let Some(after_lt) = s.strip_prefix('<') else {
+        return false;
+    };
+    let Some(after_tag) = strip_prefix_ci(after_lt, tag) else {
+        return false;
+    };
+    after_tag
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
 }
 
 fn decode_basic_html_entities(s: &str) -> String {
@@ -1570,17 +1662,37 @@ fn parse_numeric_width(raw: Option<&String>) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|&w| (1..=2400).contains(&w))
 }
 
-fn parse_standalone_video_attrs(trimmed: &str) -> Option<MediaAttrs> {
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("<video") {
+fn parse_video_block(lines: &[String], start_idx: usize) -> Option<(MediaAttrs, usize)> {
+    let first_trimmed = lines[start_idx].trim();
+    if let Some(attrs) = parse_standalone_video_attrs(first_trimmed) {
+        return Some((attrs, start_idx + 1));
+    }
+
+    if !first_trimmed.eq_ignore_ascii_case("<video") && !starts_html_tag_ci(first_trimmed, "video")
+    {
         return None;
     }
-    let after_name = &trimmed[6..];
-    if !after_name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
-    {
+
+    let mut joined = first_trimmed.to_string();
+    for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        let trimmed = line.trim();
+        if detect_opening_fence(trimmed).is_some() {
+            return None;
+        }
+        joined.push('\n');
+        joined.push_str(trimmed);
+        if strip_suffix_ci(trimmed, "</video>").is_some() {
+            if let Some(attrs) = parse_standalone_video_attrs(&joined) {
+                return Some((attrs, idx + 1));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_standalone_video_attrs(trimmed: &str) -> Option<MediaAttrs> {
+    if !starts_html_tag_ci(trimmed, "video") {
         return None;
     }
 
@@ -1599,9 +1711,6 @@ fn parse_standalone_video_attrs(trimmed: &str) -> Option<MediaAttrs> {
     } else {
         let rest = &trimmed[open_end + 1..];
         let inner = strip_suffix_ci(rest.trim_end(), "</video>")?.trim();
-        if !inner.is_empty() && !inner.to_ascii_lowercase().starts_with("<source") {
-            return None;
-        }
         (stripped_attr_str, inner)
     };
 
@@ -1624,39 +1733,29 @@ fn parse_standalone_video_attrs(trimmed: &str) -> Option<MediaAttrs> {
 }
 
 fn extract_source_tag_src(inner: &str) -> Option<String> {
-    let trimmed = inner.trim();
-    if !trimmed.to_ascii_lowercase().starts_with("<source") {
-        return None;
+    let mut cursor = 0usize;
+    while let Some(rel_lt) = inner[cursor..].find('<') {
+        let tag_start = cursor + rel_lt;
+        let slice = &inner[tag_start..];
+        if starts_html_tag_ci(slice, "source") {
+            let end = find_html_tag_end(slice, 0)?;
+            let raw_inner = &slice[7..end];
+            let attr_str = raw_inner.strip_suffix('/').unwrap_or(raw_inner);
+            if let Some(attrs) = parse_html_attributes(attr_str) {
+                if let Some(src) = attrs.get("src").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    return Some(src.to_string());
+                }
+            }
+            cursor = tag_start + end + 1;
+        } else {
+            cursor = tag_start + 1;
+        }
     }
-    let after_name = &trimmed[7..];
-    if !after_name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
-    {
-        return None;
-    }
-    let end = find_html_tag_end(trimmed, 0)?;
-    let raw_inner = &trimmed[7..end];
-    let attr_str = raw_inner.strip_suffix('/').unwrap_or(raw_inner);
-    let attrs = parse_html_attributes(attr_str)?;
-    attrs
-        .get("src")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    None
 }
 
 fn parse_standalone_img_attrs(trimmed: &str) -> Option<MediaAttrs> {
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("<img") {
-        return None;
-    }
-    let after_name = &trimmed[4..];
-    if !after_name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
-    {
+    if !starts_html_tag_ci(trimmed, "img") {
         return None;
     }
     let open_end = find_html_tag_end(trimmed, 0)?;
@@ -1754,10 +1853,14 @@ fn format_unavailable_media_html(kind: &str, raw_src: &str) -> String {
     }
 }
 
-fn try_render_standalone_video(trimmed: &str, bundled_assets: &HashSet<String>) -> Option<String> {
-    let media = parse_standalone_video_attrs(trimmed)?;
+fn try_render_video_block(
+    lines: &[String],
+    start_idx: usize,
+    bundled_assets: &HashSet<String>,
+) -> Option<(String, usize)> {
+    let (media, next_idx) = parse_video_block(lines, start_idx)?;
     let Some(safe_src) = sanitize_media_url(&media.src, bundled_assets) else {
-        return Some(format_unavailable_media_html("video", &media.src));
+        return Some((format_unavailable_media_html("video", &media.src), next_idx));
     };
     let frame_style = media
         .width
@@ -1773,9 +1876,12 @@ fn try_render_standalone_video(trimmed: &str, bundled_assets: &HashSet<String>) 
         .as_deref()
         .map(|t| format!("<figcaption>{}</figcaption>", escape_html_text(t)))
         .unwrap_or_default();
-    Some(format!(
-        "<figure class=\"mn-media mn-video-figure\"><div class=\"mn-video-frame\"{frame_style}><video src=\"{}\" controls preload=\"metadata\"{title_attr}></video></div>{caption}</figure>",
-        escape_html_text(&safe_src)
+    Some((
+        format!(
+            "<figure class=\"mn-media mn-video-figure\"><div class=\"mn-video-frame\"{frame_style}><video src=\"{}\" controls preload=\"metadata\"{title_attr}></video></div>{caption}</figure>",
+            escape_html_text(&safe_src)
+        ),
+        next_idx,
     ))
 }
 
@@ -2914,5 +3020,69 @@ mod tests {
         assert!(html.contains("max-width: 640px;"));
         assert!(html.contains("<figcaption>Caption &lt;script&gt;alert(1)&lt;/script&gt;</figcaption>"));
         assert!(html.contains("<video src=\"assets/clip-2.mp4\" controls"));
+    }
+
+    #[test]
+    fn test_export_html_zip_handles_cjk_around_angle_brackets_and_multiline_video_source_blocks() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(vault_dir.join("assets")).unwrap();
+
+        let clip_bytes = b"MULTILINE_VIDEO_BYTES";
+        let clip2_bytes = b"MULTILINE_ATTR_VIDEO_BYTES";
+        std::fs::write(vault_dir.join("assets").join("clip.mp4"), clip_bytes).unwrap();
+        std::fs::write(vault_dir.join("assets").join("clip2.mp4"), clip2_bytes).unwrap();
+
+        let vault = VaultFs::open(vault_dir).unwrap();
+        let md = concat!(
+            "---\n",
+            "title: \"中文比较 < 测试\"\n",
+            "---\n\n",
+            "对比表达式 x < 中文 以及 <你好 和 <中>文 <u>中文 <script>alert(1)</script></u>。\n\n",
+            "<details>\n",
+            "<summary>中文折叠标题</summary>\n\n",
+            "折叠内容里也有 <你好世界 和 y < 汉字。\n\n",
+            "</details>\n\n",
+            "正文紧接视频：\n",
+            "<video controls width=\"480\" title=\"多行视频\">\n",
+            "  <source src=\"../assets/clip.mp4\" type=\"video/mp4\" />\n",
+            "</video>\n\n",
+            "<video\n",
+            "  src=\"../assets/clip2.mp4\"\n",
+            "  controls>\n",
+            "</video>\n"
+        );
+        vault.write_note_atomic("Guides/CjkAndVideo.md", md).unwrap();
+
+        let zip_path = tmp.path().join("cjk-video.zip");
+        let receipt =
+            export_note_bundle(&vault, "Guides/CjkAndVideo.md", ExportFormat::HtmlZip, &zip_path)
+                .unwrap();
+
+        assert_eq!(
+            receipt.included_assets,
+            vec!["assets/clip.mp4".to_string(), "assets/clip2.mp4".to_string()]
+        );
+        assert!(receipt.missing_assets.is_empty());
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let mut html = String::new();
+        archive
+            .by_name("index.html")
+            .unwrap()
+            .read_to_string(&mut html)
+            .unwrap();
+
+        assert!(html.contains("x &lt; 中文"));
+        assert!(html.contains("&lt;你好"));
+        assert!(html.contains("&lt;中&gt;文"));
+        assert!(html.contains("<u>中文 &lt;script&gt;alert(1)&lt;/script&gt;</u>"));
+        assert!(html.contains("y &lt; 汉字"));
+        assert!(html.contains("<video src=\"assets/clip.mp4\" controls preload=\"metadata\" title=\"多行视频\"></video>"));
+        assert!(html.contains("<video src=\"assets/clip2.mp4\" controls preload=\"metadata\"></video>"));
+        assert!(html.contains("max-width: 480px;"));
+        assert!(html.contains("<figcaption>多行视频</figcaption>"));
+        assert!(!html.contains("&lt;video"));
+        assert!(!html.contains("<script>"));
     }
 }
