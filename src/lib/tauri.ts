@@ -863,10 +863,17 @@ export async function fetchBookmarkMetadata(url: string): Promise<BookmarkMetada
   return invoke<BookmarkMetadata>("fetch_bookmark_metadata", { url });
 }
 
+const MAX_IPC_UINT = 0xffff_ffff;
+
 function sanitizeOptionalUint(value: number | undefined): number | null {
-  return typeof value === "number" && Number.isFinite(value)
-    ? Math.max(0, Math.round(value))
-    : null;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return null;
+  }
+  const rounded = Math.round(value);
+  if (rounded <= 0) {
+    return 0;
+  }
+  return Math.min(MAX_IPC_UINT, rounded);
 }
 
 /**
