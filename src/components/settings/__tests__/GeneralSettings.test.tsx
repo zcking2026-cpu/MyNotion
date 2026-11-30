@@ -15,7 +15,6 @@ describe("SettingsModal & GeneralSettings", () => {
       tabsEnabled: false,
       sidebarOpen: true,
       rightDrawerOpen: false,
-      rightAiPanelOpen: false,
       commandPaletteOpen: false,
       versionRetentionLimit: 30,
     });

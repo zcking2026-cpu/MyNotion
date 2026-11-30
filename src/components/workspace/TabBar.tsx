@@ -17,7 +17,6 @@ import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
 import { WindowControls } from "./WindowControls";
 
 export interface TabBarProps {
-  hasAiPanel?: boolean;
   onOpenHistory?: () => void;
 }
 
@@ -87,7 +86,7 @@ function renderQuietSaveStatus(tab: OpenNoteTab | null) {
   );
 }
 
-export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
+export function TabBar({ onOpenHistory }: TabBarProps) {
   const tree = useVaultStore((s) => s.tree);
   const notesCatalog = useVaultStore((s) => s.notesCatalog);
   const openTabs = useVaultStore((s) => s.openTabs);
@@ -95,6 +94,7 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
   const splitTabId = useVaultStore((s) => s.splitTabId);
   const focusedPane = useVaultStore((s) => s.focusedPane);
   const activeFolderView = useVaultStore((s) => s.activeFolderView);
+  const aiHubOpen = useVaultStore((s) => s.aiHubOpen);
   const canGoBack = useVaultStore((s) => s.navBackStack.length > 0);
   const canGoForward = useVaultStore((s) => s.navForwardStack.length > 0);
   const setActiveTab = useVaultStore((s) => s.setActiveTab);
@@ -111,8 +111,6 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
   const toggleSidebar = useEditorStore((s) => s.toggleSidebar);
   const rightDrawerOpen = useEditorStore((s) => s.rightDrawerOpen);
   const toggleRightDrawer = useEditorStore((s) => s.toggleRightDrawer);
-  const rightAiPanelOpen = useEditorStore((s) => s.rightAiPanelOpen);
-  const toggleRightAiPanel = useEditorStore((s) => s.toggleRightAiPanel);
 
   const pageTree = useMemo(() => {
     const catalogMap = new Map<string, { title: string }>();
@@ -136,6 +134,17 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
     Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
 
   const breadcrumbSegments = useMemo<BreadcrumbSegment[]>(() => {
+    if (aiHubOpen) {
+      return [
+        {
+          key: "ai-hub",
+          title: "AI Workspace",
+          noteRelPath: null,
+          childDirRel: null,
+        },
+      ];
+    }
+
     if (isDatabaseViewActive && activeFolderView) {
       const modeLabel =
         activeFolderView.mode === "kanban" ? "Board view" : "Table view";
@@ -225,7 +234,7 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
         childDirRel: prefix,
       };
     });
-  }, [activeFolderView, activeTab, isDatabaseViewActive, pageTree]);
+  }, [activeFolderView, activeTab, aiHubOpen, isDatabaseViewActive, pageTree]);
 
   const handleBreadcrumbClick = (segment: BreadcrumbSegment) => {
     if (segment.key === "root-pages") {
@@ -253,7 +262,7 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
 
   const showCompactBreadcrumbsInTabMode =
     tabsEnabled &&
-    (breadcrumbSegments.length > 1 || isDatabaseViewActive);
+    (aiHubOpen || breadcrumbSegments.length > 1 || isDatabaseViewActive);
 
   return (
     <header
@@ -341,8 +350,14 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
                           {seg.title}
                         </button>
                       ) : (
-                        <span className="max-w-[200px] truncate px-1.5 py-0.5 font-medium text-[var(--mn-text)]">
-                          {seg.title}
+                        <span className="inline-flex max-w-[200px] items-center gap-1.5 truncate px-1.5 py-0.5 font-medium text-[var(--mn-text)]">
+                          {seg.key === "ai-hub" && (
+                            <Sparkles
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
+                              strokeWidth={1.6}
+                            />
+                          )}
+                          <span className="truncate">{seg.title}</span>
                         </span>
                       )}
                     </span>
@@ -351,7 +366,7 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
               </nav>
             )}
 
-            {!isDatabaseViewActive && renderQuietSaveStatus(activeTab)}
+            {!aiHubOpen && !isDatabaseViewActive && renderQuietSaveStatus(activeTab)}
           </div>
         ) : (
           <div
@@ -364,8 +379,8 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
               className="flex min-w-0 items-center gap-1 overflow-x-auto"
             >
               {openTabs.map((tab) => {
-                const isPrimary = !activeFolderView && tab.id === activeTabId;
-                const isSplit = !activeFolderView && tab.id === splitTabId;
+                const isPrimary = !aiHubOpen && !activeFolderView && tab.id === activeTabId;
+                const isSplit = !aiHubOpen && !activeFolderView && tab.id === splitTabId;
                 const isFocused =
                   (focusedPane === "primary" && isPrimary) ||
                   (focusedPane === "split" && isSplit);
@@ -463,8 +478,14 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
                             {seg.title}
                           </button>
                         ) : (
-                          <span className="max-w-[130px] truncate px-1 py-0.5 text-[var(--mn-text-secondary)]">
-                            {seg.title}
+                          <span className="inline-flex max-w-[140px] items-center gap-1 truncate px-1 py-0.5 font-medium text-[var(--mn-text-secondary)]">
+                            {seg.key === "ai-hub" && (
+                              <Sparkles
+                                className="h-3 w-3 shrink-0 text-[var(--mn-accent)]"
+                                strokeWidth={1.6}
+                              />
+                            )}
+                            <span className="truncate">{seg.title}</span>
                           </span>
                         )}
                       </span>
@@ -479,6 +500,7 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
 
       <div className="ml-2 flex shrink-0 items-center gap-0.5">
         {onOpenHistory &&
+          !aiHubOpen &&
           activeTab &&
           !activeTab.isVirtual &&
           !isDatabaseViewActive && (
@@ -497,7 +519,7 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
         <button
           type="button"
           onClick={() => toggleSplitPane()}
-          disabled={openTabs.length === 0}
+          disabled={aiHubOpen || openTabs.length === 0}
           aria-label="Toggle Split View"
           title="Toggle Split View (Ctrl+\)"
           className={`inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors disabled:opacity-40 ${
@@ -524,23 +546,6 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
           <PanelRight className="h-3.5 w-3.5" strokeWidth={1.6} />
           <span className="hidden lg:inline">Outline</span>
         </button>
-
-        {hasAiPanel && (
-          <button
-            type="button"
-            onClick={toggleRightAiPanel}
-            aria-label="Toggle AI Assistant Panel"
-            title="Toggle AI Assistant"
-            className={`inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors ${
-              rightAiPanelOpen
-                ? "bg-[var(--mn-accent-soft)] font-medium text-[var(--mn-accent)]"
-                : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" strokeWidth={1.6} />
-            <span className="hidden md:inline">Assistant</span>
-          </button>
-        )}
 
         <WindowControls showDivider />
       </div>

@@ -28,7 +28,6 @@ export interface EditorUiState {
   sidebarOpen: boolean;
   rightDrawerOpen: boolean;
   rightDrawerTab: RightDrawerTab;
-  rightAiPanelOpen: boolean;
   commandPaletteOpen: boolean;
   headingsByTab: Record<string, TocHeading[]>;
   statusToast: StatusToast | null;
@@ -47,8 +46,6 @@ export interface EditorUiState {
   setRightDrawerOpen: (open: boolean) => void;
   setRightDrawerTab: (tab: RightDrawerTab) => void;
   toggleRightDrawer: (tab?: RightDrawerTab) => void;
-  setRightAiPanelOpen: (open: boolean) => void;
-  toggleRightAiPanel: () => void;
   setCommandPaletteOpen: (open: boolean) => void;
   toggleCommandPalette: () => void;
   setHeadingsForTab: (tabId: string, headings: TocHeading[]) => void;
@@ -115,7 +112,6 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
   sidebarOpen: true,
   rightDrawerOpen: false,
   rightDrawerTab: "outline",
-  rightAiPanelOpen: false,
   commandPaletteOpen: false,
   headingsByTab: {},
   statusToast: null,
@@ -215,10 +211,6 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
       }
       return { rightDrawerOpen: !s.rightDrawerOpen };
     }),
-
-  setRightAiPanelOpen: (open: boolean) => set({ rightAiPanelOpen: open }),
-  toggleRightAiPanel: () =>
-    set((s) => ({ rightAiPanelOpen: !s.rightAiPanelOpen })),
 
   setCommandPaletteOpen: (open: boolean) => set({ commandPaletteOpen: open }),
   toggleCommandPalette: () =>

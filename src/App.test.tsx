@@ -23,7 +23,6 @@ describe("App shell", () => {
       sidebarOpen: true,
       rightDrawerOpen: false,
       rightDrawerTab: "outline",
-      rightAiPanelOpen: false,
       commandPaletteOpen: false,
       headingsByTab: {},
     });
@@ -106,10 +105,8 @@ describe("App shell", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
 
-    // 2. AI Panel "Add Model" button opens AI Models ("llm") tab
-    fireEvent.click(
-      screen.getByRole("button", { name: "Toggle AI Assistant Panel" }),
-    );
+    // 2. Left Sidebar AI Workspace "Add Model" button opens AI Models ("llm") tab
+    fireEvent.click(screen.getByRole("button", { name: /^AI$/i }));
     const addModelBtn = await screen.findByRole("button", {
       name: "Add Model",
     });

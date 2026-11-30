@@ -36,7 +36,6 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       tabsEnabled: false,
       sidebarOpen: true,
       rightDrawerOpen: false,
-      rightAiPanelOpen: false,
       commandPaletteOpen: false,
       focusTitleTabId: null,
       versionRetentionLimit: 30,
@@ -350,6 +349,32 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     expect(screen.queryByRole("button", { name: /New Folder/i })).toBeNull();
     expect(screen.getAllByText("Architecture")).toHaveLength(1);
     expect(screen.queryByText("🧱")).toBeNull();
+
+    // Left Sidebar quick rows place AI (Ctrl I) right between Search and New Page, with pulsing dot when busy
+    const sidebarAiBtn = screen.getByRole("button", { name: /^AI$/i });
+    expect(sidebarAiBtn.textContent).toContain("Ctrl I");
+    const searchBtn = screen.getByRole("button", { name: /Search/i });
+    const newPageBtn = screen.getByRole("button", { name: /New Page/i });
+    expect(
+      Boolean(
+        searchBtn.compareDocumentPosition(sidebarAiBtn) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+    expect(
+      Boolean(
+        sidebarAiBtn.compareDocumentPosition(newPageBtn) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+    expect(screen.queryByTestId("sidebar-ai-busy-dot")).toBeNull();
+    act(() => {
+      useAiStore.setState({ agentStatus: "streaming" });
+    });
+    expect(screen.getByTestId("sidebar-ai-busy-dot")).toBeTruthy();
+    act(() => {
+      useAiStore.setState({ agentStatus: "idle" });
+    });
 
     // Child page is visible (root with children defaults expanded) and toggles via disclosure
     expect(screen.getByText("Storage & Sync")).toBeTruthy();
@@ -943,12 +968,15 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       await useVaultStore.getState().openNoteTab("Architecture/Storage & Sync.md");
     });
 
-    // 1. Default tabsEnabled: false -> pure clickable breadcrumbs, no role="tab", no Search button
+    // 1. Default tabsEnabled: false -> pure clickable breadcrumbs, no role="tab", no Search button, no Assistant button
     useEditorStore.setState({ tabsEnabled: false });
-    const { rerender } = render(<TabBar hasAiPanel />);
+    const { rerender } = render(<TabBar />);
 
     expect(screen.queryAllByRole("tab")).toHaveLength(0);
     expect(screen.queryByRole("button", { name: /Open Command Palette/i })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Toggle AI Assistant Panel" }),
+    ).toBeNull();
     const breadcrumbsNav = screen.getByRole("navigation", {
       name: "Page breadcrumbs",
     });
@@ -962,7 +990,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       await useVaultStore.getState().openNoteTab("Architecture.md");
       await useVaultStore.getState().openNoteTab("Architecture/Storage & Sync.md");
     });
-    rerender(<TabBar hasAiPanel />);
+    rerender(<TabBar />);
 
     const tablist = screen.getByRole("tablist", { name: "Open pages" });
     expect(tablist.className).toContain("overflow-x-auto");
@@ -976,6 +1004,19 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     expect(tablist.contains(compactNav)).toBe(false);
     expect(compactNav.textContent).toContain("Architecture");
     expect(compactNav.textContent).toContain("Storage & Sync");
+
+    // 3. When aiHubOpen is true, TabBar displays "AI Workspace" breadcrumb cleanly
+    act(() => {
+      useVaultStore.getState().openAiHub();
+    });
+    rerender(<TabBar />);
+    expect(
+      screen.getByRole("navigation", { name: "Page breadcrumbs" }).textContent,
+    ).toContain("AI Workspace");
+    act(() => {
+      useVaultStore.getState().closeAiHub();
+    });
+    rerender(<TabBar />);
 
     // Clicking parent ancestor breadcrumb opens Architecture.md
     await act(async () => {
@@ -1159,7 +1200,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       );
       return (
         <div>
-          <TabBar hasAiPanel onOpenHistory={onOpenHistorySpy} />
+          <TabBar onOpenHistory={onOpenHistorySpy} />
           {tab && (
             <PageHeader tab={tab} onRequestExport={onRequestExportSpy} />
           )}
@@ -1309,6 +1350,18 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
         fireEvent.click(screen.getByRole("button", { name: /Go Forward/i }));
       });
       expect(navForwardSpy).toHaveBeenCalledTimes(1);
+
+      // CommandPalette replaces "Toggle AI Assistant" with "Open AI Workspace"
+      act(() => {
+        useEditorStore.getState().setCommandPaletteOpen(true);
+      });
+      const input5 = screen.getByLabelText("Search notes and commands");
+      fireEvent.change(input5, { target: { value: ">" } });
+      expect(screen.queryByRole("button", { name: /Toggle AI Assistant/i })).toBeNull();
+      fireEvent.click(
+        screen.getByRole("button", { name: /Open AI Workspace/i }),
+      );
+      expect(useVaultStore.getState().aiHubOpen).toBe(true);
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }

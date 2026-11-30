@@ -3,10 +3,12 @@ import {
   AlertCircle,
   Plus,
   Search,
+  Sparkles,
   Trash2,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ExternalToolExecutionOutput } from "../../lib/ai/agentLoop";
+import type { AppToolHost } from "../../lib/ai/appTools";
 import type {
   McpPromptItem,
   McpResourceItem,
@@ -26,7 +28,7 @@ import {
 } from "../../stores/editorStore";
 import { useMcpStore } from "../../stores/mcpStore";
 import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
-import { AgentPanel } from "../ai/AgentPanel";
+import { AiWorkspaceView } from "../ai/AiWorkspaceView";
 import { InlineAiPopover } from "../ai/InlineAiPopover";
 import {
   EmbeddedDatabaseView,
@@ -62,7 +64,7 @@ export interface WorkspaceLayoutProps {
     configYaml: string,
     onChangeYaml: (nextYaml: string) => void,
   ) => ReactNode;
-  renderRightAiPanel?: () => ReactNode;
+  renderAiWorkspace?: () => ReactNode;
   renderMcpSettingsTab?: () => ReactNode;
   onOpenSettings?: () => void;
   onOpenHistory?: () => void;
@@ -94,7 +96,7 @@ interface InlineAiSession {
 export function WorkspaceLayout({
   renderFolderDatabaseView,
   renderDatabaseBlock,
-  renderRightAiPanel,
+  renderAiWorkspace,
   renderMcpSettingsTab,
   onOpenSettings,
   onOpenHistory,
@@ -133,8 +135,10 @@ export function WorkspaceLayout({
   const focusedPane = useVaultStore((s) => s.focusedPane);
   const notesCatalog = useVaultStore((s) => s.notesCatalog);
   const activeFolderView = useVaultStore((s) => s.activeFolderView);
+  const aiHubOpen = useVaultStore((s) => s.aiHubOpen);
 
   const openNoteTab = useVaultStore((s) => s.openNoteTab);
+  const openAiHub = useVaultStore((s) => s.openAiHub);
   const createNote = useVaultStore((s) => s.createNote);
   const closeTab = useVaultStore((s) => s.closeTab);
   const setFocusedPane = useVaultStore((s) => s.setFocusedPane);
@@ -152,7 +156,6 @@ export function WorkspaceLayout({
   const navigateForward = useVaultStore((s) => s.navigateForward);
 
   const sidebarOpen = useEditorStore((s) => s.sidebarOpen);
-  const rightAiPanelOpen = useEditorStore((s) => s.rightAiPanelOpen);
   const toggleCommandPalette = useEditorStore((s) => s.toggleCommandPalette);
   const setCommandPaletteOpen = useEditorStore((s) => s.setCommandPaletteOpen);
   const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
@@ -160,7 +163,14 @@ export function WorkspaceLayout({
   const statusToast = useEditorStore((s) => s.statusToast);
   const clearToast = useEditorStore((s) => s.clearToast);
   const syncVaultContext = useAiStore((s) => s.syncVaultContext);
+  const agentStatus = useAiStore((s) => s.agentStatus);
+  const pendingApproval = useAiStore((s) => s.pendingApproval);
+  const pendingPostTurnAction = useAiStore((s) => s.pendingPostTurnAction);
+  const clearPendingPostTurnAction = useAiStore(
+    (s) => s.clearPendingPostTurnAction,
+  );
   const syncMcpVaultContext = useMcpStore((s) => s.syncVaultContext);
+  const isMountedRef = useRef(true);
 
   const aiVaultKey = vaultHash ?? vaultPath ?? null;
   useEffect(() => {
@@ -174,7 +184,9 @@ export function WorkspaceLayout({
 
   // Abort active AI turns and clear vault-scoped AI/MCP policies if WorkspaceLayout unmounts (e.g., on closeVault)
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       inlineAiSessionIdRef.current += 1;
       void useAiStore.getState().syncVaultContext(null);
       void useMcpStore.getState().syncVaultContext(null);
@@ -239,6 +251,42 @@ export function WorkspaceLayout({
     },
     [],
   );
+
+  // Global Ctrl+I / Cmd+I shortcut (capture phase so it works even inside ProseMirror without toggling italic)
+  useEffect(() => {
+    const onCaptureAiShortcut = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.shiftKey) {
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "i") {
+        return;
+      }
+      if (
+        settingsOpen ||
+        historyTarget !== null ||
+        exportTarget !== null ||
+        inlineAiSession !== null ||
+        useEditorStore.getState().commandPaletteOpen ||
+        (typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"]') !== null)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      const vs = useVaultStore.getState();
+      if (vs.aiHubOpen) {
+        vs.closeAiHub();
+      } else {
+        vs.openAiHub(useAiStore.getState().activeSessionId);
+      }
+    };
+    window.addEventListener("keydown", onCaptureAiShortcut, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", onCaptureAiShortcut, {
+        capture: true,
+      });
+  }, [exportTarget, historyTarget, inlineAiSession, settingsOpen]);
 
   // Global keyboard shortcuts: Ctrl+K, Ctrl+S (+ manual version), Ctrl+J fallback, Ctrl+\, Ctrl+,, Alt+Left/Right
   useEffect(() => {
@@ -335,7 +383,7 @@ export function WorkspaceLayout({
         const targetTab = targetTabId
           ? state.openTabs.find((t) => t.id === targetTabId)
           : undefined;
-        if (!isDbView && targetTab) {
+        if (!state.aiHubOpen && !isDbView && targetTab) {
           e.preventDefault();
           const editor = getTabEditor(targetTab.id, targetPane);
           let trigger: InlineAiTrigger = {
@@ -495,7 +543,7 @@ export function WorkspaceLayout({
     [createNote, notesCatalog, openNoteTab],
   );
 
-  // Close active Inline AI popover if its tab closes, vault switches, or folder Database view opens.
+  // Close active Inline AI popover if its tab closes, vault switches, AI Hub opens, or folder Database view opens.
   useEffect(() => {
     if (!inlineAiSession) {
       return;
@@ -505,12 +553,13 @@ export function WorkspaceLayout({
       inlineAiSession.tabId === splitTabId;
     const inFolderDbView =
       Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
-    if (!tabStillVisible || !vaultPath || inFolderDbView) {
+    if (!tabStillVisible || !vaultPath || inFolderDbView || aiHubOpen) {
       closeInlineAiSession();
     }
   }, [
     activeFolderView,
     activeTabId,
+    aiHubOpen,
     closeInlineAiSession,
     inlineAiSession,
     splitTabId,
@@ -634,6 +683,226 @@ export function WorkspaceLayout({
       return { primary: nextPrimary, split: nextSplit };
     });
   }, [activeTabId, splitTabId]);
+
+  const appToolHost = useMemo<AppToolHost>(
+    () => ({
+      getWorkspaceState: () => {
+        const vs = useVaultStore.getState();
+        const es = useEditorStore.getState();
+        return {
+          vaultPath: vs.vaultPath,
+          openTabs: vs.openTabs.map((t) => ({
+            id: t.id,
+            relPath: t.relPath,
+            title: t.title,
+            isDirty: t.isDirty,
+          })),
+          activeTabId: vs.activeTabId,
+          splitTabId: vs.splitTabId,
+          favorites: vs.favorites,
+          notesCatalog: vs.notesCatalog,
+          tree: vs.tree,
+          activeFolderView: vs.activeFolderView,
+          aiHubOpen: vs.aiHubOpen,
+          canNavigateBack: vs.navBackStack.length > 0,
+          canNavigateForward: vs.navForwardStack.length > 0,
+          ui: {
+            theme: es.theme,
+            tabsEnabled: es.tabsEnabled,
+            sidebarOpen: es.sidebarOpen,
+            rightDrawerOpen: es.rightDrawerOpen,
+            rightDrawerTab: es.rightDrawerTab,
+            versionRetentionLimit: es.versionRetentionLimit,
+          },
+        };
+      },
+      toggleFavorite: (relPath) =>
+        useVaultStore.getState().toggleFavorite(relPath),
+      setTheme: (theme) => useEditorStore.getState().setTheme(theme),
+      setTabsEnabled: (enabled) =>
+        useEditorStore.getState().setTabsEnabled(enabled),
+      setSidebarOpen: (open) => useEditorStore.getState().setSidebarOpen(open),
+      setRightDrawerOpen: (open) =>
+        useEditorStore.getState().setRightDrawerOpen(open),
+      setRightDrawerTab: (tab) =>
+        useEditorStore.getState().setRightDrawerTab(tab),
+      setVersionRetentionLimit: (limit) =>
+        useEditorStore.getState().setVersionRetentionLimit(limit),
+      queuePostTurnAction: () => {
+        // Captured and published by useAiStore.sendPrompt upon clean turn completion
+      },
+    }),
+    [],
+  );
+
+  const postTurnCallbacksRef = useRef({
+    activeNoteTab,
+    handleOpenSettings,
+    handleOpenHistoryForTab,
+    handleOpenHistoryForNode,
+    handleOpenExportForTab,
+    handleOpenExportForNode,
+  });
+  postTurnCallbacksRef.current = {
+    activeNoteTab,
+    handleOpenSettings,
+    handleOpenHistoryForTab,
+    handleOpenHistoryForNode,
+    handleOpenExportForTab,
+    handleOpenExportForNode,
+  };
+
+  useEffect(() => {
+    if (!pendingPostTurnAction) {
+      return;
+    }
+    const action = pendingPostTurnAction;
+    clearPendingPostTurnAction();
+    const capturedVaultPath = useVaultStore.getState().vaultPath;
+
+    void (async () => {
+      if (action.kind === "open_note") {
+        const toastBefore = useEditorStore.getState().statusToast;
+        try {
+          const opened = await openNoteTab(action.relPath, {
+            pane: action.pane ?? "primary",
+          });
+          if (
+            !isMountedRef.current ||
+            useVaultStore.getState().vaultPath !== capturedVaultPath
+          ) {
+            return;
+          }
+          if (!opened) {
+            if (useEditorStore.getState().statusToast === toastBefore) {
+              useEditorStore
+                .getState()
+                .showToast(
+                  `Could not open ${action.title || action.relPath} due to an open tab conflict.`,
+                  "error",
+                );
+            }
+            return;
+          }
+          const displayTitle = opened.title || action.title || action.relPath;
+          useEditorStore
+            .getState()
+            .showToast(
+              `AI opened ${displayTitle} · Press ‹ to return to AI`,
+              "info",
+            );
+        } catch (err) {
+          if (isMountedRef.current) {
+            useEditorStore
+              .getState()
+              .showToast(
+                err instanceof Error ? err.message : String(err),
+                "error",
+              );
+          }
+        }
+        return;
+      }
+
+      if (action.kind === "open_folder_view") {
+        setFolderViewMode(action.folderRel, action.mode);
+        const folderLabel = action.folderRel || "Pages";
+        const modeLabel = action.mode === "kanban" ? "Board" : "Table";
+        useEditorStore
+          .getState()
+          .showToast(
+            `AI opened ${folderLabel} (${modeLabel}) · Press ‹ to return to AI`,
+            "info",
+          );
+        return;
+      }
+
+      if (action.kind === "open_modal") {
+        const callbacks = postTurnCallbacksRef.current;
+        if (action.modal === "settings") {
+          callbacks.handleOpenSettings(action.settingsTab ?? "general");
+          return;
+        }
+
+        const vs = useVaultStore.getState();
+        const targetRel = action.relPath;
+        const matchingTab = targetRel
+          ? (vs.openTabs.find(
+              (t) =>
+                !t.isVirtual &&
+                t.relPath.toLowerCase() === targetRel.toLowerCase(),
+            ) ?? null)
+          : callbacks.activeNoteTab;
+
+        if (action.modal === "version_history") {
+          if (matchingTab) {
+            callbacks.handleOpenHistoryForTab(matchingTab);
+          } else if (targetRel) {
+            const title =
+              vs.notesCatalog.find(
+                (n) => n.relPath.toLowerCase() === targetRel.toLowerCase(),
+              )?.title ?? targetRel;
+            callbacks.handleOpenHistoryForNode({
+              id: targetRel,
+              slug: targetRel,
+              title,
+              noteRelPath: targetRel,
+              childDirRel: targetRel.replace(/\.md$/i, ""),
+              hasCompanionDir: false,
+              children: [],
+            });
+          }
+          return;
+        }
+
+        if (action.modal === "export") {
+          if (matchingTab) {
+            callbacks.handleOpenExportForTab(matchingTab);
+          } else if (targetRel) {
+            const title =
+              vs.notesCatalog.find(
+                (n) => n.relPath.toLowerCase() === targetRel.toLowerCase(),
+              )?.title ?? targetRel;
+            callbacks.handleOpenExportForNode({
+              id: targetRel,
+              slug: targetRel,
+              title,
+              noteRelPath: targetRel,
+              childDirRel: targetRel.replace(/\.md$/i, ""),
+              hasCompanionDir: false,
+              children: [],
+            });
+          }
+          return;
+        }
+      }
+
+      if (action.kind === "navigate") {
+        const toastBefore = useEditorStore.getState().statusToast;
+        const ok =
+          action.direction === "back"
+            ? await navigateBack()
+            : await navigateForward();
+        if (
+          !ok &&
+          isMountedRef.current &&
+          useVaultStore.getState().vaultPath === capturedVaultPath &&
+          useEditorStore.getState().statusToast === toastBefore
+        ) {
+          useEditorStore
+            .getState()
+            .showToast(`Cannot navigate ${action.direction}.`, "warning");
+        }
+      }
+    })();
+  }, [
+    clearPendingPostTurnAction,
+    navigateBack,
+    navigateForward,
+    openNoteTab,
+    pendingPostTurnAction,
+    setFolderViewMode,
+  ]);
 
   const renderEditorPane = (
     tab: OpenNoteTab,
@@ -762,7 +1031,7 @@ export function WorkspaceLayout({
       )}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TabBar hasAiPanel={true} onOpenHistory={() => handleOpenHistoryForTab()} />
+        <TabBar onOpenHistory={() => handleOpenHistoryForTab()} />
 
         {statusToast && (
           <div
@@ -786,8 +1055,69 @@ export function WorkspaceLayout({
           </div>
         )}
 
+        {!aiHubOpen && agentStatus === "awaiting_approval" && (
+          <div
+            role="status"
+            data-testid="ai-approval-recovery-banner"
+            className="mn-animate-toast flex items-center justify-between gap-3 border-b border-[#b25000]/25 bg-[#b25000]/[0.07] px-4 py-1.5 text-xs text-[#8f4000] dark:border-[#ff9f0a]/30 dark:bg-[#ff9f0a]/12 dark:text-[#ffd180]"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <Sparkles
+                className="h-3.5 w-3.5 shrink-0 text-[#b25000] dark:text-[#ffb340]"
+                strokeWidth={1.6}
+              />
+              <span className="truncate font-medium">
+                AI is waiting for your approval
+                {pendingApproval?.toolName ? ` (${pendingApproval.toolName})` : ""}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                openAiHub(
+                  pendingApproval?.sessionId ??
+                    useAiStore.getState().activeSessionId,
+                )
+              }
+              className="shrink-0 rounded-md border border-[#b25000]/30 bg-[var(--mn-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] transition-colors hover:bg-[var(--mn-hover)]"
+            >
+              Open AI Workspace
+            </button>
+          </div>
+        )}
+
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          {activeFolderView && activeFolderView.mode !== "documents" ? (
+          {aiHubOpen ? (
+            <main
+              aria-label="AI Workspace"
+              className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--mn-bg)]"
+            >
+              {renderAiWorkspace ? (
+                renderAiWorkspace()
+              ) : (
+                <AiWorkspaceView
+                  onOpenNoteCitation={(relPath) =>
+                    void openNoteTab(relPath).catch((err) => {
+                      useEditorStore
+                        .getState()
+                        .showToast(
+                          err instanceof Error ? err.message : String(err),
+                          "error",
+                        );
+                    })
+                  }
+                  onOpenSettings={() => handleOpenSettings("llm")}
+                  appToolHost={appToolHost}
+                  externalTools={externalTools}
+                  executeExternalTool={executeExternalTool}
+                  mcpResources={mcpResources}
+                  mcpPrompts={mcpPrompts}
+                  onReadMcpResource={onReadMcpResource}
+                  onRunMcpPrompt={onRunMcpPrompt}
+                />
+              )}
+            </main>
+          ) : activeFolderView && activeFolderView.mode !== "documents" ? (
             <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--mn-bg)]">
               {renderFolderDatabaseView ? (
                 renderFolderDatabaseView(activeFolderView.folderRel)
@@ -849,28 +1179,6 @@ export function WorkspaceLayout({
           )}
 
           <OutlineBacklinksDrawer />
-
-          {rightAiPanelOpen && (
-            <aside
-              aria-label="AI Assistant Panel"
-              className="mn-animate-slide-right flex w-96 shrink-0 flex-col border-l border-[var(--mn-border)] bg-[var(--mn-surface)]"
-            >
-              {renderRightAiPanel ? (
-                renderRightAiPanel()
-              ) : (
-                <AgentPanel
-                  onOpenNoteCitation={(relPath) => void openNoteTab(relPath)}
-                  onOpenSettings={() => handleOpenSettings("llm")}
-                  externalTools={externalTools}
-                  executeExternalTool={executeExternalTool}
-                  mcpResources={mcpResources}
-                  mcpPrompts={mcpPrompts}
-                  onReadMcpResource={onReadMcpResource}
-                  onRunMcpPrompt={onRunMcpPrompt}
-                />
-              )}
-            </aside>
-          )}
         </div>
       </div>
 

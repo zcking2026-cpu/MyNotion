@@ -1,0 +1,1468 @@
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type {
+  McpPromptItem,
+  McpResourceItem,
+  VaultToolDefinition,
+  VaultToolResult,
+} from "../../../lib/ai/types";
+import * as tauriApi from "../../../lib/tauri";
+import { useAiStore } from "../../../stores/aiStore";
+import { useEditorStore } from "../../../stores/editorStore";
+import { useMcpStore } from "../../../stores/mcpStore";
+import { useVaultStore } from "../../../stores/vaultStore";
+import { WorkspaceLayout } from "../../workspace/WorkspaceLayout";
+import { AiWorkspaceView, resolveNoteCitationPath } from "../AiWorkspaceView";
+import { ToolApprovalCard } from "../ToolApprovalCard";
+
+beforeAll(() => {
+  if (typeof HTMLElement !== "undefined" && !HTMLElement.prototype.scrollIntoView) {
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+  }
+  if (typeof Range !== "undefined") {
+    if (!Range.prototype.getClientRects) {
+      Range.prototype.getClientRects = () =>
+        ({
+          length: 0,
+          item: () => null,
+          [Symbol.iterator]: function* () {},
+        }) as unknown as DOMRectList;
+    }
+    if (!Range.prototype.getBoundingClientRect) {
+      Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+    }
+  }
+});
+
+const TEST_PROVIDER: tauriApi.LlmProviderConfig = {
+  id: "prov-openai",
+  name: "OpenAI",
+  kind: "openai_compatible",
+  base_url: "https://api.openai.com/v1",
+  model_id: "gpt-4o",
+  context_window: 128000,
+  temperature: 0.2,
+  has_api_key: true,
+  is_default: true,
+  created_at: 1000,
+  updated_at: 1000,
+};
+
+const SECOND_PROVIDER: tauriApi.LlmProviderConfig = {
+  id: "prov-claude",
+  name: "Claude",
+  kind: "anthropic",
+  base_url: "https://api.anthropic.com",
+  model_id: "claude-sonnet-4-20250514",
+  context_window: 200000,
+  temperature: 0.2,
+  has_api_key: true,
+  is_default: false,
+  created_at: 2000,
+  updated_at: 2000,
+};
+
+const EDIT_TOOL_DEF: VaultToolDefinition = {
+  name: "edit_note",
+  description: "Edit a note",
+  parameters: {
+    type: "object",
+    properties: {
+      rel_path: { type: "string" },
+      old_text: { type: "string" },
+      new_text: { type: "string" },
+    },
+    required: ["rel_path"],
+  },
+  mutating: true,
+  default_policy: "ask",
+};
+
+const DELETE_TOOL_DEF: VaultToolDefinition = {
+  name: "delete_note",
+  description: "Move a note to OS Trash",
+  parameters: {
+    type: "object",
+    properties: {
+      rel_path: { type: "string" },
+    },
+    required: ["rel_path"],
+  },
+  mutating: true,
+  default_policy: "ask",
+};
+
+function setupCommonWorkspaceMocks() {
+  vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+  vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+  vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+  vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+  vi.spyOn(tauriApi, "setGlobalSetting").mockResolvedValue();
+  vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([TEST_PROVIDER]);
+  vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([]);
+  vi.spyOn(tauriApi, "chatListSessions").mockResolvedValue([]);
+  vi.spyOn(tauriApi, "chatListMessages").mockResolvedValue([]);
+  vi.spyOn(tauriApi, "mcpGetConfigJson").mockResolvedValue('{"mcpServers":{}}');
+  vi.spyOn(tauriApi, "mcpListServers").mockResolvedValue([]);
+  vi.spyOn(tauriApi, "mcpGetVaultOverrides").mockResolvedValue([]);
+  vi.spyOn(tauriApi, "mcpListCapabilities").mockResolvedValue({
+    tools: [],
+    resources: [],
+    resource_templates: [],
+    prompts: [],
+  });
+  vi.spyOn(tauriApi, "listToolApprovalPolicies").mockResolvedValue([]);
+}
+
+describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    useAiStore.getState().resetStore();
+    useMcpStore.getState().resetStore();
+    useVaultStore.getState().resetStore();
+    useEditorStore.setState({
+      theme: "light",
+      tabsEnabled: false,
+      sidebarOpen: true,
+      rightDrawerOpen: false,
+      rightDrawerTab: "outline",
+      commandPaletteOpen: false,
+      headingsByTab: {},
+      focusTitleTabId: null,
+    });
+    useEditorStore.getState().clearToast();
+  });
+
+  it("removes right AI sidebar & Assistant button, opens full-canvas AiWorkspaceView via Sidebar AI / Ctrl+I, supports @ context, / prompts, citations & Back/Forward", async () => {
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-ws-1",
+      title: "Summarize docs",
+      provider_id: "prov-openai",
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sessionId, role, contentJson, id) => ({
+        id: id ?? `msg-${Date.now()}`,
+        session_id: sessionId,
+        seq: 1,
+        role,
+        content_json: contentJson,
+        created_at: Date.now(),
+      }),
+    );
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([
+      {
+        rel_path: "docs/guide.md",
+        title: "Docs Guide",
+        icon: null,
+        snippet: "Guide text",
+        score: 1,
+        tags: [],
+        frontmatter: {},
+      },
+    ]);
+
+    const mcpResources: McpResourceItem[] = [
+      {
+        serverId: "gh",
+        serverName: "GitHub",
+        uri: "repo://mynotion/README.md",
+        name: "Repository README",
+      },
+    ];
+    const mcpPrompts: McpPromptItem[] = [
+      {
+        serverId: "gh",
+        serverName: "GitHub",
+        name: "review-notes",
+        description: "Review architecture notes",
+      },
+    ];
+    const onReadMcpResource = vi
+      .fn()
+      .mockResolvedValue("# README\nMyNotion project summary");
+    const onRunMcpPrompt = vi
+      .fn()
+      .mockResolvedValue("Summarize the attached context ");
+
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (_req, onEvent) => {
+        queueMicrotask(() => {
+          onEvent({
+            type: "text_delta",
+            text: "Reviewed! See [[docs/guide.md]] and `notes/alpha.md`.",
+          });
+          onEvent({ type: "done", stop_reason: "stop" });
+        });
+        return "stream-cite-1";
+      });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+
+    const readNoteSpy = vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "docs/guide.md",
+      content: "---\ntitle: Docs Guide\n---\n\nGuide body\n",
+      hash: "h-guide",
+      mtime_ms: 1000,
+    });
+
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      tree: [
+        {
+          rel_path: "docs",
+          name: "docs",
+          is_dir: true,
+          mtime_ms: 1000,
+          children: [
+            {
+              rel_path: "docs/guide.md",
+              name: "guide.md",
+              is_dir: false,
+              mtime_ms: 1000,
+              children: [],
+            },
+          ],
+        },
+      ],
+      notesCatalog: [
+        {
+          relPath: "notes/alpha.md",
+          title: "Alpha Note",
+          icon: null,
+          fileStem: "alpha",
+        },
+        {
+          relPath: "docs/guide.md",
+          title: "Docs Guide",
+          icon: null,
+          fileStem: "guide",
+        },
+      ],
+      openTabs: [
+        {
+          id: "tab-alpha",
+          relPath: "notes/alpha.md",
+          title: "Alpha Note",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "# Alpha Note\n\nActive note body\n",
+          savedContent: "# Alpha Note\n\nActive note body\n",
+          diskHash: "h-alpha",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-alpha",
+      navCurrent: { kind: "note", relPath: "notes/alpha.md" },
+    });
+
+    render(
+      <WorkspaceLayout
+        mcpResources={mcpResources}
+        mcpPrompts={mcpPrompts}
+        onReadMcpResource={onReadMcpResource}
+        onRunMcpPrompt={onRunMcpPrompt}
+      />,
+    );
+
+    // 1. Right <aside aria-label="AI Assistant Panel"> and top-bar Assistant button are completely gone
+    expect(screen.queryByLabelText("AI Assistant Panel")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Toggle AI Assistant Panel" }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Assistant" })).toBeNull();
+
+    // 2. Open full-canvas AI Hub via Left Sidebar AI button
+    const sidebar = screen.getByRole("complementary", { name: "Vault Sidebar" });
+    const aiBtn = within(sidebar).getByRole("button", { name: /^AI$/i });
+    fireEvent.click(aiBtn);
+
+    const workspace = await screen.findByTestId("ai-workspace-view");
+    expect(workspace).toBeTruthy();
+    expect(screen.getByRole("main").contains(workspace)).toBe(true);
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(
+      screen.getByRole("heading", { name: "AI Workspace" }),
+    ).toBeTruthy();
+    // TabBar shows AI Workspace breadcrumb
+    expect(
+      screen.getByRole("navigation", { name: "Page breadcrumbs" }).textContent,
+    ).toContain("AI Workspace");
+
+    // 3. Empty state renders 4 zero-emoji starter cards
+    expect(screen.getByText("Search & Summarize")).toBeTruthy();
+    expect(screen.getByText("Organize & Tag")).toBeTruthy();
+    expect(screen.getByText("Extract Open Tasks")).toBeTruthy();
+    expect(screen.getByText("Clean Up & Deduplicate")).toBeTruthy();
+
+    // 4. Verify "Include Last Active Note" pill is active and can be detached/toggled
+    const currentNoteToggle = screen.getByRole("button", {
+      name: "Include Last Active Note",
+    });
+    expect(currentNoteToggle.getAttribute("aria-pressed")).toBe("true");
+    expect(currentNoteToggle.textContent).toContain("Alpha Note");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Detach Alpha Note" }),
+    );
+    expect(currentNoteToggle.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(currentNoteToggle);
+    expect(currentNoteToggle.getAttribute("aria-pressed")).toBe("true");
+
+    // 5. Type `/` to test MCP PromptPicker integration
+    const input = screen.getByLabelText("Ask AI agent") as HTMLTextAreaElement;
+    fireEvent.change(input, {
+      target: { value: "/rev", selectionStart: 4 },
+    });
+    const promptOption = await screen.findByRole("option", {
+      name: /review-notes/i,
+    });
+    await act(async () => {
+      fireEvent.click(promptOption);
+    });
+    expect(onRunMcpPrompt).toHaveBeenCalledTimes(1);
+    expect(input.value).toContain("Summarize the attached context");
+
+    // 6. Type `@` to test ContextPicker for folders & MCP resources
+    const afterPrompt = `${input.value}@doc`;
+    fireEvent.change(input, {
+      target: { value: afterPrompt, selectionStart: afterPrompt.length },
+    });
+    const folderOption = await screen.findByRole("option", {
+      name: /docs.*Folder/i,
+    });
+    fireEvent.click(folderOption);
+
+    fireEvent.click(screen.getByRole("button", { name: "Add context with @" }));
+    const mcpOption = await screen.findByRole("option", {
+      name: /Repository README/i,
+    });
+    fireEvent.click(mcpOption);
+
+    // IME composition Enter must NOT submit early
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(streamSpy).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(input);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+
+    await waitFor(() => {
+      expect(streamSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const sentUserMessage = streamSpy.mock.calls[0]?.[0].messages.at(-1);
+    expect(sentUserMessage?.content).toContain("Active note body");
+    expect(sentUserMessage?.content).toContain("[Attached Folder: docs]");
+    expect(sentUserMessage?.content).toContain("MyNotion project summary");
+
+    // 7. Click note citation -> opens note, pushes ai_hub to navBackStack, and Back (< / Alt+Left) returns to AiWorkspaceView
+    const citeBtn = await screen.findByRole("button", {
+      name: "docs/guide.md",
+    });
+    await act(async () => {
+      fireEvent.click(citeBtn);
+    });
+
+    expect(readNoteSpy).toHaveBeenCalledWith("docs/guide.md");
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(
+      useVaultStore.getState().openTabs.some((t) => t.relPath === "docs/guide.md"),
+    ).toBe(true);
+
+    // Back via TabBar button returns to AiWorkspaceView
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Go Back" }));
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(await screen.findByTestId("ai-workspace-view")).toBeTruthy();
+
+    // Ctrl+I toggles AI Hub closed -> Alt+Left / Ctrl+I reopens
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "i", ctrlKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(screen.queryByTestId("ai-workspace-view")).toBeNull();
+
+    // Ctrl+I blocked when CommandPalette modal is open
+    act(() => {
+      useEditorStore.getState().setCommandPaletteOpen(true);
+    });
+    fireEvent.keyDown(window, { key: "i", ctrlKey: true });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    act(() => {
+      useEditorStore.getState().setCommandPaletteOpen(false);
+    });
+
+    // Ctrl+I opens AI Hub cleanly once modal closes
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "i", ctrlKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+  });
+
+  it("creates, switches, searches, renames, and deletes persisted sessions in the 220px rail, renders MCP server count, and handles Stop/Vault switch", async () => {
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([
+      TEST_PROVIDER,
+      SECOND_PROVIDER,
+    ]);
+    vi.spyOn(tauriApi, "mcpListServers").mockResolvedValue([
+      {
+        id: "gh",
+        name: "GitHub",
+        transport: "stdio",
+        enabled: true,
+        vault_enabled: null,
+        effective_enabled: true,
+        command: "npx",
+        args: [],
+        env: {},
+        url: null,
+        headers: {},
+        auth_type: "none",
+        oauth_client_id: null,
+        oauth_authenticated: false,
+        status: "connected",
+        error: null,
+        protocol_version: "2024-11-05",
+        server_info: null,
+        tool_count: 2,
+        resource_count: 1,
+        prompt_count: 1,
+      },
+    ]);
+
+    let sessionsVaultA: tauriApi.ChatSessionRecord[] = [
+      {
+        id: "a-1",
+        title: "Vault A First Chat",
+        provider_id: "prov-openai",
+        created_at: 1000,
+        updated_at: 2000,
+      },
+      {
+        id: "a-2",
+        title: "Vault A Second Chat",
+        provider_id: "prov-claude",
+        created_at: 900,
+        updated_at: 1500,
+      },
+    ];
+    const sessionsVaultB: tauriApi.ChatSessionRecord[] = [
+      {
+        id: "b-1",
+        title: "Vault B Research",
+        provider_id: "prov-openai",
+        created_at: 3000,
+        updated_at: 3000,
+      },
+    ];
+
+    let activeVault = "A";
+    vi.spyOn(tauriApi, "chatListSessions").mockImplementation(async () =>
+      activeVault === "A" ? sessionsVaultA : sessionsVaultB,
+    );
+    vi.spyOn(tauriApi, "chatCreateSession").mockImplementation(async (title) => {
+      const created: tauriApi.ChatSessionRecord = {
+        id: "a-new",
+        title: title || "New Chat",
+        provider_id: "prov-openai",
+        created_at: 2500,
+        updated_at: 2500,
+      };
+      sessionsVaultA = [created, ...sessionsVaultA];
+      return created;
+    });
+    vi.spyOn(tauriApi, "chatRenameSession").mockImplementation(
+      async (sid, title) => {
+        const updated: tauriApi.ChatSessionRecord = {
+          ...(sessionsVaultA.find((s) => s.id === sid) ?? sessionsVaultA[0]),
+          title,
+          updated_at: 2600,
+        };
+        sessionsVaultA = sessionsVaultA.map((s) => (s.id === sid ? updated : s));
+        return updated;
+      },
+    );
+    vi.spyOn(tauriApi, "chatListMessages").mockImplementation(async (sid) => {
+      if (sid === "a-1") {
+        return [
+          {
+            id: "m-a1",
+            session_id: "a-1",
+            seq: 1,
+            role: "assistant",
+            content_json: JSON.stringify({ text: "Hello from Vault A session 1" }),
+            created_at: 1000,
+          },
+        ];
+      }
+      if (sid === "a-2") {
+        return [
+          {
+            id: "m-a2",
+            session_id: "a-2",
+            seq: 1,
+            role: "assistant",
+            content_json: JSON.stringify({ text: "Hello from Vault A session 2" }),
+            created_at: 1000,
+          },
+        ];
+      }
+      if (sid === "b-1") {
+        return [
+          {
+            id: "m-b1",
+            session_id: "b-1",
+            seq: 1,
+            role: "assistant",
+            content_json: JSON.stringify({ text: "Isolated Vault B history" }),
+            created_at: 3000,
+          },
+        ];
+      }
+      return [];
+    });
+    vi.spyOn(tauriApi, "chatUpdateSessionProvider").mockImplementation(
+      async (sid, pid) => ({
+        ...(sessionsVaultA.find((s) => s.id === sid) ?? sessionsVaultA[0]),
+        provider_id: pid ?? null,
+      }),
+    );
+    const deleteSessionSpy = vi
+      .spyOn(tauriApi, "chatDeleteSession")
+      .mockResolvedValue();
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER, SECOND_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+    });
+
+    render(<AiWorkspaceView />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Hello from Vault A session 1")).toBeTruthy();
+      expect(screen.getByLabelText("Active MCP servers: 1")).toBeTruthy();
+    });
+
+    const input = screen.getByLabelText("Ask AI agent") as HTMLTextAreaElement;
+    // Empty state is hidden while a-1 has messages; create new chat to verify empty state starter cards
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "New Chat" }));
+    });
+    expect(screen.getByText("Search & Summarize")).toBeTruthy();
+    fireEvent.click(screen.getByText("Organize & Tag"));
+    expect(input.value.length).toBeGreaterThan(10);
+
+    // Search sessions in rail
+    const searchInput = screen.getByLabelText("Search chat sessions");
+    fireEvent.change(searchInput, { target: { value: "Second" } });
+    expect(screen.queryByRole("button", { name: "Vault A First Chat" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Vault A Second Chat" }));
+    await waitFor(() => {
+      expect(screen.getByText("Hello from Vault A session 2")).toBeTruthy();
+    });
+    fireEvent.change(searchInput, { target: { value: "" } });
+
+    // Inline rename session a-2
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Vault A Second Chat" }),
+    );
+    const renameInput = screen.getByLabelText("Rename chat session");
+    fireEvent.change(renameInput, { target: { value: "Renamed Strategy Chat" } });
+    await act(async () => {
+      fireEvent.submit(renameInput.closest("form")!);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Renamed Strategy Chat" })).toBeTruthy();
+    });
+
+    // Switch model profile
+    const modelSelect = screen.getByLabelText(
+      "AI model profile",
+    ) as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(modelSelect, { target: { value: "prov-claude" } });
+    });
+    expect(useAiStore.getState().activeProviderId).toBe("prov-claude");
+
+    // Live Stop button during hung stream
+    const abortSpy = vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sid, role, json, id) => ({
+        id: id ?? "u-1",
+        session_id: sid,
+        seq: 2,
+        role,
+        content_json: json,
+        created_at: Date.now(),
+      }),
+    );
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Streaming half response..." });
+      });
+      return "live-hung-stream";
+    });
+
+    fireEvent.change(input, { target: { value: "Tell me more" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+
+    const stopBtn = await screen.findByRole("button", {
+      name: "Stop AI response",
+    });
+    // While busy, session switch/rename/delete buttons are disabled
+    const switchOtherBtn = screen.getByRole("button", {
+      name: "Vault A First Chat",
+    }) as HTMLButtonElement;
+    expect(switchOtherBtn.disabled).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(stopBtn);
+    });
+    expect(abortSpy).toHaveBeenCalledWith("live-hung-stream");
+    expect(useAiStore.getState().agentStatus).toBe("idle");
+
+    // Switch Vault from Vault A -> Vault B: clears Vault A messages and loads Vault B's sessions
+    activeVault = "B";
+    await act(async () => {
+      useVaultStore.setState({
+        vaultPath: "D:/VaultB",
+        vaultHash: "hash-b",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Isolated Vault B history")).toBeTruthy();
+    });
+    expect(screen.queryByText("Hello from Vault A session 2")).toBeNull();
+
+    // Delete session in Vault B
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Delete Vault B Research" }),
+      );
+    });
+    expect(deleteSessionSpy).toHaveBeenCalledWith("b-1");
+  });
+
+  it("enforces destructive delete_note guard (never Always Allow, red Trash warning + Approve Delete) while edit_note retains Always Allow and Revert, plus app badge", async () => {
+    const onApprove = vi.fn();
+    const onReject = vi.fn();
+    const onAlwaysAllow = vi.fn();
+
+    // 1. delete_note card: red destructive warning, Approve Delete + Reject, NEVER Always Allow
+    const { rerender } = render(
+      <ToolApprovalCard
+        isActiveApproval={true}
+        onApprove={onApprove}
+        onReject={onReject}
+        onAlwaysAllow={onAlwaysAllow}
+        toolCall={{
+          id: "tc-del-1",
+          name: "delete_note",
+          source: "vault",
+          requireAlwaysConfirm: true,
+          args: { rel_path: "notes/obsolete.md" },
+          rawArguments: '{"rel_path":"notes/obsolete.md"}',
+          mutating: true,
+          status: "awaiting_approval",
+          summary: "Move 'notes/obsolete.md' to OS Trash",
+          affectedPaths: ["notes/obsolete.md"],
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Moves to OS Trash · Reversible via Undo")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Approve Delete" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Always Allow in This Vault" }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+
+    // Even if requireAlwaysConfirm was omitted on delete_note, toolName === "delete_note" still hides Always Allow
+    rerender(
+      <ToolApprovalCard
+        isActiveApproval={true}
+        onApprove={onApprove}
+        onReject={onReject}
+        onAlwaysAllow={onAlwaysAllow}
+        toolCall={{
+          id: "tc-del-2",
+          name: "delete_note",
+          source: "vault",
+          args: { rel_path: "notes/obsolete.md" },
+          rawArguments: '{"rel_path":"notes/obsolete.md"}',
+          mutating: true,
+          status: "awaiting_approval",
+          summary: "Move 'notes/obsolete.md' to OS Trash",
+        }}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Always Allow in This Vault" }),
+    ).toBeNull();
+
+    // 2. Non-delete tool with requireAlwaysConfirm: true also hides Always Allow
+    rerender(
+      <ToolApprovalCard
+        isActiveApproval={true}
+        onApprove={onApprove}
+        onReject={onReject}
+        onAlwaysAllow={onAlwaysAllow}
+        toolCall={{
+          id: "tc-confirm-custom",
+          name: "custom_dangerous_op",
+          source: "mcp",
+          requireAlwaysConfirm: true,
+          args: { target: "all" },
+          rawArguments: '{"target":"all"}',
+          mutating: true,
+          status: "awaiting_approval",
+          summary: "Confirm dangerous op",
+        }}
+      />,
+    );
+    expect(screen.getByText("MCP")).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Always Allow in This Vault" }),
+    ).toBeNull();
+
+    // 3. App source tool renders clean App badge
+    rerender(
+      <ToolApprovalCard
+        toolCall={{
+          id: "tc-app-1",
+          name: "app_set_ui_preferences",
+          source: "app",
+          args: { theme: "dark" },
+          rawArguments: '{"theme":"dark"}',
+          mutating: false,
+          status: "applied",
+          summary: "Updated UI preferences",
+        }}
+      />,
+    );
+    expect(screen.getByText("App")).toBeTruthy();
+    expect(screen.getByText("Updated UI preferences")).toBeTruthy();
+
+    // 4. Full edit_note flow with Always Allow in This Vault, diff preview, and one-click Undo Change (Revert)
+    cleanup();
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([
+      EDIT_TOOL_DEF,
+      DELETE_TOOL_DEF,
+    ]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("ask");
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-diff",
+      title: "Edit alpha",
+      provider_id: "prov-openai",
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sessionId, role, contentJson, id) => ({
+        id: id ?? `m-${Date.now()}`,
+        session_id: sessionId,
+        seq: 1,
+        role,
+        content_json: contentJson,
+        created_at: Date.now(),
+      }),
+    );
+    const updateMsgSpy = vi
+      .spyOn(tauriApi, "chatUpdateMessage")
+      .mockImplementation(async (id, contentJson) => ({
+        id,
+        session_id: "sess-diff",
+        seq: 1,
+        role: "assistant",
+        content_json: contentJson,
+        created_at: Date.now(),
+      }));
+    const writeNoteSpy = vi.spyOn(tauriApi, "writeNoteFile").mockResolvedValue({
+      rel_path: "notes/alpha.md",
+      hash: "h-flushed",
+      mtime_ms: 2000,
+    });
+    const readNoteSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "notes/alpha.md",
+        content: "# Alpha\n\nUpdated line\n",
+        hash: "h-applied",
+        mtime_ms: 3000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "notes/alpha.md",
+        content: "# Alpha\n\nDirty user line\n",
+        hash: "h-reverted",
+        mtime_ms: 4000,
+      });
+
+    const previewRes: VaultToolResult = {
+      tool_name: "edit_note",
+      mutating: true,
+      preview_only: true,
+      applied: false,
+      summary: "Preview edit to 'notes/alpha.md'",
+      data: { rel_path: "notes/alpha.md" },
+      diffs: [
+        {
+          rel_path: "notes/alpha.md",
+          previous_rel_path: null,
+          kind: "edit",
+          unified_diff:
+            "--- a/notes/alpha.md\n+++ b/notes/alpha.md\n@@ -1,3 +1,3 @@\n # Alpha\n \n-Dirty user line\n+Updated line\n",
+          additions: 1,
+          deletions: 1,
+        },
+      ],
+      snapshot_id: null,
+      affected_paths: ["notes/alpha.md"],
+    };
+    const appliedRes: VaultToolResult = {
+      ...previewRes,
+      preview_only: false,
+      applied: true,
+      summary: "Updated 'notes/alpha.md'",
+      snapshot_id: "snap-alpha-1",
+    };
+
+    const execVaultSpy = vi
+      .spyOn(tauriApi, "executeVaultTool")
+      .mockImplementation(async (_name, _args, previewOnly) =>
+        previewOnly ? previewRes : appliedRes,
+      );
+    const revertSpy = vi
+      .spyOn(tauriApi, "revertAiSnapshot")
+      .mockResolvedValue(["notes/alpha.md"]);
+
+    let turn = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      turn += 1;
+      if (turn === 1) {
+        queueMicrotask(() => {
+          onEvent({ type: "tool_call_start", id: "call-alpha-edit", name: "edit_note" });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "call-alpha-edit",
+            args_delta: JSON.stringify({
+              rel_path: "notes/alpha.md",
+              old_text: "Dirty user line",
+              new_text: "Updated line",
+            }),
+          });
+          onEvent({ type: "tool_call_end", id: "call-alpha-edit" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "stream-edit-1";
+      }
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Applied edit to [[notes/alpha.md]]." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "stream-edit-2";
+    });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      openTabs: [
+        {
+          id: "tab-alpha",
+          relPath: "notes/alpha.md",
+          title: "Alpha",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "# Alpha\n\nDirty user line\n",
+          savedContent: "# Alpha\n\nOriginal\n",
+          diskHash: "h-orig",
+          diskMtimeMs: 1000,
+          isDirty: true,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-alpha",
+    });
+
+    render(<AiWorkspaceView />);
+
+    const input = screen.getByLabelText("Ask AI agent");
+    fireEvent.change(input, { target: { value: "Improve wording in alpha.md" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+
+    const approveBtn = await screen.findByRole("button", { name: "Approve" });
+    expect(
+      screen.getByRole("button", { name: "Always Allow in This Vault" }),
+    ).toBeTruthy();
+    expect(screen.getByText("Dirty user line")).toBeTruthy();
+    expect(screen.getByText("Updated line")).toBeTruthy();
+    expect(writeNoteSpy).toHaveBeenCalledWith(
+      "notes/alpha.md",
+      "# Alpha\n\nDirty user line\n",
+    );
+
+    await act(async () => {
+      fireEvent.click(approveBtn);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Applied edit to/i)).toBeTruthy();
+    });
+    expect(execVaultSpy).toHaveBeenCalledTimes(2);
+    expect(useVaultStore.getState().openTabs[0]?.content).toBe(
+      "# Alpha\n\nUpdated line\n",
+    );
+
+    const undoBtn = screen.getByRole("button", { name: "Undo Change" });
+    await act(async () => {
+      fireEvent.click(undoBtn);
+    });
+
+    expect(revertSpy).toHaveBeenCalledWith("snap-alpha-1");
+    expect(readNoteSpy).toHaveBeenCalledTimes(2);
+    expect(useVaultStore.getState().openTabs[0]?.content).toBe(
+      "# Alpha\n\nDirty user line\n",
+    );
+    expect(updateMsgSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Reverted")).toBeTruthy();
+  });
+
+  it("executes app_set_ui_preferences without approval, defers app_open_note behind edit_note approval, shows recovery banner when leaving AI Hub while awaiting approval, and surfaces single-page conflict cleanly", async () => {
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([EDIT_TOOL_DEF]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("ask");
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-app-1",
+      title: "App Control",
+      provider_id: "prov-openai",
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sessionId, role, contentJson, id) => ({
+        id: id ?? `msg-${Date.now()}-${Math.random()}`,
+        session_id: sessionId,
+        seq: 1,
+        role,
+        content_json: contentJson,
+        created_at: Date.now(),
+      }),
+    );
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: `---\ntitle: ${relPath.replace(/\.md$/, "")}\n---\n\nBody\n`,
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+    vi.spyOn(tauriApi, "executeVaultTool").mockImplementation(
+      async (_name, _args, previewOnly) => ({
+        tool_name: "edit_note",
+        mutating: true,
+        preview_only: Boolean(previewOnly),
+        applied: !previewOnly,
+        summary: previewOnly ? "Preview edit Target.md" : "Edited Target.md",
+        data: { rel_path: "Target.md" },
+        diffs: [
+          {
+            rel_path: "Target.md",
+            previous_rel_path: null,
+            kind: "edit",
+            unified_diff: "--- a/Target.md\n+++ b/Target.md\n@@ -1 +1 @@\n-old\n+new\n",
+            additions: 1,
+            deletions: 1,
+          },
+        ],
+        snapshot_id: previewOnly ? null : "snap-target-1",
+        affected_paths: ["Target.md"],
+      }),
+    );
+
+    let turn = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      turn += 1;
+      if (turn === 1) {
+        // First turn: app_set_ui_preferences auto-executes without approval
+        queueMicrotask(() => {
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-theme",
+            name: "app_set_ui_preferences",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-theme",
+            args_delta: '{"theme":"dark"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-theme" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "s-app-1";
+      }
+      if (turn === 2) {
+        queueMicrotask(() => {
+          onEvent({ type: "text_delta", text: "Switched to dark theme." });
+          onEvent({ type: "done", stop_reason: "stop" });
+        });
+        return "s-app-2";
+      }
+      if (turn === 3) {
+        // Second user prompt: app_open_note + edit_note in same turn
+        queueMicrotask(() => {
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-open",
+            name: "app_open_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-open",
+            args_delta: '{"rel_path":"Target.md"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-open" });
+
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-edit",
+            name: "edit_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-edit",
+            args_delta: '{"rel_path":"Target.md","old_text":"old","new_text":"new"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-edit" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "s-app-3";
+      }
+      if (turn === 4) {
+        queueMicrotask(() => {
+          onEvent({ type: "text_delta", text: "Edited and opened Target." });
+          onEvent({ type: "done", stop_reason: "stop" });
+        });
+        return "s-app-4";
+      }
+      // Conflict turn
+      if (turn === 5) {
+        queueMicrotask(() => {
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-open-conflict",
+            name: "app_open_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-open-conflict",
+            args_delta: '{"rel_path":"Other.md"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-open-conflict" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "s-app-5";
+      }
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Attempting to open Other." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "s-app-6";
+    });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      notesCatalog: [
+        { relPath: "Home.md", title: "Home", icon: null, fileStem: "Home" },
+        { relPath: "Target.md", title: "Target", icon: null, fileStem: "Target" },
+        { relPath: "Other.md", title: "Other", icon: null, fileStem: "Other" },
+      ],
+      openTabs: [
+        {
+          id: "tab-home",
+          relPath: "Home.md",
+          title: "Home",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "# Home\n",
+          savedContent: "# Home\n",
+          diskHash: "h-home",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-home",
+      navCurrent: { kind: "note", relPath: "Home.md" },
+    });
+
+    render(<WorkspaceLayout />);
+
+    // Open AI Hub
+    fireEvent.click(screen.getByRole("button", { name: /^AI$/i }));
+    expect(await screen.findByTestId("ai-workspace-view")).toBeTruthy();
+
+    // 1. app_set_ui_preferences toggles dark theme automatically without approval
+    const input = screen.getByLabelText("Ask AI agent");
+    fireEvent.change(input, { target: { value: "Switch to dark theme" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Switched to dark theme.")).toBeTruthy();
+    });
+    expect(useEditorStore.getState().theme).toBe("dark");
+    expect(screen.getByText("App")).toBeTruthy();
+
+    // 2. app_open_note + edit_note pauses at awaiting_approval BEFORE navigating away
+    fireEvent.change(input, { target: { value: "Edit and open Target" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+
+    await waitFor(() => {
+      expect(useAiStore.getState().agentStatus).toBe("awaiting_approval");
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(screen.getByTestId("sidebar-ai-busy-dot")).toBeTruthy();
+
+    // Manually leave AI Hub (e.g., click Home in Sidebar) while awaiting_approval -> recovery banner appears!
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("Home.md");
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    const recoveryBanner = await screen.findByTestId("ai-approval-recovery-banner");
+    expect(recoveryBanner.textContent).toContain("AI is waiting for your approval");
+
+    // Click "Open AI Workspace" in the recovery banner -> returns directly to AI Workspace
+    fireEvent.click(
+      within(recoveryBanner).getByRole("button", { name: "Open AI Workspace" }),
+    );
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(screen.queryByTestId("ai-approval-recovery-banner")).toBeNull();
+
+    // Approve edit_note -> completes turn -> executes queued app_open_note -> opens Target.md + shows toast!
+    const approveBtn = await screen.findByRole("button", { name: "Approve" });
+    await act(async () => {
+      fireEvent.click(approveBtn);
+    });
+
+    await waitFor(() => {
+      expect(useVaultStore.getState().aiHubOpen).toBe(false);
+      expect(
+        useVaultStore.getState().openTabs.some((t) => t.relPath === "Target.md"),
+      ).toBe(true);
+    });
+    expect(useEditorStore.getState().statusToast?.message).toContain(
+      "AI opened Target · Press ‹ to return to AI",
+    );
+
+    // 3. Single-page conflict blocks post-turn app_open_note -> keeps AI Hub open & surfaces warning/error toast cleanly
+    const targetTabId = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "Target.md")!.id;
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === targetTabId
+            ? {
+                ...t,
+                isDirty: true,
+                conflict: {
+                  diskContent: "disk",
+                  diskHash: "h-disk",
+                  diskMtimeMs: 2000,
+                  detectedAt: 2000,
+                },
+              }
+            : t,
+        ),
+      }));
+      useVaultStore.getState().openAiHub();
+    });
+
+    const input2 = await screen.findByLabelText("Ask AI agent");
+    fireEvent.change(input2, { target: { value: "Open Other.md" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Attempting to open Other.")).toBeTruthy();
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(useEditorStore.getState().statusToast).not.toBeNull();
+  });
+
+  it("renders zero decorative emojis in Starter cards & ContextPicker, and preserves resolveNoteCitationPath behavior", async () => {
+    expect(resolveNoteCitationPath("docs/guide#Heading", [])).toBe(
+      "docs/guide.md",
+    );
+    expect(resolveNoteCitationPath("[[docs/guide#Heading|Guide]]", [])).toBe(
+      "docs/guide.md",
+    );
+
+    setupCommonWorkspaceMocks();
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      notesCatalog: [
+        {
+          relPath: "notes/rocket.md",
+          title: "Rocket Plan",
+          icon: "🚀",
+          fileStem: "rocket",
+        },
+      ],
+    });
+
+    render(<AiWorkspaceView />);
+    fireEvent.click(screen.getByRole("button", { name: "Add context with @" }));
+    const noteOption = await screen.findByRole("option", {
+      name: /Rocket Plan/i,
+    });
+    expect(noteOption).toBeTruthy();
+    expect(screen.queryByText("🚀")).toBeNull();
+  });
+
+  it("blocks approval on conflicted open tabs, executes post-turn app_open_modal & app_open_folder_view, and aborts active AI runs on WorkspaceLayout unmount", async () => {
+    // 1. Conflicted open tab blocks Approve & Always Allow on ToolApprovalCard
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      openTabs: [
+        {
+          id: "tab-conflicted",
+          relPath: "notes/conflict.md",
+          title: "Conflict Note",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "local unsaved",
+          savedContent: "orig",
+          diskHash: "h1",
+          diskMtimeMs: 1000,
+          isDirty: true,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: {
+            diskContent: "disk modified",
+            diskHash: "h2",
+            diskMtimeMs: 2000,
+            detectedAt: 2000,
+          },
+          deletedOnDisk: false,
+        },
+      ],
+    });
+
+    const onApprove = vi.fn();
+    const onReject = vi.fn();
+    const onAlwaysAllow = vi.fn();
+
+    render(
+      <ToolApprovalCard
+        isActiveApproval={true}
+        onApprove={onApprove}
+        onReject={onReject}
+        onAlwaysAllow={onAlwaysAllow}
+        toolCall={{
+          id: "tc-conf-1",
+          name: "edit_note",
+          source: "vault",
+          args: { rel_path: "notes/conflict.md" },
+          rawArguments: '{"rel_path":"notes/conflict.md"}',
+          mutating: true,
+          status: "awaiting_approval",
+          summary: "Preview edit to 'notes/conflict.md'",
+          affectedPaths: ["notes/conflict.md"],
+          diffs: [
+            {
+              rel_path: "notes/conflict.md",
+              previous_rel_path: null,
+              kind: "edit",
+              unified_diff:
+                "--- a/notes/conflict.md\n+++ b/notes/conflict.md\n@@ -1 +1 @@\n-a\n+b\n",
+              additions: 1,
+              deletions: 1,
+            },
+          ],
+        }}
+      />,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("notes/conflict.md");
+    expect(
+      (screen.getByRole("button", { name: "Approve" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Always Allow in This Vault",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Reject" }));
+    expect(onReject).toHaveBeenCalledTimes(1);
+    expect(onApprove).not.toHaveBeenCalled();
+    cleanup();
+
+    // 2. Post-turn app_open_folder_view, app_open_modal(settings), and unmount abort
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-post-modal",
+      title: "Post Turn",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sid, role, json, id) => ({
+        id: id ?? `msg-${Date.now()}-${Math.random()}`,
+        session_id: sid,
+        seq: 1,
+        role,
+        content_json: json,
+        created_at: Date.now(),
+      }),
+    );
+    const abortSpy = vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async () => "hung-unmount");
+
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      tree: [
+        {
+          rel_path: "Docs",
+          name: "Docs",
+          is_dir: true,
+          mtime_ms: 1000,
+          children: [],
+        },
+      ],
+    });
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+
+    const { unmount } = render(<WorkspaceLayout />);
+
+    // Open folder view via pendingPostTurnAction
+    act(() => {
+      useVaultStore.getState().openAiHub();
+      useAiStore.setState({
+        pendingPostTurnAction: {
+          kind: "open_folder_view",
+          folderRel: "Docs",
+          mode: "kanban",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(useVaultStore.getState().aiHubOpen).toBe(false);
+      expect(useVaultStore.getState().activeFolderView).toEqual({
+        folderRel: "Docs",
+        mode: "kanban",
+      });
+    });
+
+    // Open Settings modal (mcp tab) via pendingPostTurnAction
+    act(() => {
+      useAiStore.setState({
+        pendingPostTurnAction: {
+          kind: "open_modal",
+          modal: "settings",
+          settingsTab: "mcp",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("tab", { name: "MCP Servers" }).getAttribute("aria-selected"),
+      ).toBe("true");
+    });
+
+    // Unmount aborts active AI stream cleanly
+    let hungPromise!: Promise<void>;
+    await act(async () => {
+      hungPromise = useAiStore
+        .getState()
+        .sendPrompt({ text: "Hung on unmount" });
+      await vi.waitFor(() => {
+        expect(streamSpy).toHaveBeenCalledTimes(1);
+      });
+    });
+    expect(useAiStore.getState().agentStatus).toBe("streaming");
+    act(() => {
+      unmount();
+    });
+    await hungPromise;
+    expect(abortSpy).toHaveBeenCalledWith("hung-unmount");
+    expect(useAiStore.getState().agentStatus).toBe("idle");
+    expect(useAiStore.getState().activeVaultKey).toBeNull();
+  });
+});

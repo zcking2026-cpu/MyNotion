@@ -13,6 +13,7 @@ import {
   Plus,
   Search,
   Settings,
+  Sparkles,
   Star,
   Sun,
   Table2,
@@ -28,6 +29,7 @@ import {
   type PageTreeNode,
 } from "../../lib/pageTree";
 import { pickVaultFolder, toggleMaximizeWindow } from "../../lib/tauri";
+import { useAiStore } from "../../stores/aiStore";
 import { useEditorStore } from "../../stores/editorStore";
 import { noteStemFromPath, useVaultStore } from "../../stores/vaultStore";
 
@@ -67,7 +69,9 @@ export function Sidebar({
   const activeTabId = useVaultStore((s) => s.activeTabId);
   const splitTabId = useVaultStore((s) => s.splitTabId);
   const activeFolderView = useVaultStore((s) => s.activeFolderView);
+  const aiHubOpen = useVaultStore((s) => s.aiHubOpen);
 
+  const openAiHub = useVaultStore((s) => s.openAiHub);
   const openVault = useVaultStore((s) => s.openVault);
   const createStarterVault = useVaultStore((s) => s.createStarterVault);
   const closeVault = useVaultStore((s) => s.closeVault);
@@ -85,6 +89,7 @@ export function Sidebar({
   const setCommandPaletteOpen = useEditorStore((s) => s.setCommandPaletteOpen);
   const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
   const showToast = useEditorStore((s) => s.showToast);
+  const agentStatus = useAiStore((s) => s.agentStatus);
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
@@ -309,6 +314,7 @@ export function Sidebar({
     const expanded = isNodeExpanded(node, depth);
     const virtualPath = `${node.childDirRel}.md`;
     const isNoteActive =
+      !aiHubOpen &&
       !activeFolderView &&
       ((node.noteRelPath !== null &&
         (node.noteRelPath === activeNoteRel ||
@@ -317,6 +323,7 @@ export function Sidebar({
           (activeNoteRel?.toLowerCase() === virtualPath.toLowerCase() ||
             splitNoteRel?.toLowerCase() === virtualPath.toLowerCase())));
     const isDbActive =
+      !aiHubOpen &&
       activeFolderView?.folderRel === node.childDirRel &&
       activeFolderView.mode !== "documents";
     const isActive = isNoteActive || isDbActive;
@@ -819,6 +826,41 @@ export function Sidebar({
 
         <button
           type="button"
+          onClick={() => openAiHub(useAiStore.getState().activeSessionId)}
+          aria-current={aiHubOpen ? "page" : undefined}
+          title="Open AI Workspace (Ctrl+I)"
+          className={`flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] transition-colors ${
+            aiHubOpen
+              ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+              : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Sparkles
+              className={`h-3.5 w-3.5 ${
+                aiHubOpen ? "text-[var(--mn-accent)]" : "text-[var(--mn-muted)]"
+              }`}
+              strokeWidth={1.6}
+            />
+            <span>AI</span>
+            {agentStatus !== "idle" && (
+              <span
+                data-testid="sidebar-ai-busy-dot"
+                aria-label="AI is active"
+                className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--mn-accent)]"
+              />
+            )}
+          </span>
+          <span
+            aria-hidden="true"
+            className="font-mono text-[10.5px] text-[var(--mn-muted)]"
+          >
+            Ctrl I
+          </span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => void handleCreateInstantPage("")}
           className="flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
@@ -856,6 +898,7 @@ export function Sidebar({
                 const meta = catalogMap.get(favRel);
                 const title = meta?.title || noteStemFromPath(favRel);
                 const isFavActive =
+                  !aiHubOpen &&
                   !activeFolderView &&
                   (favRel === activeNoteRel || favRel === splitNoteRel);
                 return (

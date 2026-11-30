@@ -13,11 +13,13 @@ import {
   Save,
   Search,
   Settings,
+  Sparkles,
   Sun,
   Terminal,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { type SearchHit, searchNotes } from "../../lib/tauri";
+import { useAiStore } from "../../stores/aiStore";
 import { useEditorStore } from "../../stores/editorStore";
 import { useVaultStore } from "../../stores/vaultStore";
 
@@ -73,6 +75,7 @@ export function CommandPalette({
   const closeVault = useVaultStore((s) => s.closeVault);
   const navigateBack = useVaultStore((s) => s.navigateBack);
   const navigateForward = useVaultStore((s) => s.navigateForward);
+  const openAiHub = useVaultStore((s) => s.openAiHub);
 
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
@@ -98,6 +101,15 @@ export function CommandPalette({
 
   const commands = useMemo<PaletteCommand[]>(() => {
     const list: PaletteCommand[] = [
+      {
+        id: "cmd:ai-workspace",
+        label: "Open AI Workspace",
+        shortcut: "Ctrl+I",
+        icon: <Sparkles className="h-4 w-4" strokeWidth={1.6} />,
+        run: () => {
+          openAiHub(useAiStore.getState().activeSessionId);
+        },
+      },
       {
         id: "cmd:new-note",
         label: "Create New Note",
@@ -228,6 +240,7 @@ export function CommandPalette({
     onOpenExport,
     onOpenHistory,
     onOpenSettings,
+    openAiHub,
     setFocusTitleTabId,
     theme,
     toggleRightDrawer,

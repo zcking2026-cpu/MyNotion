@@ -7,7 +7,9 @@ import {
   Loader2,
   RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -229,6 +231,8 @@ export function ToolApprovalCard({
     }
   }, [toolCall.args, toolCall.rawArguments]);
 
+  const isDeleteTool = toolCall.name === "delete_note";
+  const hideAlwaysAllow = Boolean(toolCall.requireAlwaysConfirm || isDeleteTool);
   const hasDiffs = (toolCall.diffs?.length ?? 0) > 0;
   const showBody =
     expanded || toolCall.status === "awaiting_approval" || isActiveApproval;
@@ -258,7 +262,9 @@ export function ToolApprovalCard({
       data-testid={`tool-card-${toolCall.id}`}
       className={`my-1.5 rounded-xl border text-xs transition-colors ${
         toolCall.status === "awaiting_approval"
-          ? "border-[#b25000]/30 bg-[#b25000]/[0.04] dark:border-[#ff9f0a]/35 dark:bg-[#ff9f0a]/[0.07]"
+          ? isDeleteTool
+            ? "border-[#d70015]/35 bg-[#d70015]/[0.04] dark:border-[#ff453a]/40 dark:bg-[#ff453a]/[0.07]"
+            : "border-[#b25000]/30 bg-[#b25000]/[0.04] dark:border-[#ff9f0a]/35 dark:bg-[#ff9f0a]/[0.07]"
           : "border-[var(--mn-border)] bg-[var(--mn-surface)]"
       }`}
     >
@@ -273,8 +279,18 @@ export function ToolApprovalCard({
           ) : (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" strokeWidth={1.6} />
           )}
-          {hasDiffs ? (
+          {isDeleteTool ? (
+            <Trash2
+              className="h-3.5 w-3.5 shrink-0 text-[#d70015] dark:text-[#ff453a]"
+              strokeWidth={1.6}
+            />
+          ) : hasDiffs ? (
             <FileDiff className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]" strokeWidth={1.6} />
+          ) : toolCall.source === "app" ? (
+            <SlidersHorizontal
+              className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
+              strokeWidth={1.6}
+            />
           ) : (
             <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" strokeWidth={1.6} />
           )}
@@ -284,6 +300,14 @@ export function ToolApprovalCard({
           {toolCall.source === "mcp" && (
             <span className="shrink-0 rounded-md bg-[var(--mn-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-accent)]">
               MCP
+            </span>
+          )}
+          {toolCall.source === "app" && (
+            <span
+              title="Workspace App Control"
+              className="shrink-0 rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-text-secondary)] ring-1 ring-inset ring-[var(--mn-border)]"
+            >
+              App
             </span>
           )}
           {toolCall.summary && (
@@ -373,16 +397,40 @@ export function ToolApprovalCard({
             </div>
           )}
 
+          {isDeleteTool &&
+            (toolCall.status === "awaiting_approval" ||
+              toolCall.status === "running" ||
+              toolCall.status === "applying") && (
+              <div
+                data-testid="destructive-delete-warning"
+                className="flex items-center gap-1.5 rounded-lg border border-[#d70015]/25 bg-[#d70015]/8 px-2.5 py-1.5 text-[11px] font-medium text-[#b00012] dark:border-[#ff453a]/30 dark:bg-[#ff453a]/12 dark:text-[#ff8a80]"
+              >
+                <Trash2
+                  className="h-3.5 w-3.5 shrink-0 text-[#d70015] dark:text-[#ff453a]"
+                  strokeWidth={1.6}
+                />
+                <span>Moves to OS Trash · Reversible via Undo</span>
+              </div>
+            )}
+
           {toolCall.status === "awaiting_approval" && isActiveApproval && (
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
               <button
                 type="button"
                 disabled={blockedTabs.length > 0}
                 onClick={() => onApprove?.()}
-                className="inline-flex items-center gap-1 rounded-lg bg-[#248a3d] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#30d158] dark:text-[#161618]"
+                className={
+                  isDeleteTool
+                    ? "inline-flex items-center gap-1 rounded-lg bg-[#d70015] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#ff453a]"
+                    : "inline-flex items-center gap-1 rounded-lg bg-[#248a3d] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#30d158] dark:text-[#161618]"
+                }
               >
-                <Check className="h-3 w-3" strokeWidth={1.8} />
-                <span>Approve</span>
+                {isDeleteTool ? (
+                  <Trash2 className="h-3 w-3" strokeWidth={1.8} />
+                ) : (
+                  <Check className="h-3 w-3" strokeWidth={1.8} />
+                )}
+                <span>{isDeleteTool ? "Approve Delete" : "Approve"}</span>
               </button>
               <button
                 type="button"
@@ -392,15 +440,17 @@ export function ToolApprovalCard({
                 <X className="h-3 w-3" strokeWidth={1.6} />
                 <span>Reject</span>
               </button>
-              <button
-                type="button"
-                disabled={blockedTabs.length > 0}
-                onClick={() => onAlwaysAllow?.()}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#248a3d]/30 bg-[#248a3d]/10 px-2.5 py-1 text-[11px] font-medium text-[#248a3d] transition-colors hover:bg-[#248a3d]/15 disabled:cursor-not-allowed disabled:opacity-45 dark:border-[#30d158]/35 dark:bg-[#30d158]/15 dark:text-[#63e685]"
-              >
-                <ShieldCheck className="h-3 w-3" strokeWidth={1.6} />
-                <span>Always Allow in This Vault</span>
-              </button>
+              {!hideAlwaysAllow && (
+                <button
+                  type="button"
+                  disabled={blockedTabs.length > 0}
+                  onClick={() => onAlwaysAllow?.()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#248a3d]/30 bg-[#248a3d]/10 px-2.5 py-1 text-[11px] font-medium text-[#248a3d] transition-colors hover:bg-[#248a3d]/15 disabled:cursor-not-allowed disabled:opacity-45 dark:border-[#30d158]/35 dark:bg-[#30d158]/15 dark:text-[#63e685]"
+                >
+                  <ShieldCheck className="h-3 w-3" strokeWidth={1.6} />
+                  <span>Always Allow in This Vault</span>
+                </button>
+              )}
             </div>
           )}
         </div>

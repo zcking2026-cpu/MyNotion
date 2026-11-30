@@ -8,7 +8,7 @@ import {
 } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { AgentPanel } from "../../../components/ai/AgentPanel";
+import { AiWorkspaceView } from "../../../components/ai/AiWorkspaceView";
 import { useAiStore } from "../../../stores/aiStore";
 import { useEditorStore } from "../../../stores/editorStore";
 import { useMcpStore } from "../../../stores/mcpStore";
@@ -70,7 +70,6 @@ describe("Unified MCP Agent Integration (Tools, Resources, Prompts)", () => {
     useAiStore.getState().resetStore();
     useMcpStore.getState().resetStore();
     useVaultStore.getState().resetStore();
-    useEditorStore.getState().setRightAiPanelOpen(false);
     useEditorStore.getState().clearToast();
   });
 
@@ -156,7 +155,7 @@ describe("Unified MCP Agent Integration (Tools, Resources, Prompts)", () => {
       vaultHash: "hash-a",
     });
 
-    render(createElement(AgentPanel));
+    render(createElement(AiWorkspaceView));
 
     await waitFor(() => {
       expect(useMcpStore.getState().activeCapabilities.tools).toHaveLength(1);
@@ -257,7 +256,7 @@ describe("Unified MCP Agent Integration (Tools, Resources, Prompts)", () => {
       vaultHash: "hash-a",
     });
 
-    render(createElement(AgentPanel));
+    render(createElement(AiWorkspaceView));
 
     await waitFor(() => {
       expect(useMcpStore.getState().activeCapabilities.prompts).toHaveLength(1);
@@ -368,7 +367,7 @@ describe("Unified MCP Agent Integration (Tools, Resources, Prompts)", () => {
       vaultHash: "hash-a",
     });
 
-    render(createElement(AgentPanel));
+    render(createElement(AiWorkspaceView));
 
     await waitFor(() => {
       expect(useMcpStore.getState().activeCapabilities.resources).toHaveLength(1);
@@ -477,7 +476,7 @@ describe("Unified MCP Agent Integration (Tools, Resources, Prompts)", () => {
       vaultHash: "hash-a",
     });
 
-    render(createElement(AgentPanel));
+    render(createElement(AiWorkspaceView));
 
     await waitFor(() => {
       expect(useMcpStore.getState().activeCapabilities.tools).toHaveLength(1);
@@ -615,7 +614,7 @@ describe("Unified MCP Agent Integration (Tools, Resources, Prompts)", () => {
     });
 
     render(
-      createElement(AgentPanel, {
+      createElement(AiWorkspaceView, {
         externalTools: [
           {
             name: "custom_helper",
@@ -686,7 +685,7 @@ describe("Unified MCP Agent Integration (Tools, Resources, Prompts)", () => {
       vaultHash: "hash-a",
     });
 
-    render(createElement(AgentPanel));
+    render(createElement(AiWorkspaceView));
 
     await waitFor(() => {
       expect(useMcpStore.getState().activeCapabilities.prompts).toHaveLength(1);

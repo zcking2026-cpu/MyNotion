@@ -48,7 +48,6 @@ describe("VersionHistoryModal, ExportModal, Sidebar & WorkspaceLayout integratio
       tabsEnabled: false,
       sidebarOpen: true,
       rightDrawerOpen: false,
-      rightAiPanelOpen: false,
       commandPaletteOpen: false,
       focusTitleTabId: null,
       versionRetentionLimit: 30,
