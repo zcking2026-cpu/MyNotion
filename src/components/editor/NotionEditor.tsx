@@ -387,7 +387,9 @@ export function NotionEditor({
         }
         if (
           typeof document !== "undefined" &&
-          document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+          document.querySelector(
+            '[role="dialog"]:not([data-in-note-ai="true"])',
+          ) !== null
         ) {
           return false;
         }
@@ -746,7 +748,9 @@ export function NotionEditor({
         }
         if (
           typeof document !== "undefined" &&
-          document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+          document.querySelector(
+            '[role="dialog"]:not([data-in-note-ai="true"])',
+          ) !== null
         ) {
           return;
         }

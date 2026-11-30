@@ -23,7 +23,6 @@ import type {
 import {
   DEFAULT_AI_WORKSPACE_SHORTCUT,
   matchesShortcut,
-  parseShortcut,
 } from "../../lib/shortcuts";
 import {
   isTauriRuntime,
@@ -390,15 +389,16 @@ export function WorkspaceLayout({
 
   useEffect(() => {
     const onCaptureAiShortcut = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || !canTriggerGlobalAiShortcut()) {
+      if (
+        e.defaultPrevented ||
+        !canTriggerGlobalAiShortcut() ||
+        (typeof document !== "undefined" &&
+          document.querySelector('[data-shortcut-recording="true"]') !== null)
+      ) {
         return;
       }
       const wsShortcut = useEditorStore.getState().aiWorkspaceShortcut;
-      const parsedWs = parseShortcut(wsShortcut);
-      const isCustomOrShift =
-        wsShortcut !== DEFAULT_AI_WORKSPACE_SHORTCUT ||
-        Boolean(parsedWs?.shift);
-      if (!isCustomOrShift || !matchesShortcut(e, wsShortcut)) {
+      if (!matchesShortcut(e, wsShortcut)) {
         return;
       }
       e.preventDefault();
@@ -516,8 +516,11 @@ export function WorkspaceLayout({
         return;
       }
 
+      if (e.defaultPrevented) {
+        return;
+      }
       const mod = e.ctrlKey || e.metaKey;
-      if (!mod) {
+      if (!mod || e.shiftKey || e.altKey) {
         return;
       }
       const key = e.key.toLowerCase();

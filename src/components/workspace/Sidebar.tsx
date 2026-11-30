@@ -856,7 +856,7 @@ export function Sidebar({
           </span>
           <span
             aria-hidden="true"
-            className="font-mono text-[10.5px] text-[var(--mn-muted)]"
+            className="max-w-[96px] shrink-0 truncate font-mono text-[10.5px] text-[var(--mn-muted)]"
           >
             {aiShortcutLabel}
           </span>

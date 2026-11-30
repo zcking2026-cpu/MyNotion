@@ -288,7 +288,18 @@ describe("SettingsModal & GeneralSettings", () => {
     expect(wsBtn.textContent).toContain("Alt+A");
 
     // 4. Record custom In-Note AI shortcut Alt+J (using macOS Option+J glyph + KeyJ code)
+    //    IME composition events during recording must be ignored without stopping recording
     fireEvent.click(noteBtn);
+    await act(async () => {
+      fireEvent.keyDown(noteBtn, {
+        key: "Process",
+        code: "KeyJ",
+        altKey: true,
+        isComposing: true,
+        keyCode: 229,
+      });
+    });
+    expect(noteBtn.textContent).toContain("Press shortcut... (Esc to cancel)");
     await act(async () => {
       fireEvent.keyDown(noteBtn, { key: "∆", code: "KeyJ", altKey: true });
     });

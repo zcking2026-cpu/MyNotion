@@ -244,4 +244,59 @@ describe("shortcuts engine", () => {
     expect(dup.valid).toBe(false);
     expect(dup.error).toBeTruthy();
   });
+
+  it("ignores IME composition (isComposing / keyCode 229 / Process) and Windows AltGr while preserving macOS Option", () => {
+    // 1. CJK IME events must be ignored even when event.code looks like F8 or KeyJ
+    const imeComposing = {
+      key: "j",
+      code: "KeyJ",
+      ctrlKey: true,
+      isComposing: true,
+    };
+    expect(shortcutFromKeyboardEvent(imeComposing)).toBeNull();
+    expect(matchesShortcut(imeComposing, "Ctrl+J")).toBe(false);
+
+    const imeKeyCode229 = {
+      key: "F8",
+      code: "F8",
+      keyCode: 229,
+    };
+    expect(shortcutFromKeyboardEvent(imeKeyCode229)).toBeNull();
+    expect(matchesShortcut(imeKeyCode229, "F8")).toBe(false);
+
+    const imeProcess = {
+      key: "Process",
+      code: "KeyJ",
+      altKey: true,
+    };
+    expect(shortcutFromKeyboardEvent(imeProcess)).toBeNull();
+    expect(matchesShortcut(imeProcess, "Alt+J")).toBe(false);
+
+    // 2. Windows European AltGr (reports ctrlKey + altKey + getModifierState("AltGraph")) must be ignored
+    const altGrEvent = {
+      key: "€",
+      code: "KeyE",
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: (mod: string) => mod === "AltGraph",
+    };
+    expect(shortcutFromKeyboardEvent(altGrEvent)).toBeNull();
+    expect(matchesShortcut(altGrEvent, "Ctrl+Alt+E")).toBe(false);
+
+    // 3. macOS Option (key: "Dead", isComposing: false, AltGraph: false) remains preserved
+    const macOptionEvent = {
+      key: "Dead",
+      code: "KeyI",
+      ctrlKey: false,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      isComposing: false,
+      getModifierState: () => false,
+    };
+    expect(shortcutFromKeyboardEvent(macOptionEvent)).toBe("Alt+I");
+    expect(matchesShortcut(macOptionEvent, "Alt+I")).toBe(true);
+  });
 });

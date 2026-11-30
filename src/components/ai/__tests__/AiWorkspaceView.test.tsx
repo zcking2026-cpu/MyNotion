@@ -2228,5 +2228,28 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       fireEvent.keyDown(window, { key: "Escape" });
     });
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeTruthy();
+
+    // Close Settings, set inNoteAiShortcut to Ctrl+Shift+K, and verify pressing Ctrl+Shift+K inside .ProseMirror
+    // opens In-Note AI WITHOUT opening CommandPalette (guarded by e.defaultPrevented and !e.shiftKey)
+    fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
+    await act(async () => {
+      await useEditorStore.getState().setInNoteAiShortcut("Ctrl+Shift+K");
+    });
+    const pmAfterSettings = container.querySelector(".ProseMirror") as HTMLElement;
+    await act(async () => {
+      fireEvent.keyDown(pmAfterSettings, {
+        key: "K",
+        code: "KeyK",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+    });
+    expect(
+      await screen.findByRole("dialog", { name: "笔记 AI 助手" }),
+    ).toBeTruthy();
+    expect(useEditorStore.getState().commandPaletteOpen).toBe(false);
+    expect(screen.queryByRole("dialog", { name: "Command Palette" })).toBeNull();
   });
 });

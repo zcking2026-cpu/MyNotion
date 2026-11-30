@@ -15,6 +15,9 @@ export interface ShortcutEventLike {
   metaKey?: boolean;
   altKey?: boolean;
   shiftKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+  getModifierState?: (keyArg: "AltGraph") => boolean;
 }
 
 export interface ShortcutValidationResult {
@@ -387,9 +390,28 @@ export function formatShortcutLabel(
   return parts.join("+");
 }
 
+function shouldIgnoreKeyboardEvent(event: ShortcutEventLike): boolean {
+  const rawKey =
+    typeof event.key === "string" ? event.key.trim().toLowerCase() : "";
+  if (
+    Boolean(event.isComposing) ||
+    event.keyCode === 229 ||
+    rawKey === "process"
+  ) {
+    return true;
+  }
+  if (Boolean(event.getModifierState?.("AltGraph"))) {
+    return true;
+  }
+  return false;
+}
+
 export function shortcutFromKeyboardEvent(
   event: ShortcutEventLike,
 ): string | null {
+  if (shouldIgnoreKeyboardEvent(event)) {
+    return null;
+  }
   const key = extractKeyFromKeyboardEvent(event);
   if (!key) {
     return null;
@@ -406,6 +428,9 @@ export function matchesShortcut(
   event: ShortcutEventLike,
   shortcut: string,
 ): boolean {
+  if (shouldIgnoreKeyboardEvent(event)) {
+    return false;
+  }
   const parsed = parseShortcut(shortcut);
   if (!parsed) {
     return false;
