@@ -100,16 +100,17 @@ pub mod commands {
     };
     use crate::vault::fs::is_markdown_filename;
     use crate::vault::{
-        apply_move_plan, extract_note_meta, fetch_bookmark_metadata as fetch_bookmark_impl,
-        move_page_subtree as move_page_subtree_impl, patch_yaml_frontmatter, plan_move_or_rename,
-        BookmarkError, BookmarkMetadata, MovePlan, MoveReceipt, NoteFileContent,
-        PageSubtreeMoveInput, PageSubtreeMoveReceipt, SavedAsset, SelfWriteTracker, VaultError,
-        VaultFs, VaultTreeNode, VaultWatchEvent, VaultWatcher, WriteReceipt,
+        apply_move_plan, export_note_bundle as export_note_bundle_impl, extract_note_meta,
+        fetch_bookmark_metadata as fetch_bookmark_impl, move_page_subtree as move_page_subtree_impl,
+        patch_yaml_frontmatter, plan_move_or_rename, BookmarkError, BookmarkMetadata, ExportFormat,
+        ExportReceipt, MovePlan, MoveReceipt, NoteFileContent, PageSubtreeMoveInput,
+        PageSubtreeMoveReceipt, SavedAsset, SelfWriteTracker, VaultError, VaultFs, VaultTreeNode,
+        VaultWatchEvent, VaultWatcher, WriteReceipt,
     };
     use crate::{ActiveVault, AppState};
     use serde::Serialize;
     use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use tauri::ipc::Channel;
     use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -336,6 +337,38 @@ pub mod commands {
         state: State<'_, AppState>,
     ) -> Result<SavedAsset, VaultError> {
         active_fs(&state)?.save_asset(&note_rel_path, &bytes, &ext)
+    }
+
+    /// Stream an image or video file from an OS filesystem path into Vault-root `assets/`
+    /// and return its Markdown-relative link.
+    #[tauri::command]
+    pub async fn import_vault_asset_from_path(
+        note_rel_path: String,
+        source_abs_path: String,
+        state: State<'_, AppState>,
+    ) -> Result<SavedAsset, VaultError> {
+        let fs = active_fs(&state)?;
+        tokio::task::spawn_blocking(move || {
+            fs.import_asset_from_path(&note_rel_path, Path::new(&source_abs_path))
+        })
+        .await
+        .map_err(|err| VaultError::Io(std::io::Error::other(err.to_string())))?
+    }
+
+    /// Export a Vault note and its sandbox-validated media assets into a self-contained `.zip` bundle.
+    #[tauri::command]
+    pub async fn export_note_bundle(
+        rel_path: String,
+        format: ExportFormat,
+        dest_zip_path: String,
+        state: State<'_, AppState>,
+    ) -> Result<ExportReceipt, VaultError> {
+        let fs = active_fs(&state)?;
+        tokio::task::spawn_blocking(move || {
+            export_note_bundle_impl(&fs, &rel_path, format, Path::new(&dest_zip_path))
+        })
+        .await
+        .map_err(|err| VaultError::Io(std::io::Error::other(err.to_string())))?
     }
 
     /// Full-text search across notes with optional Frontmatter, tag, and folder filters.
@@ -1299,9 +1332,9 @@ pub use commands::{
     chat_list_messages, chat_list_sessions, chat_rename_session, chat_update_message,
     chat_update_session_provider, create_folder, create_note_file, create_starter_vault,
     delete_llm_provider, delete_note_version, delete_vault_entry, execute_vault_tool,
-    extract_tasks, fetch_bookmark_metadata, get_backlinks, get_fold_state,
+    export_note_bundle, extract_tasks, fetch_bookmark_metadata, get_backlinks, get_fold_state,
     get_folder_view_schema, get_global_setting, get_note_version, get_recent_vaults,
-    get_tool_approval_policy, list_llm_providers, list_note_versions,
+    get_tool_approval_policy, import_vault_asset_from_path, list_llm_providers, list_note_versions,
     list_tool_approval_policies, list_vault_tool_definitions, list_vault_tree, llm_abort_stream,
     llm_stream_chat, llm_test_connection, mcp_call_tool, mcp_connect, mcp_disconnect,
     mcp_get_config_json, mcp_get_prompt, mcp_get_vault_overrides, mcp_list_capabilities,
@@ -1330,6 +1363,8 @@ pub fn run() {
             commands::create_folder,
             commands::delete_vault_entry,
             commands::save_vault_asset,
+            commands::import_vault_asset_from_path,
+            commands::export_note_bundle,
             commands::list_note_versions,
             commands::get_note_version,
             commands::save_note_version,

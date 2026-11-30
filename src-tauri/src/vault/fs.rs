@@ -1,12 +1,26 @@
 pub use crate::app_paths::{canonical_vault_key, sha256_hex, strip_windows_verbatim};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashSet;
-use std::io::{ErrorKind, Write};
+use std::fmt::Write as FmtWrite;
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+const STREAM_HASH_BUF_SIZE: usize = 64 * 1024;
+
+pub const ALLOWED_ASSET_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "mp4", "webm", "mov", "m4v", "ogg", "ogv",
+];
+
+/// Return `true` if `ext` (with or without leading `.`) is in the allowed image/video media allowlist.
+pub fn is_allowed_asset_extension(ext: &str) -> bool {
+    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    ALLOWED_ASSET_EXTENSIONS.contains(&clean.as_str())
+}
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -405,13 +419,149 @@ impl VaultFs {
 
         write_bytes_atomic(&asset_abs, bytes)?;
 
-        let depth = note_norm.split('/').count().saturating_sub(1);
-        let markdown_rel_path = format!("{}{}", "../".repeat(depth), asset_rel_path);
+        Ok(build_saved_asset(&note_norm, asset_rel_path))
+    }
 
-        Ok(SavedAsset {
-            asset_rel_path,
-            markdown_rel_path,
-        })
+    /// Stream an image or video file from `source_abs_path` into Vault-root `assets/`,
+    /// computing SHA-256 with a 64 KiB buffer, deduplicating identical assets, and copying
+    /// atomically via a `.mynotion-tmp-*` staging file + `sync_all` + rename.
+    pub fn import_asset_from_path(
+        &self,
+        note_rel_path: &str,
+        source_abs_path: &Path,
+    ) -> Result<SavedAsset, VaultError> {
+        let (_, note_norm) = self.resolve_non_empty(note_rel_path)?;
+
+        let src_meta = std::fs::metadata(source_abs_path).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                VaultError::NotFound(source_abs_path.display().to_string())
+            } else {
+                VaultError::Io(err)
+            }
+        })?;
+        if !src_meta.is_file() {
+            return Err(VaultError::InvalidPath(format!(
+                "source media path is not a regular file: {}",
+                source_abs_path.display()
+            )));
+        }
+
+        let clean_ext = source_abs_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| is_allowed_asset_extension(e))
+            .ok_or_else(|| {
+                VaultError::InvalidPath(format!(
+                    "unsupported media asset extension: {}",
+                    source_abs_path.display()
+                ))
+            })?;
+
+        let mut src_file = std::fs::File::open(source_abs_path)?;
+        let (full_hash_hex, source_len) = stream_sha256_and_len(&mut src_file)?;
+        let short_hash = &full_hash_hex[..12];
+
+        if let Some(existing_rel) =
+            self.find_matching_existing_asset(short_hash, &clean_ext, source_len, &full_hash_hex)?
+        {
+            return Ok(build_saved_asset(&note_norm, existing_rel));
+        }
+
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+
+        let mut suffix_idx = 0usize;
+        let (asset_abs, asset_rel_path) = loop {
+            let filename = if suffix_idx == 0 {
+                format!("{ts_ms}-{short_hash}.{clean_ext}")
+            } else {
+                format!("{ts_ms}-{short_hash}-{suffix_idx}.{clean_ext}")
+            };
+            let candidate_rel = format!("assets/{filename}");
+            let (candidate_abs, candidate_norm) = self.resolve_non_empty(&candidate_rel)?;
+            match std::fs::symlink_metadata(&candidate_abs) {
+                Ok(_) => {
+                    suffix_idx += 1;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    break (candidate_abs, candidate_norm);
+                }
+                Err(err) => return Err(VaultError::Io(err)),
+            }
+        };
+
+        src_file.seek(SeekFrom::Start(0))?;
+        let mut reader = std::io::BufReader::with_capacity(STREAM_HASH_BUF_SIZE, src_file);
+        write_file_atomically_via_tmp(&asset_abs, |tmp_file| {
+            std::io::copy(&mut reader, tmp_file)?;
+            Ok(())
+        })?;
+
+        Ok(build_saved_asset(&note_norm, asset_rel_path))
+    }
+
+    fn find_matching_existing_asset(
+        &self,
+        short_hash: &str,
+        clean_ext: &str,
+        expected_len: u64,
+        expected_hash_hex: &str,
+    ) -> Result<Option<String>, VaultError> {
+        let (assets_abs, _) = self.resolve_non_empty("assets")?;
+        match std::fs::symlink_metadata(&assets_abs) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(VaultError::InvalidPath(
+                    "Vault-root assets exists and is not a directory".to_string(),
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(VaultError::Io(err)),
+        }
+
+        let mut candidates = Vec::new();
+        for entry_res in std::fs::read_dir(&assets_abs)? {
+            let entry = entry_res?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = Path::new(&name);
+            let ext_matches = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(clean_ext));
+            let stem_matches = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem_matches_short_hash(stem, short_hash));
+            if ext_matches && stem_matches {
+                candidates.push(name);
+            }
+        }
+        candidates.sort();
+
+        for name in candidates {
+            let Ok((cand_abs, cand_norm)) = self.resolve_non_empty(&format!("assets/{name}")) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&cand_abs) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() != expected_len {
+                continue;
+            }
+            let Ok(mut cand_file) = std::fs::File::open(&cand_abs) else {
+                continue;
+            };
+            if let Ok((cand_hash, cand_len)) = stream_sha256_and_len(&mut cand_file) {
+                if cand_len == expected_len && cand_hash == expected_hash_hex {
+                    return Ok(Some(cand_norm));
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     /// Move a Vault entry into the operating system's Trash / Recycle Bin.
@@ -767,11 +917,72 @@ fn metadata_mtime_ms(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+fn build_saved_asset(note_norm: &str, asset_rel_path: String) -> SavedAsset {
+    let depth = note_norm.split('/').count().saturating_sub(1);
+    let markdown_rel_path = format!("{}{}", "../".repeat(depth), asset_rel_path);
+    SavedAsset {
+        asset_rel_path,
+        markdown_rel_path,
+    }
+}
+
+fn stem_matches_short_hash(stem: &str, short_hash: &str) -> bool {
+    if let Some(prefix) = stem.strip_suffix(short_hash) {
+        return prefix.ends_with('-');
+    }
+    if let Some((before_suffix, digits)) = stem.rsplit_once('-') {
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            if let Some(prefix) = before_suffix.strip_suffix(short_hash) {
+                return prefix.ends_with('-');
+            }
+        }
+    }
+    false
+}
+
+fn stream_sha256_and_len(reader: &mut impl Read) -> Result<(String, u64), VaultError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_HASH_BUF_SIZE];
+    let mut total_len: u64 = 0;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_len = total_len.saturating_add(n as u64);
+    }
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok((out, total_len))
+}
+
 fn write_bytes_atomic(abs: &Path, bytes: &[u8]) -> Result<i64, VaultError> {
-    let parent = abs.parent().ok_or_else(|| {
-        VaultError::InvalidPath(format!("missing parent directory for {}", abs.display()))
-    })?;
-    std::fs::create_dir_all(parent)?;
+    write_file_atomically_via_tmp(abs, |file| file.write_all(bytes))
+}
+
+pub(crate) fn write_file_atomically_via_tmp<F>(abs: &Path, write_fn: F) -> Result<i64, VaultError>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
+    let parent = match abs.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(VaultError::InvalidPath(format!(
+                "missing parent directory for {}",
+                abs.display()
+            )));
+        }
+    };
+    if parent != Path::new(".") {
+        std::fs::create_dir_all(parent)?;
+    }
 
     let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".mynotion-tmp-{}-{seq}.tmp", std::process::id()));
@@ -781,7 +992,7 @@ fn write_bytes_atomic(abs: &Path, bytes: &[u8]) -> Result<i64, VaultError> {
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        if let Err(err) = write_fn(&mut file).and_then(|_| file.sync_all()) {
             drop(file);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(VaultError::Io(err));
@@ -1199,5 +1410,82 @@ mod tests {
             .children
             .iter()
             .any(|n| n.rel_path == "Guides/assets"));
+    }
+
+    #[test]
+    fn test_import_asset_from_path_streams_video_dedupes_and_rejects_disallowed_ext() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let vault = VaultFs::open(vault_dir).unwrap();
+
+        // Create a temporary .mp4 (> 64 KiB to exercise multi-chunk streaming buffer) outside the Vault.
+        let mut video_bytes = Vec::with_capacity(150_000);
+        for i in 0..150_000usize {
+            video_bytes.push((i % 251) as u8);
+        }
+        let video_src = outside_dir.join("demo-clip.MP4");
+        std::fs::write(&video_src, &video_bytes).unwrap();
+
+        let first = vault
+            .import_asset_from_path("Guides/Demo.md", &video_src)
+            .unwrap();
+        assert!(first.asset_rel_path.starts_with("assets/"));
+        assert!(first.asset_rel_path.ends_with(".mp4"));
+        assert!(first.markdown_rel_path.starts_with("../assets/"));
+        assert_eq!(
+            first.markdown_rel_path,
+            format!("../{}", first.asset_rel_path)
+        );
+
+        let disk_asset = vault.root().join(&first.asset_rel_path);
+        assert!(disk_asset.is_file());
+        assert_eq!(std::fs::read(&disk_asset).unwrap(), video_bytes);
+
+        // Importing the exact same .mp4 again deduplicates to the same asset_rel_path.
+        let video_copy = outside_dir.join("duplicate-name.mp4");
+        std::fs::write(&video_copy, &video_bytes).unwrap();
+        let second = vault
+            .import_asset_from_path("Guides/Nested/Other.md", &video_copy)
+            .unwrap();
+        assert_eq!(second.asset_rel_path, first.asset_rel_path);
+        assert_eq!(
+            second.markdown_rel_path,
+            format!("../../{}", first.asset_rel_path)
+        );
+
+        // Disallowed extensions (.exe, .svg) and directories must fail with InvalidPath.
+        let exe_path = outside_dir.join("payload.exe");
+        std::fs::write(&exe_path, b"MZ").unwrap();
+        assert!(matches!(
+            vault.import_asset_from_path("Guides/Demo.md", &exe_path),
+            Err(VaultError::InvalidPath(_))
+        ));
+
+        let svg_path = outside_dir.join("xss.svg");
+        std::fs::write(&svg_path, b"<svg onload=alert(1)></svg>").unwrap();
+        assert!(matches!(
+            vault.import_asset_from_path("Guides/Demo.md", &svg_path),
+            Err(VaultError::InvalidPath(_))
+        ));
+
+        assert!(matches!(
+            vault.import_asset_from_path("Guides/Demo.md", &outside_dir),
+            Err(VaultError::InvalidPath(_))
+        ));
+
+        assert!(matches!(
+            vault.import_asset_from_path("../Escape.md", &video_src),
+            Err(VaultError::PathEscape(_))
+        ));
+
+        let missing_src = outside_dir.join("missing.mp4");
+        assert!(matches!(
+            vault.import_asset_from_path("Guides/Demo.md", &missing_src),
+            Err(VaultError::NotFound(_))
+        ));
     }
 }

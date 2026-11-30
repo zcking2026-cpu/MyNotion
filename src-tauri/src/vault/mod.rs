@@ -1,10 +1,12 @@
 pub mod bookmark;
+pub mod exporter;
 pub mod fs;
 pub mod mover;
 pub mod parser;
 pub mod watcher;
 
 pub use bookmark::{fetch_bookmark_metadata, BookmarkError, BookmarkMetadata};
+pub use exporter::{export_note_bundle, ExportFormat, ExportReceipt};
 pub use fs::{
     NoteFileContent, SavedAsset, VaultError, VaultFs, VaultTreeNode, WriteReceipt,
 };
