@@ -33,6 +33,7 @@ export interface PromptPickerProps {
   selectedIndex: number;
   onSelectedIndexChange: (idx: number) => void;
   onSelect: (prompt: McpPromptItem) => void;
+  placement?: "above" | "below";
 }
 
 export function PromptPicker({
@@ -42,6 +43,7 @@ export function PromptPicker({
   selectedIndex,
   onSelectedIndexChange,
   onSelect,
+  placement = "above",
 }: PromptPickerProps) {
   const safeIndex = useMemo(
     () => (items.length === 0 ? 0 : Math.min(selectedIndex, items.length - 1)),
@@ -56,7 +58,9 @@ export function PromptPicker({
     <div
       role="listbox"
       aria-label="MCP prompt picker"
-      className="absolute bottom-full left-0 right-0 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+      className={`absolute left-0 right-0 z-30 max-h-56 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md ${
+        placement === "below" ? "top-full mt-2" : "bottom-full mb-2"
+      }`}
     >
       <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--mn-muted)]">
         <span>MCP Prompts (/)</span>
@@ -124,6 +128,7 @@ export interface PromptArgumentModalProps {
     args: Record<string, string>,
     sendImmediately: boolean,
   ) => void | Promise<void>;
+  placement?: "above" | "below";
 }
 
 export function PromptArgumentModal({
@@ -132,6 +137,7 @@ export function PromptArgumentModal({
   error = null,
   onCancel,
   onSubmit,
+  placement = "above",
 }: PromptArgumentModalProps) {
   const baseId = useId();
   const [values, setValues] = useState<Record<string, string>>({});
@@ -196,7 +202,9 @@ export function PromptArgumentModal({
           onCancel();
         }
       }}
-      className="absolute bottom-full left-0 right-0 z-40 mb-1.5 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-3 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+      className={`absolute left-0 right-0 z-40 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-3 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md ${
+        placement === "below" ? "top-full mt-2" : "bottom-full mb-2"
+      }`}
     >
       <div className="mb-2 flex items-start justify-between gap-2">
         <div className="min-w-0">

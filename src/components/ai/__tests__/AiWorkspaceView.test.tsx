@@ -634,11 +634,11 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
     expect(historyToggle.getAttribute("aria-expanded")).toBe("false");
 
-    // Re-open History popover, test inline rename + Escape on rename keeps popover open, then Escape & outside click close popover
+    // Re-open History popover: search was cleared on close, inline rename + Escape on rename keeps popover open, then Escape, toggle-click, & outside click close popover
     fireEvent.click(historyToggle);
-    fireEvent.change(screen.getByLabelText("Search chat sessions"), {
-      target: { value: "" },
-    });
+    expect(
+      (screen.getByLabelText("Search chat sessions") as HTMLInputElement).value,
+    ).toBe("");
     fireEvent.click(
       screen.getByRole("button", { name: "Rename Vault A Second Chat" }),
     );
@@ -665,14 +665,36 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
 
-    // Outside mousedown closes History popover
+    // Clicking History button a second time (mouseDown + click) toggles it closed cleanly
+    fireEvent.mouseDown(historyToggle);
     fireEvent.click(historyToggle);
+    expect(screen.getByRole("dialog", { name: "Chat History" })).toBeTruthy();
+    fireEvent.mouseDown(historyToggle);
+    fireEvent.click(historyToggle);
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
+
+    // Outside mousedown closes History popover (and clears search)
+    fireEvent.click(historyToggle);
+    fireEvent.change(screen.getByLabelText("Search chat sessions"), {
+      target: { value: "First" },
+    });
     expect(screen.getByRole("dialog", { name: "Chat History" })).toBeTruthy();
     fireEvent.mouseDown(input);
     expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
+    fireEvent.click(historyToggle);
+    expect(
+      (screen.getByLabelText("Search chat sessions") as HTMLInputElement).value,
+    ).toBe("");
+    fireEvent.mouseDown(input);
 
-    // Switch model profile via top-bar borderless pill dropdown
+    // Switch model profile via top-bar borderless pill dropdown (and verify second click toggles closed)
     const modelPill = screen.getByRole("button", { name: "AI model profile" });
+    fireEvent.mouseDown(modelPill);
+    fireEvent.click(modelPill);
+    expect(screen.getByRole("menu", { name: "AI models" })).toBeTruthy();
+    fireEvent.mouseDown(modelPill);
+    fireEvent.click(modelPill);
+    expect(screen.queryByRole("menu", { name: "AI models" })).toBeNull();
     fireEvent.click(modelPill);
     expect(
       screen.getByRole("menuitem", { name: "Manage Models..." }),
@@ -2184,6 +2206,193 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       screen.getByRole("button", { name: "Active MCP servers: 0" }),
     );
     expect(onOpenSettings).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not block Alt+Left/Ctrl+Shift+I when History popover is open and lets SettingsModal handle Escape cleanly", async () => {
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "notes/alpha.md",
+      content: "# Alpha\n",
+      hash: "h-alpha",
+      mtime_ms: 1000,
+    });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      openTabs: [
+        {
+          id: "tab-alpha",
+          relPath: "notes/alpha.md",
+          title: "Alpha",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "# Alpha\n",
+          savedContent: "# Alpha\n",
+          diskHash: "h-alpha",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-alpha",
+      navBackStack: [{ kind: "note", relPath: "notes/alpha.md" }],
+      navCurrent: { kind: "ai_hub", sessionId: null },
+      aiHubOpen: true,
+    });
+
+    render(<WorkspaceLayout />);
+
+    const historyToggle = await screen.findByRole("button", { name: /^History/i });
+    fireEvent.click(historyToggle);
+    const historyDialog = screen.getByRole("dialog", { name: "Chat History" });
+    expect(historyDialog.getAttribute("data-ai-popover")).toBe("true");
+
+    // (a1) Ctrl+, opens SettingsModal while History popover is open; Escape closes SettingsModal first (not eaten by AiWorkspaceView)
+    fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
+    // Second Escape closes the History popover
+    expect(screen.getByRole("dialog", { name: "Chat History" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
+
+    // (a2) Re-open History popover and confirm Alt+ArrowLeft navigates back cleanly
+    fireEvent.click(historyToggle);
+    expect(screen.getByRole("dialog", { name: "Chat History" })).toBeTruthy();
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+
+    // (b) Re-open AI Hub via Ctrl+Shift+I, open History popover, and confirm Ctrl+Shift+I still toggles AI Hub closed
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "I", ctrlKey: true, shiftKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    fireEvent.click(await screen.findByRole("button", { name: /^History/i }));
+    expect(screen.getByRole("dialog", { name: "Chat History" })).toBeTruthy();
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "I", ctrlKey: true, shiftKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+  });
+
+  it("opens ContextPicker, PromptPicker, and PromptArgumentModal downward (top-full) in empty state and upward (bottom-full) in active chat", async () => {
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-place-1",
+      title: "Placement Test",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sid, role, json, id) => ({
+        id: id ?? `m-${Date.now()}`,
+        session_id: sid,
+        seq: 1,
+        role,
+        content_json: json,
+        created_at: Date.now(),
+      }),
+    );
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Hello reply." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "stream-place-1";
+    });
+
+    const mcpPrompts: McpPromptItem[] = [
+      {
+        serverId: "gh",
+        serverName: "GitHub",
+        name: "audit",
+        description: "Audit repo",
+        arguments: [{ name: "repo", description: "owner/name", required: true }],
+      },
+    ];
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      notesCatalog: [
+        {
+          relPath: "notes/alpha.md",
+          title: "Alpha Note",
+          icon: null,
+          fileStem: "alpha",
+        },
+      ],
+    });
+
+    await act(async () => {
+      render(<AiWorkspaceView mcpPrompts={mcpPrompts} />);
+    });
+    await waitFor(() => {
+      expect(useAiStore.getState().isLoadingSessions).toBe(false);
+    });
+
+    // 1. Empty state -> ContextPicker, PromptPicker, and PromptArgumentModal open below (top-full)
+    fireEvent.click(screen.getByRole("button", { name: "Add context with @" }));
+    const ctxEmpty = screen.getByRole("listbox", { name: "Context picker" });
+    expect(ctxEmpty.className).toContain("top-full");
+    expect(ctxEmpty.className).not.toContain("bottom-full");
+    fireEvent.click(screen.getByRole("button", { name: "Add context with @" }));
+
+    const input = screen.getByLabelText("Ask AI agent") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "/aud", selectionStart: 4 } });
+    const promptEmpty = screen.getByRole("listbox", { name: "MCP prompt picker" });
+    expect(promptEmpty.className).toContain("top-full");
+    expect(promptEmpty.className).not.toContain("bottom-full");
+
+    fireEvent.click(screen.getByRole("option", { name: /audit/i }));
+    const argModalEmpty = screen.getByRole("dialog", {
+      name: "MCP prompt arguments",
+    });
+    expect(argModalEmpty.className).toContain("top-full");
+    expect(argModalEmpty.className).not.toContain("bottom-full");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Cancel prompt arguments" }),
+    );
+
+    // 2. Send a message so conversation becomes active -> pickers open above (bottom-full)
+    fireEvent.change(input, { target: { value: "Hi there", selectionStart: 8 } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Hello reply.")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add context with @" }));
+    const ctxActive = screen.getByRole("listbox", { name: "Context picker" });
+    expect(ctxActive.className).toContain("bottom-full");
+    expect(ctxActive.className).not.toContain("top-full");
+    fireEvent.click(screen.getByRole("button", { name: "Add context with @" }));
+
+    fireEvent.change(input, { target: { value: "/aud", selectionStart: 4 } });
+    const promptActive = screen.getByRole("listbox", {
+      name: "MCP prompt picker",
+    });
+    expect(promptActive.className).toContain("bottom-full");
+    expect(promptActive.className).not.toContain("top-full");
   });
 
   it("wires custom aiWorkspaceShortcut & inNoteAiShortcut dynamically across WorkspaceLayout, Sidebar, CommandPalette & mounted ProseMirror", async () => {

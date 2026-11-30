@@ -143,7 +143,9 @@ function hasBlockingDialogForNav(direction: "back" | "forward"): boolean {
   if (typeof document === "undefined") {
     return false;
   }
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+  const dialogs = Array.from(
+    document.querySelectorAll('[role="dialog"]:not([data-ai-popover="true"])'),
+  );
   if (dialogs.length === 0) {
     return false;
   }
@@ -373,7 +375,8 @@ export function WorkspaceLayout({
       !useEditorStore.getState().commandPaletteOpen &&
       !(
         typeof document !== "undefined" &&
-        document.querySelector('[role="dialog"]') !== null
+        document.querySelector('[role="dialog"]:not([data-ai-popover="true"])') !==
+          null
       ),
     [exportTarget, historyTarget, inlineAiSession, settingsOpen],
   );

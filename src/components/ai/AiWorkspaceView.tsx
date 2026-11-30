@@ -544,6 +544,12 @@ export function AiWorkspaceView({
     }
   }, []);
 
+  const closeHistory = useCallback(() => {
+    setHistoryOpen(false);
+    setRenamingSessionId(null);
+    setSessionSearch("");
+  }, []);
+
   useEffect(() => {
     if (!historyOpen && !modelMenuOpen) {
       return;
@@ -556,8 +562,7 @@ export function AiWorkspaceView({
         target &&
         !historyContainerRef.current.contains(target)
       ) {
-        setHistoryOpen(false);
-        setRenamingSessionId(null);
+        closeHistory();
       }
       if (
         modelMenuOpen &&
@@ -569,7 +574,14 @@ export function AiWorkspaceView({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") {
+      if (e.key !== "Escape" || e.defaultPrevented) {
+        return;
+      }
+      if (
+        useEditorStore.getState().commandPaletteOpen ||
+        (typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"][aria-modal="true"]') !== null)
+      ) {
         return;
       }
       if (renamingSessionId) {
@@ -579,7 +591,7 @@ export function AiWorkspaceView({
       }
       if (historyOpen) {
         e.preventDefault();
-        setHistoryOpen(false);
+        closeHistory();
         historyTriggerRef.current?.focus();
         return;
       }
@@ -595,7 +607,7 @@ export function AiWorkspaceView({
       document.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [historyOpen, modelMenuOpen, renamingSessionId]);
+  }, [closeHistory, historyOpen, modelMenuOpen, renamingSessionId]);
 
   useEffect(() => {
     if (providers.length === 0) {
@@ -608,17 +620,15 @@ export function AiWorkspaceView({
     setIsHydratingPrompt(false);
     setPendingPromptState(null);
     setPromptModalError(null);
-    setHistoryOpen(false);
+    closeHistory();
     setModelMenuOpen(false);
-    setRenamingSessionId(null);
-    setSessionSearch("");
     if (vaultKey && useAiStore.getState().activeVaultKey !== vaultKey) {
       void syncVaultContext(vaultKey);
     }
     if (vaultKey && useMcpStore.getState().activeVaultKey !== vaultKey) {
       void syncMcpVaultContext(vaultKey);
     }
-  }, [syncMcpVaultContext, syncVaultContext, vaultKey]);
+  }, [closeHistory, syncMcpVaultContext, syncVaultContext, vaultKey]);
 
   useEffect(() => {
     if (!pendingAiHubSessionId) {
@@ -772,9 +782,8 @@ export function AiWorkspaceView({
   );
 
   const handleCreateSession = async () => {
-    setHistoryOpen(false);
+    closeHistory();
     setModelMenuOpen(false);
-    setRenamingSessionId(null);
     if (agentStatus !== "idle") {
       return;
     }
@@ -791,8 +800,7 @@ export function AiWorkspaceView({
     if (agentStatus !== "idle") {
       return;
     }
-    setHistoryOpen(false);
-    setRenamingSessionId(null);
+    closeHistory();
     try {
       await selectSession(sessionId);
       const aiState = useAiStore.getState();
@@ -1021,13 +1029,11 @@ export function AiWorkspaceView({
               onClick={() => {
                 setModelMenuOpen(false);
                 setManualContextOpen(false);
-                setHistoryOpen((prev) => {
-                  const next = !prev;
-                  if (!next) {
-                    setRenamingSessionId(null);
-                  }
-                  return next;
-                });
+                if (historyOpen) {
+                  closeHistory();
+                } else {
+                  setHistoryOpen(true);
+                }
               }}
               className={`group inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium transition-colors ${
                 historyOpen
@@ -1050,6 +1056,7 @@ export function AiWorkspaceView({
             {historyOpen && (
               <div
                 role="dialog"
+                data-ai-popover="true"
                 aria-label="Chat History"
                 className="mn-animate-pop absolute top-full left-0 z-40 mt-1.5 flex max-h-[420px] w-72 flex-col overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
               >
@@ -1217,7 +1224,7 @@ export function AiWorkspaceView({
                 aria-haspopup="menu"
                 aria-expanded={modelMenuOpen}
                 onClick={() => {
-                  setHistoryOpen(false);
+                  closeHistory();
                   setManualContextOpen(false);
                   setModelMenuOpen((prev) => !prev);
                 }}
@@ -1334,7 +1341,11 @@ export function AiWorkspaceView({
       </div>
 
       {/* Editorial Single-Canvas Body */}
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div
+        className={`flex min-h-0 flex-1 flex-col ${
+          isEmptyState ? "overflow-y-auto" : ""
+        }`}
+      >
         {!isEmptyState ? (
           <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
             <div className="mx-auto flex w-full max-w-[740px] flex-col space-y-5">
@@ -1528,7 +1539,7 @@ export function AiWorkspaceView({
 
         {/* Elevated Centered / Bottom-Docked Composer (always mounted at stable slot) */}
         <div
-          className={`mx-auto w-full ${columnWidthClass} shrink-0 px-6 ${
+          className={`relative z-10 mx-auto w-full ${columnWidthClass} shrink-0 px-6 ${
             isEmptyState ? "" : "pt-2 pb-5"
           }`}
         >
@@ -1541,6 +1552,7 @@ export function AiWorkspaceView({
               onSelectedIndexChange={setPickerIndex}
               onSelect={handleSelectAttachment}
               onClose={() => setManualContextOpen(false)}
+              placement={isEmptyState ? "below" : "above"}
             />
 
             <PromptPicker
@@ -1550,6 +1562,7 @@ export function AiWorkspaceView({
               selectedIndex={pickerIndex}
               onSelectedIndexChange={setPickerIndex}
               onSelect={(prompt) => void handleSelectPrompt(prompt)}
+              placement={isEmptyState ? "below" : "above"}
             />
 
             <PromptArgumentModal
@@ -1557,6 +1570,7 @@ export function AiWorkspaceView({
               isSubmitting={isHydratingPrompt}
               error={promptModalError}
               onCancel={handleCancelPromptModal}
+              placement={isEmptyState ? "below" : "above"}
               onSubmit={(args, sendImmediately) =>
                 handleSubmitPromptArguments(args, sendImmediately)
               }
@@ -1683,7 +1697,7 @@ export function AiWorkspaceView({
                     type="button"
                     disabled={isBusy}
                     onClick={() => {
-                      setHistoryOpen(false);
+                      closeHistory();
                       setModelMenuOpen(false);
                       setManualContextOpen((prev) => !prev);
                       setPickerIndex(0);

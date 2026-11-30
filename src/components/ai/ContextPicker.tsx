@@ -179,6 +179,7 @@ export interface ContextPickerProps {
   onSelectedIndexChange: (idx: number) => void;
   onSelect: (attachment: ChatContextAttachment) => void;
   onClose: () => void;
+  placement?: "above" | "below";
 }
 
 export function ContextPicker({
@@ -188,6 +189,7 @@ export function ContextPicker({
   selectedIndex,
   onSelectedIndexChange,
   onSelect,
+  placement = "above",
 }: ContextPickerProps) {
   const safeIndex = useMemo(
     () => (items.length === 0 ? 0 : Math.min(selectedIndex, items.length - 1)),
@@ -202,7 +204,9 @@ export function ContextPicker({
     <div
       role="listbox"
       aria-label="Context picker"
-      className="absolute bottom-full left-0 right-0 z-30 mb-1.5 max-h-60 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+      className={`absolute left-0 right-0 z-30 max-h-60 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md ${
+        placement === "below" ? "top-full mt-2" : "bottom-full mb-2"
+      }`}
     >
       <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--mn-muted)]">
         <span>Attach context (@)</span>
