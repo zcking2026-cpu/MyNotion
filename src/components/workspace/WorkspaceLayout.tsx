@@ -5,7 +5,7 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { ExternalToolExecutionOutput } from "../../lib/ai/agentLoop";
 import type {
   McpPromptItem,
@@ -82,6 +82,7 @@ export interface WorkspaceLayoutProps {
 }
 
 interface InlineAiSession {
+  sessionId: number;
   tabId: string;
   pane: "primary" | "split";
   notePath: string;
@@ -118,6 +119,7 @@ export function WorkspaceLayout({
   } | null>(null);
   const [inlineAiSession, setInlineAiSession] =
     useState<InlineAiSession | null>(null);
+  const inlineAiSessionIdRef = useRef(0);
   const [addPropertyRequest, setAddPropertyRequest] = useState<{
     primary: { tabId: string; nonce: number } | null;
     split: { tabId: string; nonce: number } | null;
@@ -173,6 +175,7 @@ export function WorkspaceLayout({
   // Abort active AI turns and clear vault-scoped AI/MCP policies if WorkspaceLayout unmounts (e.g., on closeVault)
   useEffect(() => {
     return () => {
+      inlineAiSessionIdRef.current += 1;
       void useAiStore.getState().syncVaultContext(null);
       void useMcpStore.getState().syncVaultContext(null);
     };
@@ -209,6 +212,11 @@ export function WorkspaceLayout({
     [onOpenSettings],
   );
 
+  const closeInlineAiSession = useCallback(() => {
+    inlineAiSessionIdRef.current += 1;
+    setInlineAiSession(null);
+  }, []);
+
   const handleTriggerInlineAi = useCallback(
     (tab: OpenNoteTab, pane: "primary" | "split", trigger: InlineAiTrigger) => {
       const editor = getTabEditor(tab.id, pane);
@@ -218,7 +226,9 @@ export function WorkspaceLayout({
         tab.content,
       );
 
+      const sessionId = ++inlineAiSessionIdRef.current;
       setInlineAiSession({
+        sessionId,
         tabId: tab.id,
         pane,
         notePath: tab.relPath,
@@ -496,9 +506,16 @@ export function WorkspaceLayout({
     const inFolderDbView =
       Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
     if (!tabStillVisible || !vaultPath || inFolderDbView) {
-      setInlineAiSession(null);
+      closeInlineAiSession();
     }
-  }, [activeFolderView, activeTabId, inlineAiSession, splitTabId, vaultPath]);
+  }, [
+    activeFolderView,
+    activeTabId,
+    closeInlineAiSession,
+    inlineAiSession,
+    splitTabId,
+    vaultPath,
+  ]);
 
   const primaryTab = openTabs.find((t) => t.id === activeTabId) ?? null;
   const splitTab = openTabs.find((t) => t.id === splitTabId) ?? null;
@@ -706,6 +723,7 @@ export function WorkspaceLayout({
 
         <div className={editorWidthClass}>
           <NotionEditor
+            tabId={tab.id}
             notePath={tab.relPath}
             vaultPath={vaultPath}
             initialRaw={tab.content}
@@ -858,14 +876,17 @@ export function WorkspaceLayout({
 
       {inlineAiSession && (
         <InlineAiPopover
+          key={inlineAiSession.sessionId}
           trigger={inlineAiSession.trigger}
           notePath={inlineAiSession.notePath}
           noteContext={inlineAiSession.noteContext}
           anchorRect={inlineAiSession.anchorRect}
           onAccept={async (text, mode) => {
+            const capturedSession = inlineAiSession;
+            const capturedSessionId = capturedSession.sessionId;
             const currentTab = useVaultStore
               .getState()
-              .openTabs.find((t) => t.id === inlineAiSession.tabId);
+              .openTabs.find((t) => t.id === capturedSession.tabId);
             if (currentTab && !currentTab.isVirtual) {
               await saveNoteVersion(
                 currentTab.relPath,
@@ -873,32 +894,49 @@ export function WorkspaceLayout({
                 currentTab.content,
               ).catch(() => {});
             }
+            const postState = useVaultStore.getState();
+            const expectedActiveTabId =
+              capturedSession.pane === "split"
+                ? postState.splitTabId
+                : postState.activeTabId;
+            const postIsDbView =
+              Boolean(postState.activeFolderView) &&
+              postState.activeFolderView?.mode !== "documents";
+            if (
+              inlineAiSessionIdRef.current !== capturedSessionId ||
+              !postState.vaultPath ||
+              postIsDbView ||
+              expectedActiveTabId !== capturedSession.tabId
+            ) {
+              return;
+            }
             const editor = getTabEditor(
-              inlineAiSession.tabId,
-              inlineAiSession.pane,
+              capturedSession.tabId,
+              capturedSession.pane,
             );
             if (editor && !editor.isDestroyed) {
               applyInlineAiToEditor(
                 editor,
-                inlineAiSession.trigger,
+                capturedSession.trigger,
                 text,
                 mode,
               );
             }
-            setInlineAiSession(null);
+            closeInlineAiSession();
           }}
           onClose={() => {
+            const capturedSession = inlineAiSession;
             const editor = getTabEditor(
-              inlineAiSession.tabId,
-              inlineAiSession.pane,
+              capturedSession.tabId,
+              capturedSession.pane,
             );
-            setInlineAiSession(null);
+            closeInlineAiSession();
             if (editor && !editor.isDestroyed) {
               editor.view.focus();
             }
           }}
           onOpenSettings={() => {
-            setInlineAiSession(null);
+            closeInlineAiSession();
             handleOpenSettings("llm");
           }}
         />

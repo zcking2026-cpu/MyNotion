@@ -1206,7 +1206,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         );
       return false;
     } finally {
-      navRestoreDepth = Math.max(0, navRestoreDepth - 1);
+      if (runEpoch === navEpoch) {
+        navRestoreDepth = Math.max(0, navRestoreDepth - 1);
+      }
     }
   }
 
@@ -2338,6 +2340,17 @@ export const useVaultStore = create<VaultState>((set, get) => {
             error: `Failed to flush unsaved changes in ${dirtyTab.relPath}.`,
           };
         }
+      }
+
+      for (const tab of get().openTabs) {
+        clearTimerForTab(tab.id);
+        const activeSave = inFlightSaves.get(tab.id);
+        if (activeSave) {
+          await activeSave;
+        }
+      }
+      for (const activeSave of Array.from(inFlightSaves.values())) {
+        await activeSave;
       }
 
       try {

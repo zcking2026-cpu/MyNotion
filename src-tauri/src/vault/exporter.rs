@@ -60,6 +60,7 @@ struct AssetCollector<'a> {
     fs: &'a VaultFs,
     note_dirs: Vec<String>,
     assets_by_key: HashMap<String, String>,
+    resolved_refs: HashMap<String, String>,
     used_zip_names_lower: HashSet<String>,
     bundled_assets: Vec<BundledAsset>,
     included_assets: Vec<String>,
@@ -77,6 +78,7 @@ impl<'a> AssetCollector<'a> {
             fs,
             note_dirs,
             assets_by_key: HashMap::new(),
+            resolved_refs: HashMap::new(),
             used_zip_names_lower: HashSet::new(),
             bundled_assets: Vec::new(),
             included_assets: Vec::new(),
@@ -160,12 +162,17 @@ impl<'a> AssetCollector<'a> {
 
         let key = canonical_vault_key(&clean_canon);
         if let Some(existing_zip) = self.assets_by_key.get(&key) {
-            return Some(existing_zip.clone());
+            let zip_path = existing_zip.clone();
+            self.resolved_refs
+                .insert(trimmed.to_string(), zip_path.clone());
+            return Some(zip_path);
         }
 
         let zip_rel_path =
             allocate_unique_zip_asset_path(&norm, &mut self.used_zip_names_lower);
         self.assets_by_key.insert(key, zip_rel_path.clone());
+        self.resolved_refs
+            .insert(trimmed.to_string(), zip_rel_path.clone());
         self.included_assets.push(zip_rel_path.clone());
         self.bundled_assets.push(BundledAsset {
             source_abs: clean_canon,
@@ -290,8 +297,8 @@ pub fn export_note_bundle(
             (format!("{sanitized_stem}.md"), rewritten_md.into_bytes())
         }
         ExportFormat::HtmlZip => {
-            let bundled_set: HashSet<String> = collector.included_assets.iter().cloned().collect();
-            let html = render_note_to_html(&note.rel_path, &rewritten_md, &bundled_set);
+            let html =
+                render_note_to_html(&note.rel_path, &note.content, &collector.resolved_refs);
             ("index.html".to_string(), html.into_bytes())
         }
     };
@@ -742,13 +749,13 @@ fn push_html_escaped_char(out: &mut String, ch: char) {
     }
 }
 
-fn sanitize_media_url(raw: &str, bundled_assets: &HashSet<String>) -> Option<String> {
+fn sanitize_media_url(raw: &str, resolved_assets: &HashMap<String, String>) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
-    if bundled_assets.contains(trimmed) {
-        return Some(trimmed.to_string());
+    if let Some(zip_path) = resolved_assets.get(trimmed) {
+        return Some(zip_path.clone());
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
@@ -757,7 +764,10 @@ fn sanitize_media_url(raw: &str, bundled_assets: &HashSet<String>) -> Option<Str
     None
 }
 
-fn sanitize_link_url(raw: &str, bundled_assets: &HashSet<String>) -> Option<(String, bool)> {
+fn sanitize_link_url(
+    raw: &str,
+    resolved_assets: &HashMap<String, String>,
+) -> Option<(String, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
@@ -765,8 +775,8 @@ fn sanitize_link_url(raw: &str, bundled_assets: &HashSet<String>) -> Option<(Str
     if trimmed.starts_with('#') {
         return Some((trimmed.to_string(), false));
     }
-    if bundled_assets.contains(trimmed) {
-        return Some((trimmed.to_string(), false));
+    if let Some(zip_path) = resolved_assets.get(trimmed) {
+        return Some((zip_path.clone(), false));
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
@@ -824,7 +834,7 @@ fn format_frontmatter_prop_value(val: &serde_json::Value) -> Option<String> {
 fn render_note_to_html(
     rel_path: &str,
     rewritten_md: &str,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> String {
     let meta = extract_note_meta(rel_path, rewritten_md);
     let (fm_raw_opt, body, _) = split_frontmatter(rewritten_md);
@@ -840,7 +850,7 @@ fn render_note_to_html(
         .and_then(|obj| obj.get("cover"))
         .and_then(|v| v.as_str())
     {
-        if let Some(safe_cover_src) = sanitize_media_url(cover_str, bundled_assets) {
+        if let Some(safe_cover_src) = sanitize_media_url(cover_str, resolved_assets) {
             cover_html = format!(
                 "<div class=\"mn-cover\"><img src=\"{}\" alt=\"\" class=\"mn-cover-img\" /></div>",
                 escape_html_text(&safe_cover_src)
@@ -879,7 +889,7 @@ fn render_note_to_html(
         .split('\n')
         .map(|l| l.trim_end_matches('\r').to_string())
         .collect();
-    let body_html = render_blocks_to_html(&body_lines, bundled_assets);
+    let body_html = render_blocks_to_html(&body_lines, resolved_assets);
 
     format!(
         r#"<!DOCTYPE html>
@@ -1151,7 +1161,7 @@ hr {{ border: 0; border-top: 1px solid var(--mn-border); margin: 1.5rem 0; }}
     )
 }
 
-fn render_blocks_to_html(lines: &[String], bundled_assets: &HashSet<String>) -> String {
+fn render_blocks_to_html(lines: &[String], resolved_assets: &HashMap<String, String>) -> String {
     let mut out = Vec::new();
     let mut i = 0usize;
 
@@ -1179,7 +1189,7 @@ fn render_blocks_to_html(lines: &[String], bundled_assets: &HashSet<String>) -> 
             }
             let code_body = code_lines.join("\n");
             if lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("bookmark")) {
-                out.push(render_bookmark_block(&code_body, bundled_assets));
+                out.push(render_bookmark_block(&code_body, resolved_assets));
             } else {
                 out.push(render_code_block(&code_body, lang.as_deref(), title.as_deref()));
             }
@@ -1205,7 +1215,7 @@ fn render_blocks_to_html(lines: &[String], bundled_assets: &HashSet<String>) -> 
         }
 
         if trimmed == ":::columns" {
-            if let Some((html, next_idx)) = try_render_columns_block(lines, i, bundled_assets) {
+            if let Some((html, next_idx)) = try_render_columns_block(lines, i, resolved_assets) {
                 out.push(html);
                 i = next_idx;
                 continue;
@@ -1213,20 +1223,20 @@ fn render_blocks_to_html(lines: &[String], bundled_assets: &HashSet<String>) -> 
         }
 
         if trimmed.to_ascii_lowercase().starts_with("<details") {
-            if let Some((html, next_idx)) = try_render_details_toggle(lines, i, bundled_assets) {
+            if let Some((html, next_idx)) = try_render_details_toggle(lines, i, resolved_assets) {
                 out.push(html);
                 i = next_idx;
                 continue;
             }
         }
 
-        if let Some((video_html, next_idx)) = try_render_video_block(lines, i, bundled_assets) {
+        if let Some((video_html, next_idx)) = try_render_video_block(lines, i, resolved_assets) {
             out.push(video_html);
             i = next_idx;
             continue;
         }
 
-        if let Some(img_html) = try_render_standalone_image(trimmed, bundled_assets) {
+        if let Some(img_html) = try_render_standalone_image(trimmed, resolved_assets) {
             out.push(img_html);
             i += 1;
             continue;
@@ -1239,14 +1249,14 @@ fn render_blocks_to_html(lines: &[String], bundled_assets: &HashSet<String>) -> 
         }
 
         if let Some((level, heading_text)) = parse_atx_heading_for_html(trimmed) {
-            let rendered = render_inline_markdown(&heading_text, bundled_assets);
+            let rendered = render_inline_markdown(&heading_text, resolved_assets);
             out.push(format!("<h{level}>{rendered}</h{level}>"));
             i += 1;
             continue;
         }
 
         if trimmed.starts_with('>') {
-            let (html, next_idx) = render_blockquote_or_callout(lines, i, bundled_assets);
+            let (html, next_idx) = render_blockquote_or_callout(lines, i, resolved_assets);
             out.push(html);
             i = next_idx;
             continue;
@@ -1256,14 +1266,14 @@ fn render_blocks_to_html(lines: &[String], bundled_assets: &HashSet<String>) -> 
             && split_table_row(line).is_some()
             && parse_table_delimiter_row(&lines[i + 1]).is_some()
         {
-            let (html, next_idx) = render_table_block(lines, i, bundled_assets);
+            let (html, next_idx) = render_table_block(lines, i, resolved_assets);
             out.push(html);
             i = next_idx;
             continue;
         }
 
         if parse_list_marker(line).is_some() {
-            let (html, next_idx) = render_list_block(lines, i, bundled_assets);
+            let (html, next_idx) = render_list_block(lines, i, resolved_assets);
             out.push(html);
             i = next_idx;
             continue;
@@ -1282,7 +1292,7 @@ fn render_blocks_to_html(lines: &[String], bundled_assets: &HashSet<String>) -> 
             para_lines.push(cur.as_str());
             i += 1;
         }
-        out.push(render_paragraph_lines(&para_lines, bundled_assets));
+        out.push(render_paragraph_lines(&para_lines, resolved_assets));
     }
 
     out.join("\n")
@@ -1358,7 +1368,7 @@ fn render_code_block(code: &str, lang: Option<&str>, title: Option<&str>) -> Str
     )
 }
 
-fn render_bookmark_block(yaml_body: &str, bundled_assets: &HashSet<String>) -> String {
+fn render_bookmark_block(yaml_body: &str, resolved_assets: &HashMap<String, String>) -> String {
     let val = parse_yaml_frontmatter_to_json(yaml_body);
     let Some(obj) = val.as_object() else {
         return render_code_block(yaml_body, Some("bookmark"), None);
@@ -1366,7 +1376,7 @@ fn render_bookmark_block(yaml_body: &str, bundled_assets: &HashSet<String>) -> S
     let Some(raw_url) = obj.get("url").and_then(|v| v.as_str()) else {
         return render_code_block(yaml_body, Some("bookmark"), None);
     };
-    let Some((safe_url, _)) = sanitize_link_url(raw_url, bundled_assets) else {
+    let Some((safe_url, _)) = sanitize_link_url(raw_url, resolved_assets) else {
         return render_code_block(yaml_body, Some("bookmark"), None);
     };
     let title = obj
@@ -1391,7 +1401,7 @@ fn render_bookmark_block(yaml_body: &str, bundled_assets: &HashSet<String>) -> S
 fn try_render_columns_block(
     lines: &[String],
     start_idx: usize,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> Option<(String, usize)> {
     let mut depth = 1usize;
     let mut fence: Option<(char, usize)> = None;
@@ -1461,7 +1471,7 @@ fn try_render_columns_block(
             }
         }
         let col_end = col_end?;
-        let inner_html = render_blocks_to_html(&lines[cursor + 1..col_end], bundled_assets);
+        let inner_html = render_blocks_to_html(&lines[cursor + 1..col_end], resolved_assets);
         cols_html.push(format!("<div class=\"mn-column\">{inner_html}</div>"));
         cursor = col_end + 1;
     }
@@ -1479,7 +1489,7 @@ fn try_render_columns_block(
 fn try_render_details_toggle(
     lines: &[String],
     start_idx: usize,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> Option<(String, usize)> {
     let first_trimmed = lines[start_idx].trim();
     let lower_first = first_trimmed.to_ascii_lowercase();
@@ -1489,7 +1499,7 @@ fn try_render_details_toggle(
 
     if let Some((summary, body_str)) = parse_inline_details(first_trimmed) {
         let inner_lines: Vec<String> = body_str.split('\n').map(ToString::to_string).collect();
-        let body_html = render_blocks_to_html(&inner_lines, bundled_assets);
+        let body_html = render_blocks_to_html(&inner_lines, resolved_assets);
         return Some((
             format!(
                 "<details class=\"mn-toggle\"><summary>{}</summary><div class=\"mn-toggle-body\">{body_html}</div></details>",
@@ -1551,7 +1561,7 @@ fn try_render_details_toggle(
     let summary_text = decode_basic_html_entities(after_sum_open[..close_sum_pos].trim());
     let rest_body = after_sum_open[close_sum_pos + "</summary>".len()..].trim();
     let body_lines: Vec<String> = rest_body.split('\n').map(ToString::to_string).collect();
-    let body_html = render_blocks_to_html(&body_lines, bundled_assets);
+    let body_html = render_blocks_to_html(&body_lines, resolved_assets);
 
     Some((
         format!(
@@ -1856,10 +1866,10 @@ fn format_unavailable_media_html(kind: &str, raw_src: &str) -> String {
 fn try_render_video_block(
     lines: &[String],
     start_idx: usize,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> Option<(String, usize)> {
     let (media, next_idx) = parse_video_block(lines, start_idx)?;
-    let Some(safe_src) = sanitize_media_url(&media.src, bundled_assets) else {
+    let Some(safe_src) = sanitize_media_url(&media.src, resolved_assets) else {
         return Some((format_unavailable_media_html("video", &media.src), next_idx));
     };
     let frame_style = media
@@ -1885,9 +1895,9 @@ fn try_render_video_block(
     ))
 }
 
-fn try_render_standalone_image(trimmed: &str, bundled_assets: &HashSet<String>) -> Option<String> {
+fn try_render_standalone_image(trimmed: &str, resolved_assets: &HashMap<String, String>) -> Option<String> {
     let media = parse_standalone_img_attrs(trimmed).or_else(|| parse_standalone_md_image(trimmed))?;
-    let Some(safe_src) = sanitize_media_url(&media.src, bundled_assets) else {
+    let Some(safe_src) = sanitize_media_url(&media.src, resolved_assets) else {
         return Some(format_unavailable_media_html("image", &media.src));
     };
     let alt = escape_html_text(media.alt.as_deref().unwrap_or(""));
@@ -1950,7 +1960,7 @@ fn strip_blockquote_prefix(line: &str) -> Option<String> {
 fn render_blockquote_or_callout(
     lines: &[String],
     start_idx: usize,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> (String, usize) {
     let mut quoted_lines = Vec::new();
     let mut i = start_idx;
@@ -1976,7 +1986,7 @@ fn render_blockquote_or_callout(
             } else {
                 raw_title.to_string()
             };
-            let body_html = render_blocks_to_html(&quoted_lines[1..], bundled_assets);
+            let body_html = render_blocks_to_html(&quoted_lines[1..], resolved_assets);
             return (
                 format!(
                     "<div class=\"mn-callout mn-callout-{variant}\"><div class=\"mn-callout-title\">{}</div>{body_html}</div>",
@@ -1987,7 +1997,7 @@ fn render_blockquote_or_callout(
         }
     }
 
-    let inner_html = render_blocks_to_html(&quoted_lines, bundled_assets);
+    let inner_html = render_blocks_to_html(&quoted_lines, resolved_assets);
     (format!("<blockquote>{inner_html}</blockquote>"), i)
 }
 
@@ -2073,7 +2083,7 @@ fn parse_table_delimiter_row(line: &str) -> Option<Vec<TableAlign>> {
 fn render_table_block(
     lines: &[String],
     start_idx: usize,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> (String, usize) {
     let header_cells = split_table_row(&lines[start_idx]).unwrap_or_default();
     let aligns = parse_table_delimiter_row(&lines[start_idx + 1]).unwrap_or_default();
@@ -2094,7 +2104,7 @@ fn render_table_block(
         head_html.push_str(&format!(
             "<th{}>{}</th>",
             align_attr(c),
-            render_inline_markdown(raw_cell, bundled_assets)
+            render_inline_markdown(raw_cell, resolved_assets)
         ));
     }
     head_html.push_str("</tr></thead>");
@@ -2115,7 +2125,7 @@ fn render_table_block(
             row_html.push_str(&format!(
                 "<td{}>{}</td>",
                 align_attr(c),
-                render_inline_markdown(raw_cell, bundled_assets)
+                render_inline_markdown(raw_cell, resolved_assets)
             ));
         }
         row_html.push_str("</tr>");
@@ -2250,7 +2260,7 @@ fn parse_list_marker(line: &str) -> Option<ListMarker> {
 fn render_list_block(
     lines: &[String],
     start_idx: usize,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> (String, usize) {
     let first = parse_list_marker(&lines[start_idx]).expect("list marker");
     let base_indent = first.indent;
@@ -2301,9 +2311,9 @@ fn render_list_block(
             break;
         }
 
-        let main_html = render_inline_markdown(marker.rest.trim(), bundled_assets);
+        let main_html = render_inline_markdown(marker.rest.trim(), resolved_assets);
         let nested_html = if child_lines.iter().any(|l| !l.trim().is_empty()) {
-            render_blocks_to_html(&child_lines, bundled_assets)
+            render_blocks_to_html(&child_lines, resolved_assets)
         } else {
             String::new()
         };
@@ -2334,7 +2344,7 @@ fn render_list_block(
     (list_html, i)
 }
 
-fn render_paragraph_lines(lines: &[&str], bundled_assets: &HashSet<String>) -> String {
+fn render_paragraph_lines(lines: &[&str], resolved_assets: &HashMap<String, String>) -> String {
     let mut parts = Vec::with_capacity(lines.len());
     for (idx, line) in lines.iter().enumerate() {
         let is_last = idx + 1 == lines.len();
@@ -2342,16 +2352,16 @@ fn render_paragraph_lines(lines: &[&str], bundled_assets: &HashSet<String>) -> S
             let trimmed = line[..line.len() - 1].trim_end();
             parts.push(format!(
                 "{}<br />",
-                render_inline_markdown(trimmed, bundled_assets)
+                render_inline_markdown(trimmed, resolved_assets)
             ));
         } else if !is_last && line.ends_with("  ") {
             let trimmed = line.trim_end();
             parts.push(format!(
                 "{}<br />",
-                render_inline_markdown(trimmed, bundled_assets)
+                render_inline_markdown(trimmed, resolved_assets)
             ));
         } else {
-            let rendered = render_inline_markdown(line.trim(), bundled_assets);
+            let rendered = render_inline_markdown(line.trim(), resolved_assets);
             if !is_last {
                 parts.push(format!("{rendered} "));
             } else {
@@ -2362,7 +2372,7 @@ fn render_paragraph_lines(lines: &[&str], bundled_assets: &HashSet<String>) -> S
     format!("<p>{}</p>", parts.join(""))
 }
 
-fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> String {
+fn render_inline_markdown(input: &str, resolved_assets: &HashMap<String, String>) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -2418,7 +2428,7 @@ fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> Stri
         }
 
         if input[i..].starts_with("![") {
-            if let Some((html, end_idx)) = try_render_inline_image(input, i, bundled_assets) {
+            if let Some((html, end_idx)) = try_render_inline_image(input, i, resolved_assets) {
                 out.push_str(&html);
                 i = end_idx;
                 continue;
@@ -2445,7 +2455,7 @@ fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> Stri
         }
 
         if b == b'[' {
-            if let Some((html, end_idx)) = try_render_inline_link(input, i, bundled_assets) {
+            if let Some((html, end_idx)) = try_render_inline_link(input, i, resolved_assets) {
                 out.push_str(&html);
                 i = end_idx;
                 continue;
@@ -2453,7 +2463,7 @@ fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> Stri
         }
 
         if b == b'<' {
-            if let Some((html, end_idx)) = try_render_safe_inline_html(input, i, bundled_assets) {
+            if let Some((html, end_idx)) = try_render_safe_inline_html(input, i, resolved_assets) {
                 out.push_str(&html);
                 i = end_idx;
                 continue;
@@ -2464,7 +2474,7 @@ fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> Stri
             if let Some((inner, end_idx)) = find_paired_delim(input, i, "**", false) {
                 out.push_str(&format!(
                     "<strong>{}</strong>",
-                    render_inline_markdown(inner, bundled_assets)
+                    render_inline_markdown(inner, resolved_assets)
                 ));
                 i = end_idx;
                 continue;
@@ -2475,7 +2485,7 @@ fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> Stri
             if let Some((inner, end_idx)) = find_paired_delim(input, i, "__", true) {
                 out.push_str(&format!(
                     "<strong>{}</strong>",
-                    render_inline_markdown(inner, bundled_assets)
+                    render_inline_markdown(inner, resolved_assets)
                 ));
                 i = end_idx;
                 continue;
@@ -2486,7 +2496,7 @@ fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> Stri
             if let Some((inner, end_idx)) = find_paired_delim(input, i, "~~", false) {
                 out.push_str(&format!(
                     "<del>{}</del>",
-                    render_inline_markdown(inner, bundled_assets)
+                    render_inline_markdown(inner, resolved_assets)
                 ));
                 i = end_idx;
                 continue;
@@ -2497,7 +2507,7 @@ fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> Stri
             if let Some((inner, end_idx)) = find_paired_delim(input, i, "==", false) {
                 out.push_str(&format!(
                     "<mark>{}</mark>",
-                    render_inline_markdown(inner, bundled_assets)
+                    render_inline_markdown(inner, resolved_assets)
                 ));
                 i = end_idx;
                 continue;
@@ -2508,7 +2518,7 @@ fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> Stri
             if let Some((inner, end_idx)) = find_paired_delim(input, i, "*", false) {
                 out.push_str(&format!(
                     "<em>{}</em>",
-                    render_inline_markdown(inner, bundled_assets)
+                    render_inline_markdown(inner, resolved_assets)
                 ));
                 i = end_idx;
                 continue;
@@ -2519,7 +2529,7 @@ fn render_inline_markdown(input: &str, bundled_assets: &HashSet<String>) -> Stri
             if let Some((inner, end_idx)) = find_paired_delim(input, i, "_", true) {
                 out.push_str(&format!(
                     "<em>{}</em>",
-                    render_inline_markdown(inner, bundled_assets)
+                    render_inline_markdown(inner, resolved_assets)
                 ));
                 i = end_idx;
                 continue;
@@ -2582,7 +2592,7 @@ fn try_parse_inline_math(input: &str, start: usize) -> Option<(&str, usize)> {
 fn try_render_inline_image(
     input: &str,
     start: usize,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> Option<(String, usize)> {
     let close_bracket = find_matching_bracket(input, start + 1)?;
     if input.as_bytes().get(close_bracket + 1) != Some(&b'(') {
@@ -2594,7 +2604,7 @@ fn try_render_inline_image(
     let inner = &input[after_paren..after_paren + close_offset];
     let (src, title) = split_md_dest_and_title(inner)?;
     let end_idx = after_paren + close_offset + 1;
-    if let Some(safe_src) = sanitize_media_url(&src, bundled_assets) {
+    if let Some(safe_src) = sanitize_media_url(&src, resolved_assets) {
         let title_attr = title
             .as_deref()
             .map(|t| format!(" title=\"{}\"", escape_html_text(t)))
@@ -2615,7 +2625,7 @@ fn try_render_inline_image(
 fn try_render_inline_link(
     input: &str,
     start: usize,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> Option<(String, usize)> {
     let close_bracket = find_matching_bracket(input, start)?;
     if input.as_bytes().get(close_bracket + 1) != Some(&b'(') {
@@ -2627,9 +2637,9 @@ fn try_render_inline_link(
     let inner = &input[after_paren..after_paren + close_offset];
     let (url, title) = split_md_dest_and_title(inner)?;
     let end_idx = after_paren + close_offset + 1;
-    let rendered_label = render_inline_markdown(label, bundled_assets);
+    let rendered_label = render_inline_markdown(label, resolved_assets);
 
-    if let Some((safe_url, is_external)) = sanitize_link_url(&url, bundled_assets) {
+    if let Some((safe_url, is_external)) = sanitize_link_url(&url, resolved_assets) {
         let title_attr = title
             .as_deref()
             .map(|t| format!(" title=\"{}\"", escape_html_text(t)))
@@ -2654,7 +2664,7 @@ fn try_render_inline_link(
 fn try_render_safe_inline_html(
     input: &str,
     start: usize,
-    bundled_assets: &HashSet<String>,
+    resolved_assets: &HashMap<String, String>,
 ) -> Option<(String, usize)> {
     let slice = &input[start..];
     for br_pat in ["<br>", "<br/>", "<br />"] {
@@ -2669,7 +2679,7 @@ fn try_render_safe_inline_html(
             let after_open = &slice[open_pat.len()..];
             if let Some(close_rel) = after_open.to_ascii_lowercase().find(&close_pat) {
                 let inner = &after_open[..close_rel];
-                let rendered = render_inline_markdown(inner, bundled_assets);
+                let rendered = render_inline_markdown(inner, resolved_assets);
                 return Some((
                     format!("<{tag}>{rendered}</{tag}>"),
                     start + open_pat.len() + close_rel + close_pat.len(),
@@ -3084,5 +3094,59 @@ mod tests {
         assert!(html.contains("<figcaption>多行视频</figcaption>"));
         assert!(!html.contains("&lt;video"));
         assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn test_export_html_zip_does_not_collide_missing_nested_asset_with_root_asset() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(vault_dir.join("assets")).unwrap();
+        std::fs::create_dir_all(vault_dir.join("Guides")).unwrap();
+
+        let img_bytes = b"\x89PNG_ROOT_ASSET";
+        let clip_bytes = b"MP4_ROOT_CLIP";
+        std::fs::write(vault_dir.join("assets").join("a.png"), img_bytes).unwrap();
+        std::fs::write(vault_dir.join("assets").join("clip.mp4"), clip_bytes).unwrap();
+        // Deliberately do NOT create vault_dir/Guides/assets/a.png or Guides/assets/clip.mp4
+
+        let vault = VaultFs::open(vault_dir).unwrap();
+        let md = concat!(
+            "---\n",
+            "title: Nested Asset Collision Check\n",
+            "---\n\n",
+            "![Valid](../assets/a.png)\n\n",
+            "![Missing](assets/a.png)\n\n",
+            "<video src=\"../assets/clip.mp4\" controls></video>\n\n",
+            "<video src=\"assets/clip.mp4\" controls></video>\n"
+        );
+        vault.write_note_atomic("Guides/Doc.md", md).unwrap();
+
+        let zip_path = tmp.path().join("nested-collision.zip");
+        let receipt =
+            export_note_bundle(&vault, "Guides/Doc.md", ExportFormat::HtmlZip, &zip_path).unwrap();
+
+        assert_eq!(
+            receipt.included_assets,
+            vec!["assets/a.png".to_string(), "assets/clip.mp4".to_string()]
+        );
+        assert_eq!(
+            receipt.missing_assets,
+            vec!["assets/a.png".to_string(), "assets/clip.mp4".to_string()]
+        );
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let mut html = String::new();
+        archive
+            .by_name("index.html")
+            .unwrap()
+            .read_to_string(&mut html)
+            .unwrap();
+
+        assert!(html.contains("<img src=\"assets/a.png\" alt=\"Valid\" />"));
+        assert!(html.contains("<video src=\"assets/clip.mp4\" controls preload=\"metadata\"></video>"));
+        assert!(html.contains("<div class=\"mn-media-missing\">Unavailable image: assets/a.png</div>"));
+        assert!(html.contains("<div class=\"mn-media-missing\">Unavailable video: assets/clip.mp4</div>"));
+        assert_eq!(html.matches("<img ").count(), 1);
+        assert_eq!(html.matches("<video ").count(), 1);
     }
 }

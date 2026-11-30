@@ -2287,4 +2287,108 @@ describe("NotionEditor", () => {
         .value,
     ).toBe("");
   });
+
+  it("test_inplace_tab_rename_preserves_cursor_selection_and_undo_history", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { rerender } = render(
+      <NotionEditor
+        tabId="tab-untitled"
+        notePath="Untitled.md"
+        initialRaw={"---\ntitle: Untitled\n---\n\nInitial line\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    await act(async () => {
+      editorInstance!.chain().focus("end").insertContent(" typed").run();
+      editorInstance!.chain().focus().setTextSelection({ from: 4, to: 9 }).run();
+    });
+
+    expect(onContentChange).toHaveBeenCalledWith(
+      "---\ntitle: Untitled\n---\n\nInitial line typed\n",
+    );
+    onContentChange.mockClear();
+
+    const docBefore = editorInstance!.state.doc;
+    expect(editorInstance!.state.selection.from).toBe(4);
+    expect(editorInstance!.state.selection.to).toBe(9);
+
+    // Same tabId resolves Untitled.md -> Renamed.md with matching body: preserve doc, cursor/selection, and undo stack
+    rerender(
+      <NotionEditor
+        tabId="tab-untitled"
+        notePath="Renamed.md"
+        initialRaw={"---\ntitle: Renamed\n---\n\nInitial line typed\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    expect(editorInstance!.state.doc).toBe(docBefore);
+    expect(editorInstance!.state.selection.from).toBe(4);
+    expect(editorInstance!.state.selection.to).toBe(9);
+    expect(onContentChange).not.toHaveBeenCalled();
+
+    // Undo history must still work and revert " typed" while serializing with updated frontmatter
+    await act(async () => {
+      editorInstance!.commands.undo();
+    });
+    expect(editorInstance!.state.doc.textContent).toBe("Initial line");
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      "---\ntitle: Renamed\n---\n\nInitial line\n",
+    );
+
+    // Same tabId moving into a folder with rewritten body preserves prior undo history and clamps selection
+    onContentChange.mockClear();
+    await act(async () => {
+      editorInstance!.chain().focus("end").insertContent(" extra").run();
+      editorInstance!.chain().focus().setTextSelection({ from: 3, to: 8 }).run();
+    });
+    rerender(
+      <NotionEditor
+        tabId="tab-untitled"
+        notePath="Folder/Renamed.md"
+        initialRaw={"---\ntitle: Renamed\n---\n\nInitial line extra\n\n![Img](../assets/pic.png)\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    expect(editorInstance!.state.selection.from).toBe(3);
+    expect(editorInstance!.state.selection.to).toBe(8);
+
+    // Switching to a different tabId must reset EditorState & undo history
+    onContentChange.mockClear();
+    rerender(
+      <NotionEditor
+        tabId="tab-other"
+        notePath="Other.md"
+        initialRaw={"---\ntitle: Other\n---\n\nOther body\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance!.state.doc.textContent).toBe("Other body");
+    });
+    await act(async () => {
+      editorInstance!.commands.undo();
+    });
+    expect(editorInstance!.state.doc.textContent).toBe("Other body");
+    expect(onContentChange).not.toHaveBeenCalled();
+  });
 });

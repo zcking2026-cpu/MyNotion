@@ -751,16 +751,11 @@ fn write_index_and_snapshot(
     diffs: Vec<FileDiffPreview>,
     max_versions: usize,
 ) -> Result<VaultToolResult, String> {
-    let receipt =
-        write_note_with_tracking(fs, self_writes, rel_path, content).map_err(|e| e.to_string())?;
-    let meta = extract_note_meta(&receipt.rel_path, content);
-    db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
-        .map_err(|e| e.to_string())?;
-
     if let Some(ref bytes) = orig_bytes {
         if let Ok(old_text) = std::str::from_utf8(bytes) {
+            let (_, norm_rel) = fs.resolve_safe(rel_path).map_err(|e| e.to_string())?;
             db.save_note_version(
-                &receipt.rel_path,
+                &norm_rel,
                 old_text,
                 &sha256_hex(bytes),
                 "pre_ai",
@@ -769,6 +764,12 @@ fn write_index_and_snapshot(
             .map_err(|e| e.to_string())?;
         }
     }
+
+    let receipt =
+        write_note_with_tracking(fs, self_writes, rel_path, content).map_err(|e| e.to_string())?;
+    let meta = extract_note_meta(&receipt.rel_path, content);
+    db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
+        .map_err(|e| e.to_string())?;
 
     let revert_action = match orig_bytes {
         Some(bytes) => RevertAction::RestoreFile {

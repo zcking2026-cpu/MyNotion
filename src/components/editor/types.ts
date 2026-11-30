@@ -23,6 +23,7 @@ export interface InlineAiTrigger {
 }
 
 export interface NotionEditorProps {
+  tabId?: string;
   notePath: string;
   vaultPath?: string | null;
   initialRaw: string;

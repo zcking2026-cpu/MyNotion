@@ -89,7 +89,7 @@ export function OutlineBacklinksDrawer() {
   return (
     <aside
       aria-label="Outline and Backlinks"
-      className="flex w-72 shrink-0 flex-col border-l border-[var(--mn-border)] bg-[var(--mn-sidebar)] text-xs text-[var(--mn-text)]"
+      className="mn-animate-slide-right flex w-72 shrink-0 flex-col border-l border-[var(--mn-border)] bg-[var(--mn-sidebar)] text-xs text-[var(--mn-text)]"
     >
       {/* Segmented Switcher & Close */}
       <div className="flex h-[38px] items-center justify-between border-b border-[var(--mn-border)] px-2.5">

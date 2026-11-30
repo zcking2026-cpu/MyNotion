@@ -96,7 +96,7 @@ function renderPresetIcon(id: InlineAiPresetId) {
 
 export interface InlineAiPopoverProps {
   trigger: InlineAiTrigger;
-  onAccept: (text: string, mode: InlineAiAcceptMode) => void;
+  onAccept: (text: string, mode: InlineAiAcceptMode) => Promise<void> | void;
   onClose: () => void;
   notePath?: string;
   noteContext?: string;
@@ -121,6 +121,7 @@ export function InlineAiPopover({
   const [previewText, setPreviewText] = useState("");
   const [reasoningText, setReasoningText] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isAccepting, setIsAccepting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isFollowUpMode, setIsFollowUpMode] = useState(false);
 
@@ -129,6 +130,8 @@ export function InlineAiPopover({
   const previewTextRef = useRef("");
   const activeStreamIdRef = useRef<string | null>(null);
   const runIdRef = useRef(0);
+  const isAcceptingRef = useRef(false);
+  const isMountedRef = useRef(true);
 
   const effectiveProviderId = useMemo(() => {
     if (activeProviderId) {
@@ -163,10 +166,12 @@ export function InlineAiPopover({
     }
     conversationRef.current = [];
     previewTextRef.current = "";
+    isAcceptingRef.current = false;
     setPromptInput("");
     setPreviewText("");
     setReasoningText("");
     setIsStreaming(false);
+    setIsAccepting(false);
     setErrorMsg(null);
     setIsFollowUpMode(false);
   }, [
@@ -179,7 +184,9 @@ export function InlineAiPopover({
 
   // Abort any in-flight SSE stream if the popover unmounts.
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       runIdRef.current += 1;
       if (activeStreamIdRef.current) {
         void llmAbortStream(activeStreamIdRef.current);
@@ -386,11 +393,31 @@ export function InlineAiPopover({
   };
 
   const handleStartFollowUp = () => {
+    if (isAcceptingRef.current) {
+      return;
+    }
     setIsFollowUpMode(true);
     setPromptInput("");
     setTimeout(() => {
       inputRef.current?.focus();
     }, 0);
+  };
+
+  const handleAccept = async (mode: InlineAiAcceptMode) => {
+    if (isAcceptingRef.current || isStreaming) {
+      return;
+    }
+    const capturedRunId = runIdRef.current;
+    isAcceptingRef.current = true;
+    setIsAccepting(true);
+    try {
+      await onAccept(previewText, mode);
+    } finally {
+      if (isMountedRef.current && runIdRef.current === capturedRunId) {
+        isAcceptingRef.current = false;
+        setIsAccepting(false);
+      }
+    }
   };
 
   const hasPreview = previewText.trim().length > 0;
@@ -415,7 +442,7 @@ export function InlineAiPopover({
           handleDiscard();
         }
       }}
-      className="mynotion-inline-ai-popover z-50 overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+      className="mynotion-inline-ai-popover mn-animate-pop z-50 overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
     >
       <div className="flex items-center justify-between border-b border-[var(--mn-border)] px-3.5 py-2">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--mn-accent)]">
@@ -537,23 +564,30 @@ export function InlineAiPopover({
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => onAccept(previewText, "replace")}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
+              disabled={isAccepting}
+              onClick={() => void handleAccept("replace")}
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <Check className="h-3.5 w-3.5" strokeWidth={1.8} />
+              {isAccepting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Check className="h-3.5 w-3.5" strokeWidth={1.8} />
+              )}
               <span>{primaryAcceptLabel}</span>
             </button>
             <button
               type="button"
-              onClick={() => onAccept(previewText, "insert_below")}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              disabled={isAccepting}
+              onClick={() => void handleAccept("insert_below")}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <span>Insert Below</span>
             </button>
             <button
               type="button"
+              disabled={isAccepting}
               onClick={handleStartFollowUp}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <MessageSquarePlus className="h-3.5 w-3.5" strokeWidth={1.6} />
               <span>Follow Up</span>

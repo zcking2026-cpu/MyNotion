@@ -2545,4 +2545,182 @@ describe("vaultStore auto-save and conflict protection", () => {
     expect(updatedTab.title).toBe("Renamed");
     expect(updatedTab.isDirty).toBe(false);
   });
+
+  it("test_renameOrMoveEntry_awaits_inFlightSaves_and_stale_nav_epoch_does_not_clobber_navRestoreDepth", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-minor-9-10",
+      app_data_dir: "D:/appdata/vh-minor-9-10",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "setGlobalSetting").mockResolvedValue();
+
+    // Part A: renameOrMoveEntry awaits active inFlightSaves before planMoveNote
+    const callOrder: string[] = [];
+    let resolveWrite!: (receipt: tauriApi.WriteReceipt) => void;
+    vi.spyOn(tauriApi, "writeNoteFile").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          callOrder.push("writeNoteFile:start");
+          resolveWrite = resolve;
+        }),
+    );
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: `---\ntitle: ${relPath.replace(/\.md$/, "")}\n---\n\nClean\n`,
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+    vi.spyOn(tauriApi, "planMoveNote").mockImplementation(async (fromRel, toRel) => {
+      callOrder.push("planMoveNote");
+      return {
+        from_rel: fromRel,
+        to_rel: toRel,
+        is_case_only_rename: false,
+        affected_files: [
+          {
+            rel_path: toRel,
+            previous_rel_path: fromRel,
+            kind: "moved",
+            original_hash: "h-saved",
+            original_content: "---\ntitle: Source\n---\n\nSaved body\n",
+            updated_content: "---\ntitle: Moved\n---\n\nSaved body\n",
+            unified_diff: "",
+          },
+        ],
+      };
+    });
+    vi.spyOn(tauriApi, "applyMoveNote").mockImplementation(async (plan) => {
+      callOrder.push("applyMoveNote");
+      return {
+        from_rel: plan.from_rel,
+        to_rel: plan.to_rel,
+        updated_files: [
+          { rel_path: plan.to_rel, hash: "h-moved", mtime_ms: 2000 },
+        ],
+      };
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Source.md");
+    });
+
+    const sourceTab = useVaultStore.getState().openTabs[0]!;
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(sourceTab.id, "---\ntitle: Source\n---\n\nSaved body\n");
+    });
+
+    // Start an in-flight save, then immediately call renameOrMoveEntry while save is still pending
+    const pendingFlush = useVaultStore.getState().flushSave(sourceTab.id);
+    const pendingMove = useVaultStore
+      .getState()
+      .renameOrMoveEntry("Source.md", "Moved.md");
+
+    await Promise.resolve();
+    expect(callOrder).toEqual(["writeNoteFile:start"]);
+
+    await act(async () => {
+      resolveWrite({ rel_path: "Source.md", hash: "h-saved", mtime_ms: 1500 });
+      await pendingFlush;
+      const moveRes = await pendingMove;
+      expect(moveRes.moved).toBe(true);
+    });
+    expect(callOrder).toEqual(["writeNoteFile:start", "planMoveNote", "applyMoveNote"]);
+
+    // Part B: Stale nav epoch stepNavigation finally does not corrupt navRestoreDepth after reset/reopen
+    let rejectSlowRead!: (err: Error) => void;
+    let resolveReadA!: (val: tauriApi.NoteFileContent) => void;
+    let slowReadCount = 0;
+    let readACount = 0;
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => {
+      if (relPath === "A.md") {
+        readACount += 1;
+        if (readACount === 1) {
+          return {
+            rel_path: "A.md",
+            content: "---\ntitle: A\n---\n\nA\n",
+            hash: "ha",
+            mtime_ms: 1000,
+          };
+        }
+        return new Promise((resolve) => {
+          resolveReadA = resolve;
+        });
+      }
+      if (relPath === "B.md") {
+        return {
+          rel_path: "B.md",
+          content: "---\ntitle: B\n---\n\nB\n",
+          hash: "hb",
+          mtime_ms: 1000,
+        };
+      }
+      slowReadCount += 1;
+      if (slowReadCount === 1) {
+        return {
+          rel_path: "Slow.md",
+          content: "---\ntitle: Slow\n---\n\nSlow\n",
+          hash: "hs",
+          mtime_ms: 1000,
+        };
+      }
+      return new Promise((_resolve, reject) => {
+        rejectSlowRead = reject;
+      });
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("Slow.md");
+      await useVaultStore.getState().openNoteTab("B.md");
+    });
+
+    // Navigate back to Slow.md (in-flight in old navEpoch)
+    const staleBack = useVaultStore.getState().navigateBack();
+    await Promise.resolve();
+
+    // Reset store (bumps navEpoch) and start fresh navigation in new session
+    act(() => {
+      useVaultStore.getState().resetStore();
+    });
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("A.md");
+      await useVaultStore.getState().openNoteTab("B.md");
+    });
+
+    // Start fresh navigateBack (navRestoreDepth becomes 1 while awaiting A.md)
+    const freshBack = useVaultStore.getState().navigateBack();
+    await Promise.resolve();
+
+    // Settle stale epoch's stepNavigation while freshBack is in flight -> must NOT decrement navRestoreDepth
+    await act(async () => {
+      rejectSlowRead(new Error("aborted stale open"));
+      expect(await staleBack).toBe(false);
+    });
+
+    // Finish freshBack -> navRestoreDepth remained 1 so openNoteTab("A.md") does not record extra history
+    await act(async () => {
+      resolveReadA({
+        rel_path: "A.md",
+        content: "---\ntitle: A\n---\n\nA\n",
+        hash: "ha",
+        mtime_ms: 1000,
+      });
+      expect(await freshBack).toBe(true);
+    });
+
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "A.md",
+    });
+    expect(useVaultStore.getState().navBackStack).toEqual([]);
+    expect(useVaultStore.getState().navForwardStack).toEqual([
+      { kind: "note", relPath: "B.md" },
+    ]);
+  });
 });

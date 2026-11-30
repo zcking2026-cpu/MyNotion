@@ -1,5 +1,5 @@
 import { Extension, type Editor } from "@tiptap/core";
-import { EditorState, TextSelection } from "@tiptap/pm/state";
+import { EditorState, Selection, TextSelection } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
 import "katex/dist/katex.min.css";
 import { FileText, Upload, Video as VideoIcon } from "lucide-react";
@@ -139,6 +139,7 @@ function WikilinkSuggestPopover({
 }
 
 export function NotionEditor({
+  tabId,
   notePath,
   vaultPath = null,
   initialRaw,
@@ -165,6 +166,7 @@ export function NotionEditor({
 
   const originalRawRef = useRef(initialRaw);
   const lastEmittedRawRef = useRef(initialRaw);
+  const loadedTabIdRef = useRef<string | undefined>(tabId);
   const loadedNotePathRef = useRef(notePath);
   const isExternalSyncRef = useRef(false);
   const userToggledFoldForNoteRef = useRef<string | null>(null);
@@ -432,23 +434,29 @@ export function NotionEditor({
     return () => cancelAnimationFrame(rafId);
   }, [videoModalOpen]);
 
-  // Sync note switches (with fresh EditorState/history) or external reloads (addToHistory: false).
+  // Sync note switches (with fresh EditorState/history) or external reloads / in-place renames (addToHistory: false).
   useEffect(() => {
     if (!editor || editor.isDestroyed) {
       return;
     }
-    const noteChanged = loadedNotePathRef.current !== notePath;
+    const noteSwitched =
+      tabId !== undefined
+        ? loadedTabIdRef.current !== tabId
+        : loadedTabIdRef.current !== undefined ||
+          loadedNotePathRef.current !== notePath;
+    const pathChanged = loadedNotePathRef.current !== notePath;
     const prevRaw = lastEmittedRawRef.current;
     const rawChangedExternally = initialRaw !== prevRaw;
-    if (!noteChanged && !rawChangedExternally) {
+    if (!noteSwitched && !pathChanged && !rawChangedExternally) {
       return;
     }
 
+    loadedTabIdRef.current = tabId;
     loadedNotePathRef.current = notePath;
     originalRawRef.current = initialRaw;
     lastEmittedRawRef.current = initialRaw;
 
-    if (noteChanged) {
+    if (noteSwitched) {
       userToggledFoldForNoteRef.current = null;
       setSlashState(null);
       setSlashIndex(0);
@@ -466,6 +474,7 @@ export function NotionEditor({
       const prevParsed = parseFrontmatter(prevRaw);
       const nextParsed = parseFrontmatter(initialRaw);
       if (
+        !rawChangedExternally ||
         nextParsed.body === prevParsed.body ||
         ((prevParsed.frontmatterRaw === null || nextParsed.frontmatterRaw === null) &&
           nextParsed.body.replace(/^\r?\n/, "") ===
@@ -479,7 +488,7 @@ export function NotionEditor({
     try {
       const parsed = parseMarkdownToTiptap(initialRaw);
       const nextDoc = editor.schema.nodeFromJSON(parsed.doc);
-      if (noteChanged) {
+      if (noteSwitched) {
         // Fresh EditorState resets prosemirror-history and heading fold state atomically.
         const freshState = EditorState.create({
           schema: editor.state.schema,
@@ -488,16 +497,35 @@ export function NotionEditor({
         });
         editor.view.updateState(freshState);
       } else {
-        const tr = editor.state.tr
+        const prevFrom = editor.state.selection.from;
+        const prevTo = editor.state.selection.to;
+        let tr = editor.state.tr
           .replaceWith(0, editor.state.doc.content.size, nextDoc.content)
           .setMeta("addToHistory", false)
           .setMeta("preventUpdate", true);
+        const maxPos = tr.doc.content.size;
+        const clampedFrom = Math.min(Math.max(0, prevFrom), maxPos);
+        const clampedTo = Math.min(Math.max(0, prevTo), maxPos);
+        try {
+          tr = tr.setSelection(
+            TextSelection.between(
+              tr.doc.resolve(clampedFrom),
+              tr.doc.resolve(clampedTo),
+            ),
+          );
+        } catch {
+          try {
+            tr = tr.setSelection(Selection.near(tr.doc.resolve(clampedFrom)));
+          } catch {
+            // Leave ProseMirror's default post-replace selection if document has no selectable positions.
+          }
+        }
         editor.view.dispatch(tr);
       }
     } finally {
       isExternalSyncRef.current = false;
     }
-  }, [editor, notePath, initialRaw]);
+  }, [editor, tabId, notePath, initialRaw]);
 
   // Hydrate persisted outline heading folds for the active notePath.
   useEffect(() => {

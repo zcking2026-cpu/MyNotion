@@ -1518,10 +1518,10 @@ export async function registerWindowCloseFlush(
   const win = getCurrentWindow();
   let closing = false;
   const unlisten = await win.onCloseRequested(async (event) => {
+    event.preventDefault();
     if (closing) {
       return;
     }
-    event.preventDefault();
     closing = true;
     try {
       await onFlushBeforeClose();

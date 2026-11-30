@@ -815,6 +815,11 @@ pub struct VaultDb {
     conn: Arc<Mutex<Connection>>,
 }
 
+#[cfg(windows)]
+const NOTE_VERSIONS_REL_PATH_FILTER: &str = "lower(rel_path) = lower(?1)";
+#[cfg(not(windows))]
+const NOTE_VERSIONS_REL_PATH_FILTER: &str = "rel_path = ?1";
+
 impl VaultDb {
     /// Open or initialize `index.sqlite` at `path`.
     pub fn open(path: &Path) -> Result<Self, IndexError> {
@@ -2126,17 +2131,17 @@ impl VaultDb {
         cap: usize,
     ) -> Result<(), IndexError> {
         let cap_i64 = i64::try_from(cap.clamp(1, 500)).unwrap_or(500);
-        tx.execute(
+        let sql = format!(
             "DELETE FROM note_versions
-             WHERE rel_path = ?1
+             WHERE {NOTE_VERSIONS_REL_PATH_FILTER}
                AND id NOT IN (
                    SELECT id FROM note_versions
-                   WHERE rel_path = ?1
+                   WHERE {NOTE_VERSIONS_REL_PATH_FILTER}
                    ORDER BY created_at DESC, id DESC
                    LIMIT ?2
-               )",
-            params![norm_rel, cap_i64],
-        )?;
+               )"
+        );
+        tx.execute(&sql, params![norm_rel, cap_i64])?;
         Ok(())
     }
 
@@ -2204,15 +2209,14 @@ impl VaultDb {
 
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        let latest_sql = format!(
+            "SELECT content_hash FROM note_versions
+             WHERE {NOTE_VERSIONS_REL_PATH_FILTER}
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1"
+        );
         let latest_hash: Option<String> = tx
-            .query_row(
-                "SELECT content_hash FROM note_versions
-                 WHERE rel_path = ?1
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT 1",
-                params![norm_rel],
-                |row| row.get(0),
-            )
+            .query_row(&latest_sql, params![norm_rel], |row| row.get(0))
             .optional()?;
         if latest_hash.as_deref() == Some(content_hash) {
             return Ok(None);
@@ -2255,15 +2259,16 @@ impl VaultDb {
 
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        let latest_sql = format!(
+            "SELECT content_hash, created_at FROM note_versions
+             WHERE {NOTE_VERSIONS_REL_PATH_FILTER}
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1"
+        );
         let latest: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT content_hash, created_at FROM note_versions
-                 WHERE rel_path = ?1
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT 1",
-                params![norm_rel],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )
+            .query_row(&latest_sql, params![norm_rel], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
             .optional()?;
 
         let ts = now_ms();
@@ -2299,12 +2304,13 @@ impl VaultDb {
             return Ok(Vec::new());
         }
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let list_sql = format!(
             "SELECT id, rel_path, content, content_hash, byte_len, reason, created_at
              FROM note_versions
-             WHERE rel_path = ?1
-             ORDER BY created_at DESC, id DESC",
-        )?;
+             WHERE {NOTE_VERSIONS_REL_PATH_FILTER}
+             ORDER BY created_at DESC, id DESC"
+        );
+        let mut stmt = conn.prepare(&list_sql)?;
         let rows = stmt
             .query_map(params![norm_rel], |row| {
                 row_to_version_detail(row).map(|d| d.summary)
@@ -2367,8 +2373,12 @@ impl VaultDb {
         let cap = max_versions.clamp(1, 500);
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        #[cfg(windows)]
+        let distinct_sql = "SELECT DISTINCT lower(rel_path) FROM note_versions";
+        #[cfg(not(windows))]
+        let distinct_sql = "SELECT DISTINCT rel_path FROM note_versions";
         let paths: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT DISTINCT rel_path FROM note_versions")?;
+            let mut stmt = tx.prepare(distinct_sql)?;
             let collected = stmt
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -3469,5 +3479,73 @@ Quick scratchpad referencing [[notes/rust-async|Async Guide]].
             .save_note_version("notes/legacy.md", "legacy body", "h_legacy", "manual", 30)
             .unwrap();
         assert!(saved.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_note_versions_windows_case_insensitive_queries() {
+        let db = VaultDb::open_in_memory().unwrap();
+
+        let v1 = db
+            .save_note_version("Notes/Doc.md", "v1 body", "h1", "manual", 5)
+            .unwrap()
+            .expect("v1 saved");
+        let v2 = db
+            .save_note_version("notes/doc.md", "v2 body", "h2", "manual", 5)
+            .unwrap()
+            .expect("v2 saved");
+
+        // Listing matches both mixed-case rows regardless of query casing
+        let listed = db.list_note_versions("NOTES/DOC.md").unwrap();
+        assert_eq!(
+            listed.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![v2.id, v1.id]
+        );
+
+        // Consecutive-hash dedupe matches across differing path case
+        assert!(db
+            .save_note_version("NOTES/doc.md", "v2 body", "h2", "manual", 5)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .maybe_save_checkpoint_version("notes/DOC.md", "v2 body", "h2", 0, 5)
+            .unwrap()
+            .is_none());
+
+        // Checkpoint throttle applies across mixed-case rows
+        let cp3 = db
+            .maybe_save_checkpoint_version("notes/doc.md", "v3 body", "h3", 0, 5)
+            .unwrap()
+            .expect("cp3 saved");
+        assert!(db
+            .maybe_save_checkpoint_version("Notes/Doc.md", "v4 body", "h4", 180_000, 5)
+            .unwrap()
+            .is_none());
+
+        // FIFO retention cap on insert prunes across mixed-case rows
+        let v4 = db
+            .save_note_version("Notes/Doc.md", "v4 body", "h4", "manual", 2)
+            .unwrap()
+            .expect("v4 saved");
+        let after_insert_prune = db.list_note_versions("notes/doc.md").unwrap();
+        assert_eq!(
+            after_insert_prune.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![v4.id, cp3.id]
+        );
+        assert!(db.get_note_version(v1.id).unwrap().is_none());
+        assert!(db.get_note_version(v2.id).unwrap().is_none());
+
+        // prune_all_note_versions groups mixed-case rows into a single retention bucket
+        let v5 = db
+            .save_note_version("notes/doc.md", "v5 body", "h5", "manual", 5)
+            .unwrap()
+            .expect("v5 saved");
+        assert_eq!(db.list_note_versions("Notes/Doc.md").unwrap().len(), 3);
+        db.prune_all_note_versions(1).unwrap();
+        let after_prune_all = db.list_note_versions("Notes/Doc.md").unwrap();
+        assert_eq!(
+            after_prune_all.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![v5.id]
+        );
     }
 }

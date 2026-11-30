@@ -1157,4 +1157,156 @@ describe("VersionHistoryModal, ExportModal, Sidebar & WorkspaceLayout integratio
       "D:/exports/beta.zip",
     );
   });
+
+  it("test_restore_ignores_stale_tabIdRef_on_note_switch_and_aborts_on_vault_switch", async () => {
+    const tabA = makeTab({
+      id: "tab-a",
+      relPath: "NoteA.md",
+      title: "Note A",
+      content: "---\ntitle: Note A\n---\n\nCurrent A\n",
+      savedContent: "---\ntitle: Note A\n---\n\nCurrent A\n",
+    });
+    const tabB = makeTab({
+      id: "tab-b",
+      relPath: "Other.md",
+      title: "Other",
+      content: "---\ntitle: Other\n---\n\nOther untouched body\n",
+      savedContent: "---\ntitle: Other\n---\n\nOther untouched body\n",
+    });
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault-1",
+      vaultHash: "vh-restore-1",
+      openTabs: [tabA, tabB],
+      activeTabId: tabA.id,
+    });
+
+    const summaryA: tauriApi.NoteVersionSummary = {
+      id: 501,
+      rel_path: "NoteA.md",
+      content_hash: "h-a1",
+      byte_len: 30,
+      reason: "manual",
+      created_at: 1_700_000_100_000,
+      preview: "Snapshot A",
+    };
+    const summaryB: tauriApi.NoteVersionSummary = {
+      id: 502,
+      rel_path: "Other.md",
+      content_hash: "h-b1",
+      byte_len: 30,
+      reason: "manual",
+      created_at: 1_700_000_200_000,
+      preview: "Snapshot B",
+    };
+
+    vi.spyOn(tauriApi, "listNoteVersions").mockImplementation(async (relPath) =>
+      relPath === "NoteA.md" ? [summaryA] : [summaryB],
+    );
+    vi.spyOn(tauriApi, "getNoteVersion").mockImplementation(async (id) =>
+      id === 501
+        ? { summary: summaryA, content: "---\ntitle: Note A\n---\n\nRestored A\n" }
+        : { summary: summaryB, content: "---\ntitle: Other\n---\n\nRestored B\n" },
+    );
+
+    let resolveRestoreA!: (val: tauriApi.NoteFileContent) => void;
+    let resolveRestoreB!: (val: tauriApi.NoteFileContent) => void;
+    vi.spyOn(tauriApi, "restoreNoteVersion")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRestoreA = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRestoreB = resolve;
+          }),
+      );
+
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <VersionHistoryModal
+        open={true}
+        noteRelPath="NoteA.md"
+        tabId={tabA.id}
+        currentContent={tabA.content}
+        onClose={onClose}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Snapshot A")).toBeTruthy();
+    });
+
+    // Start restoring NoteA.md
+    fireEvent.click(screen.getByRole("button", { name: /Restore Version/i }));
+
+    // While NoteA.md restore is in flight, switch modal props to Other.md (tabB)
+    rerender(
+      <VersionHistoryModal
+        open={true}
+        noteRelPath="Other.md"
+        tabId={tabB.id}
+        currentContent={tabB.content}
+        onClose={onClose}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Snapshot B")).toBeTruthy();
+    });
+
+    // Resolve NoteA.md restore -> Other.md tab MUST NOT be overwritten, and Other.md modal must stay open
+    await act(async () => {
+      resolveRestoreA({
+        rel_path: "NoteA.md",
+        content: "---\ntitle: Note A\n---\n\nRestored A\n",
+        hash: "h-a-restored",
+        mtime_ms: 8888,
+      });
+      await Promise.resolve();
+    });
+
+    const tabsAfterA = useVaultStore.getState().openTabs;
+    expect(tabsAfterA.find((t) => t.id === "tab-b")?.content).toBe(
+      "---\ntitle: Other\n---\n\nOther untouched body\n",
+    );
+    expect(tabsAfterA.find((t) => t.id === "tab-a")?.content).toBe(
+      "---\ntitle: Note A\n---\n\nRestored A\n",
+    );
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Part 2: Vault switch mid-restore aborts without touching the new vault's store
+    fireEvent.click(screen.getByRole("button", { name: /Restore Version/i }));
+
+    const vault2Tab = makeTab({
+      id: "tab-v2",
+      relPath: "Other.md",
+      title: "Vault 2 Other",
+      content: "---\ntitle: Vault 2 Other\n---\n\nVault 2 content\n",
+      savedContent: "---\ntitle: Vault 2 Other\n---\n\nVault 2 content\n",
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/vault-2",
+      vaultHash: "vh-restore-2",
+      openTabs: [vault2Tab],
+      activeTabId: vault2Tab.id,
+    });
+
+    await act(async () => {
+      resolveRestoreB({
+        rel_path: "Other.md",
+        content: "---\ntitle: Other\n---\n\nRestored B from Vault 1\n",
+        hash: "h-b-restored",
+        mtime_ms: 9999,
+      });
+      await Promise.resolve();
+    });
+
+    expect(useVaultStore.getState().openTabs[0]?.content).toBe(
+      "---\ntitle: Vault 2 Other\n---\n\nVault 2 content\n",
+    );
+  });
 });

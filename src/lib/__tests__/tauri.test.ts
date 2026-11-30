@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   deleteNoteVersion,
@@ -9,6 +10,7 @@ import {
   listNoteVersions,
   pickExportZipPath,
   pickMediaFile,
+  registerWindowCloseFlush,
   resolveSafeUploadVideoExtension,
   restoreNoteVersion,
   saveNoteVersion,
@@ -22,6 +24,10 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => {
     invoke: vi.fn(),
   };
 });
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: vi.fn(),
+}));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: vi.fn(),
@@ -161,5 +167,45 @@ describe("Task 1 & 2 Tauri IPC wrappers", () => {
 
     const validMp4 = new File(["bytes"], "clip.mp4", { type: "" });
     expect(resolveSafeUploadVideoExtension(validMp4)).toBe("mp4");
+  });
+
+  it("registerWindowCloseFlush calls preventDefault on every close event while flush is pending", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let closeHandler!: (event: { preventDefault: () => void }) => Promise<void>;
+    const destroyMock = vi.fn().mockResolvedValue(undefined);
+    const unlistenMock = vi.fn();
+
+    vi.mocked(getCurrentWindow).mockReturnValue({
+      onCloseRequested: vi.fn(async (cb) => {
+        closeHandler = cb as typeof closeHandler;
+        return unlistenMock;
+      }),
+      destroy: destroyMock,
+    } as unknown as ReturnType<typeof getCurrentWindow>);
+
+    let resolveFlush!: (ok: boolean) => void;
+    const onFlush = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveFlush = resolve;
+        }),
+    );
+
+    const unlisten = await registerWindowCloseFlush(onFlush);
+    expect(typeof unlisten).toBe("function");
+
+    const prevent1 = vi.fn();
+    const prevent2 = vi.fn();
+    const p1 = closeHandler({ preventDefault: prevent1 });
+    const p2 = closeHandler({ preventDefault: prevent2 });
+
+    expect(prevent1).toHaveBeenCalledTimes(1);
+    expect(prevent2).toHaveBeenCalledTimes(1);
+    expect(onFlush).toHaveBeenCalledTimes(1);
+    expect(destroyMock).not.toHaveBeenCalled();
+
+    resolveFlush(true);
+    await Promise.all([p1, p2]);
+    expect(destroyMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -57,7 +57,7 @@ export function SettingsModal({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-xs"
     >
-      <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)]">
+      <div className="mn-animate-pop flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)]">
         {/* Modal Header */}
         <div className="flex items-center justify-between border-b border-[var(--mn-border)] px-5 py-3.5">
           <div className="flex items-center gap-2">

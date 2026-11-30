@@ -28,7 +28,34 @@ import {
   saveNoteVersion,
 } from "../../lib/tauri";
 import { useEditorStore } from "../../stores/editorStore";
-import { useVaultStore } from "../../stores/vaultStore";
+import {
+  normalizeVaultPath,
+  type OpenNoteTab,
+  useVaultStore,
+} from "../../stores/vaultStore";
+
+function findTabForNote(
+  tabs: OpenNoteTab[],
+  preferredTabId: string | null,
+  targetPathLower: string,
+): OpenNoteTab | undefined {
+  if (preferredTabId) {
+    const byId = tabs.find(
+      (t) =>
+        t.id === preferredTabId &&
+        !t.isVirtual &&
+        normalizeVaultPath(t.relPath).toLowerCase() === targetPathLower,
+    );
+    if (byId) {
+      return byId;
+    }
+  }
+  return tabs.find(
+    (t) =>
+      !t.isVirtual &&
+      normalizeVaultPath(t.relPath).toLowerCase() === targetPathLower,
+  );
+}
 
 export interface VersionHistoryModalProps {
   open: boolean;
@@ -501,6 +528,7 @@ export function VersionHistoryModal({
       return;
     }
     const targetPath = noteRelPath;
+    const targetPathLower = normalizeVaultPath(targetPath).toLowerCase();
     const targetId = selectedId;
     const mySeq = ++mutationSeqRef.current;
     setMutatingAction("restore");
@@ -508,16 +536,13 @@ export function VersionHistoryModal({
     setNoticeMsg(null);
     try {
       const vaultState = useVaultStore.getState();
-      const liveTabId = tabIdRef.current;
-      const targetTab =
-        (liveTabId
-          ? vaultState.openTabs.find((t) => t.id === liveTabId)
-          : undefined) ??
-        vaultState.openTabs.find(
-          (t) =>
-            !t.isVirtual &&
-            t.relPath.toLowerCase() === targetPath.toLowerCase(),
-        );
+      const capturedVaultHash = vaultState.vaultHash;
+      const capturedTabId = tabIdRef.current;
+      const targetTab = findTabForNote(
+        vaultState.openTabs,
+        capturedTabId,
+        targetPathLower,
+      );
 
       if (targetTab) {
         if (targetTab.conflict !== null || targetTab.deletedOnDisk) {
@@ -539,18 +564,21 @@ export function VersionHistoryModal({
         }
       }
 
+      if (useVaultStore.getState().vaultHash !== capturedVaultHash) {
+        return;
+      }
+
       const restored = await restoreNoteVersion(targetPath, targetId);
       const postRestoreState = useVaultStore.getState();
-      const latestTabId = tabIdRef.current;
-      const postTab =
-        (latestTabId
-          ? postRestoreState.openTabs.find((t) => t.id === latestTabId)
-          : undefined) ??
-        postRestoreState.openTabs.find(
-          (t) =>
-            !t.isVirtual &&
-            t.relPath.toLowerCase() === targetPath.toLowerCase(),
-        );
+      if (postRestoreState.vaultHash !== capturedVaultHash) {
+        return;
+      }
+
+      const postTab = findTabForNote(
+        postRestoreState.openTabs,
+        capturedTabId,
+        targetPathLower,
+      );
       if (postTab) {
         postRestoreState.applyRestoredNote(postTab.id, restored);
       } else {

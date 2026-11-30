@@ -946,10 +946,12 @@ fn stream_sha256_and_len(reader: &mut impl Read) -> Result<(String, u64), VaultE
     let mut total_len: u64 = 0;
 
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
         hasher.update(&buf[..n]);
         total_len = total_len.saturating_add(n as u64);
     }
@@ -1487,5 +1489,44 @@ mod tests {
             vault.import_asset_from_path("Guides/Demo.md", &missing_src),
             Err(VaultError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn test_stream_sha256_and_len_retries_on_interrupted() {
+        struct InterruptedReader {
+            chunks: Vec<std::io::Result<Vec<u8>>>,
+            pos: usize,
+        }
+
+        impl std::io::Read for InterruptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let idx = self.pos;
+                self.pos += 1;
+                match &self.chunks[idx] {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(err) => Err(std::io::Error::new(err.kind(), err.to_string())),
+                }
+            }
+        }
+
+        let mut reader = InterruptedReader {
+            chunks: vec![
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                Ok(b"hello ".to_vec()),
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                Ok(b"world".to_vec()),
+            ],
+            pos: 0,
+        };
+        let (hash, len) = stream_sha256_and_len(&mut reader).unwrap();
+        assert_eq!(len, 11);
+        assert_eq!(hash, sha256_hex(b"hello world"));
     }
 }

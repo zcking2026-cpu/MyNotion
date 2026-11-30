@@ -645,4 +645,194 @@ describe("InlineAiPopover & diff utils", () => {
     });
     expect(abortSpy).not.toHaveBeenCalled();
   });
+
+  it("test_inline_ai_double_click_accept_is_guarded_and_midflight_close_aborts_stale_apply", async () => {
+    useAiStore.setState({
+      providers: [
+        {
+          id: "prov-guard",
+          name: "OpenAI",
+          kind: "openai_compatible",
+          base_url: "https://api.openai.com/v1",
+          model_id: "gpt-4o",
+          context_window: 128000,
+          temperature: 0.3,
+          has_api_key: true,
+          is_default: true,
+          created_at: 1000,
+          updated_at: 1000,
+        },
+      ],
+      activeProviderId: "prov-guard",
+    });
+
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Guarded AI output" });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return req.stream_id ?? "stream-guard";
+    });
+
+    // Part A: Standalone InlineAiPopover disables Replace/Insert Below while async onAccept is pending
+    let resolveStandaloneAccept!: () => void;
+    const standaloneOnAccept = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStandaloneAccept = resolve;
+        }),
+    );
+
+    const { unmount } = render(
+      <InlineAiPopover
+        trigger={{ selectionText: "old", range: { from: 1, to: 4 }, mode: "selection" }}
+        notePath="guard.md"
+        onAccept={standaloneOnAccept}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Rewrite$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Guarded AI output")).toBeTruthy();
+    });
+
+    const replaceBtn = screen.getByRole("button", { name: /^Replace$/i }) as HTMLButtonElement;
+    const insertBelowBtn = screen.getByRole("button", {
+      name: /^Insert Below$/i,
+    }) as HTMLButtonElement;
+
+    fireEvent.click(replaceBtn);
+    fireEvent.click(replaceBtn);
+    fireEvent.click(insertBelowBtn);
+
+    expect(standaloneOnAccept).toHaveBeenCalledTimes(1);
+    expect(replaceBtn.disabled).toBe(true);
+    expect(insertBelowBtn.disabled).toBe(true);
+
+    await act(async () => {
+      resolveStandaloneAccept();
+      await Promise.resolve();
+    });
+    expect(replaceBtn.disabled).toBe(false);
+    unmount();
+
+    // Part B: WorkspaceLayout double-click guard + mid-flight close & reopen aborts stale application
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+
+    let resolveSaveVersion!: (val: tauriApi.NoteVersionSummary | null) => void;
+    const saveVersionSpy = vi
+      .spyOn(tauriApi, "saveNoteVersion")
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveSaveVersion = resolve;
+          }),
+      );
+
+    useVaultStore.setState({
+      vaultPath: "D:/MockVault",
+      vaultHash: "hash-guard",
+      openTabs: [
+        {
+          id: "tab-g",
+          relPath: "notes/guard.md",
+          title: "Guard",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "Original body\n",
+          savedContent: "Original body\n",
+          diskHash: "hg",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-g",
+      focusedPane: "primary",
+    });
+
+    render(<WorkspaceLayout />);
+    await waitFor(() => {
+      expect(getTabEditor("tab-g", "primary")).not.toBeNull();
+    });
+    const ed = getTabEditor("tab-g", "primary")!;
+
+    await act(async () => {
+      ed.chain().focus("end").run();
+      fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
+    });
+    expect(
+      await screen.findByRole("dialog", { name: "Inline AI assistant" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Write draft$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Guarded AI output")).toBeTruthy();
+    });
+
+    // Double-click Insert while saveNoteVersion is pending -> only 1 saveNoteVersion call
+    const wsInsertBtn = screen.getByRole("button", { name: /^Insert$/i });
+    fireEvent.click(wsInsertBtn);
+    fireEvent.click(wsInsertBtn);
+    expect(saveVersionSpy).toHaveBeenCalledTimes(1);
+
+    // Close Inline AI and reopen a new session mid-flight
+    fireEvent.click(screen.getByRole("button", { name: "Close Inline AI" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Inline AI assistant" }),
+      ).toBeNull();
+    });
+
+    await act(async () => {
+      fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
+    });
+    expect(
+      await screen.findByRole("dialog", { name: "Inline AI assistant" }),
+    ).toBeTruthy();
+
+    // Now resolve stale saveNoteVersion -> must NOT apply stale text and must NOT close the new popover
+    await act(async () => {
+      resolveSaveVersion(null);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(ed.state.doc.textContent).toBe("Original body");
+    expect(
+      screen.getByRole("dialog", { name: "Inline AI assistant" }),
+    ).toBeTruthy();
+
+    // Normal accept in new session succeeds once saveNoteVersion resolves
+    saveVersionSpy.mockResolvedValueOnce(null);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Write draft$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Guarded AI output")).toBeTruthy();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Insert$/i }));
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Inline AI assistant" }),
+      ).toBeNull();
+    });
+    expect(ed.state.doc.textContent).toContain("Guarded AI output");
+  });
 });
