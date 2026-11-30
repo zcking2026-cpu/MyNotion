@@ -41,6 +41,7 @@ export interface SidebarProps {
 }
 
 const SIDEBAR_DRAG_THRESHOLD_PX = 8;
+const POINTER_CLICK_SUPPRESS_MS = 80;
 
 interface PointerDragSession {
   node: PageTreeNode;
@@ -48,6 +49,7 @@ interface PointerDragSession {
   startY: number;
   pointerId: number;
   moved: boolean;
+  cancelled: boolean;
   targetDir: string | null;
 }
 
@@ -196,7 +198,7 @@ export function Sidebar({
       suppressClickTimerRef.current = window.setTimeout(() => {
         suppressClickTimerRef.current = null;
         suppressClickNodeRef.current = null;
-      }, 0);
+      }, POINTER_CLICK_SUPPRESS_MS);
     },
     [clearSuppressClick],
   );
@@ -454,12 +456,24 @@ export function Sidebar({
       startY: e.clientY,
       pointerId: e.pointerId,
       moved: false,
+      cancelled: false,
       targetDir: null,
     };
     pointerSessionRef.current = session;
 
     const onPointerMove = (moveEvent: PointerEvent) => {
       if (moveEvent.pointerId !== session.pointerId) {
+        return;
+      }
+      if (
+        moveEvent.pointerType === "mouse" &&
+        typeof moveEvent.buttons === "number" &&
+        (moveEvent.buttons & 1) === 0
+      ) {
+        cancelPointerSession();
+        return;
+      }
+      if (session.cancelled) {
         return;
       }
       const dist = Math.hypot(
@@ -490,9 +504,12 @@ export function Sidebar({
       if (upEvent.pointerId !== session.pointerId) {
         return;
       }
-      const { moved, targetDir, node: pressedNode } = session;
+      const { moved, cancelled, targetDir, node: pressedNode } = session;
       cancelPointerSession();
       scheduleSuppressClick(pressedNode.id);
+      if (cancelled) {
+        return;
+      }
       if (moved) {
         if (targetDir !== null) {
           void movePageIntoTargetDir(pressedNode, targetDir);
@@ -511,10 +528,18 @@ export function Sidebar({
       cancelPointerSession();
     };
 
+    const onWindowBlur = () => {
+      cancelPointerSession();
+    };
+
     const onKeyDown = (keyEvent: KeyboardEvent) => {
-      if (keyEvent.key === "Escape" && session.moved) {
+      if (keyEvent.key === "Escape" && session.moved && !session.cancelled) {
         keyEvent.preventDefault();
-        cancelPointerSession();
+        session.cancelled = true;
+        session.targetDir = null;
+        draggingDirRef.current = null;
+        setPointerDragVisual(null);
+        setDragOverDir(null);
       }
     };
 
@@ -522,12 +547,14 @@ export function Sidebar({
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerCancel);
+      window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("keydown", onKeyDown);
     };
     pointerCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("blur", onWindowBlur);
     window.addEventListener("keydown", onKeyDown);
   };
 
@@ -788,7 +815,7 @@ export function Sidebar({
                 onClick={() => {
                   const targetRel = node.noteRelPath!;
                   setMenuNodeId(null);
-                  void toggleFavorite(targetRel);
+                  void toggleFavorite(targetRel).catch(reportSidebarError);
                 }}
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
               >
@@ -1172,7 +1199,7 @@ export function Sidebar({
                       title="Remove from Favorites"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void toggleFavorite(favRel);
+                        void toggleFavorite(favRel).catch(reportSidebarError);
                       }}
                       className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mn-active)] hover:text-[var(--mn-text)]"
                     >

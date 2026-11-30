@@ -1821,12 +1821,17 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
   });
 
   it("test_sidebar_first_click_resists_micro_drift_row_padding_and_tree_shift_while_pointer_drag_reparents", async () => {
+    const origOpenNoteTab = useVaultStore.getState().openNoteTab;
+    const origMoveOrRenamePageNode = useVaultStore.getState().moveOrRenamePageNode;
+    const origToggleFavorite = useVaultStore.getState().toggleFavorite;
+
     const openNoteSpy = vi.fn().mockResolvedValue(null);
     const moveSpy = vi.fn().mockResolvedValue({
       moved: true,
       fromRel: "Alpha.md",
       toRel: "Architecture/Alpha.md",
     });
+    const toggleFavSpy = vi.fn().mockResolvedValue(undefined);
 
     const initialTree: tauriApi.VaultTreeNode[] = [
       {
@@ -1864,6 +1869,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       vaultPath: "D:/vault",
       vaultHash: "vh-sidebar-click",
       tree: initialTree,
+      favorites: ["Alpha.md"],
       notesCatalog: [
         { relPath: "Alpha.md", title: "Alpha" },
         { relPath: "Architecture.md", title: "Architecture" },
@@ -1873,147 +1879,207 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       activeTabId: null,
       openNoteTab: openNoteSpy,
       moveOrRenamePageNode: moveSpy,
+      toggleFavorite: toggleFavSpy,
     });
 
-    const { container } = render(<Sidebar />);
-    const alphaRow = container.querySelector(
-      '[data-page-dir="Alpha"]',
-    ) as HTMLElement;
-    const archRow = container.querySelector(
-      '[data-page-dir="Architecture"]',
-    ) as HTMLElement;
-    expect(alphaRow).toBeTruthy();
-    expect(archRow).toBeTruthy();
-
-    // 1. Native HTML5 draggable attribute is removed so micro-drift cannot hijack clicks
-    expect(alphaRow.getAttribute("draggable")).toBeNull();
-
-    // 2. Micro-drift (< 8px) during pointer press on outer row padding opens on 1st click,
-    //    and immediate trailing native click is deduplicated (called once, not twice)
-    fireEvent.pointerDown(alphaRow, {
-      button: 0,
-      pointerId: 1,
-      clientX: 40,
-      clientY: 120,
-    });
-    fireEvent.pointerMove(window, {
-      pointerId: 1,
-      clientX: 44,
-      clientY: 123,
-    });
-    fireEvent.pointerUp(window, {
-      button: 0,
-      pointerId: 1,
-      clientX: 44,
-      clientY: 123,
-    });
-    fireEvent.click(alphaRow);
-
-    expect(openNoteSpy).toHaveBeenCalledTimes(1);
-    expect(openNoteSpy).toHaveBeenCalledWith("Alpha.md");
-    expect(moveSpy).not.toHaveBeenCalled();
-
-    // 3. Even if Sidebar tree re-orders mid-click (e.g. from PageHeader onBlur rename),
-    //    releasing pointer still opens the originally pressed page on 1st click
-    openNoteSpy.mockClear();
-    fireEvent.pointerDown(archRow, {
-      button: 0,
-      pointerId: 2,
-      clientX: 40,
-      clientY: 150,
-    });
-    act(() => {
-      useVaultStore.setState({
-        tree: [
-          {
-            name: "AAA-Renamed.md",
-            rel_path: "AAA-Renamed.md",
-            is_dir: false,
-            mtime_ms: 1000,
-            children: [],
-          },
-          ...initialTree,
-        ],
-      });
-    });
-    fireEvent.pointerUp(window, {
-      button: 0,
-      pointerId: 2,
-      clientX: 41,
-      clientY: 151,
-    });
-    expect(openNoteSpy).toHaveBeenCalledTimes(1);
-    expect(openNoteSpy).toHaveBeenCalledWith("Architecture.md");
-
-    // 4. Clicking chevron action button toggles expand/collapse without opening page
-    openNoteSpy.mockClear();
-    const chevronBtn = screen.getByRole("button", {
-      name: /Collapse Architecture|Expand Architecture/i,
-    });
-    fireEvent.pointerDown(chevronBtn, { button: 0, pointerId: 3 });
-    fireEvent.pointerUp(window, { button: 0, pointerId: 3 });
-    fireEvent.click(chevronBtn);
-    expect(openNoteSpy).not.toHaveBeenCalled();
-
-    // 5. Intentional pointer drag (>= 8px) reparents page onto target without opening either page
-    const origElementsFromPoint = document.elementsFromPoint;
-    const latestAlphaRow = container.querySelector(
-      '[data-page-dir="Alpha"]',
-    ) as HTMLElement;
-    const latestArchRow = container.querySelector(
-      '[data-page-dir="Architecture"]',
-    ) as HTMLElement;
-    document.elementsFromPoint = vi.fn().mockReturnValue([latestArchRow]);
     try {
-      fireEvent.pointerDown(latestAlphaRow, {
+      const { container } = render(<Sidebar />);
+      const alphaRow = container.querySelector(
+        '[data-page-dir="Alpha"]',
+      ) as HTMLElement;
+      const archRow = container.querySelector(
+        '[data-page-dir="Architecture"]',
+      ) as HTMLElement;
+      expect(alphaRow).toBeTruthy();
+      expect(archRow).toBeTruthy();
+
+      // 1. Native HTML5 draggable attribute is removed so micro-drift cannot hijack clicks
+      expect(alphaRow.getAttribute("draggable")).toBeNull();
+
+      // 2. Micro-drift (< 8px) during pointer press on outer row padding opens on 1st click,
+      //    and immediate trailing native click is deduplicated (called once, not twice)
+      fireEvent.pointerDown(alphaRow, {
         button: 0,
-        pointerId: 4,
+        pointerId: 1,
         clientX: 40,
         clientY: 120,
       });
       fireEvent.pointerMove(window, {
-        pointerId: 4,
-        clientX: 40,
-        clientY: 165,
+        pointerId: 1,
+        clientX: 44,
+        clientY: 123,
       });
-      expect(screen.getByTestId("sidebar-drag-ghost").textContent).toBe("Alpha");
-      expect(latestArchRow.getAttribute("data-drag-over")).toBe("true");
+      fireEvent.pointerUp(window, {
+        button: 0,
+        pointerId: 1,
+        clientX: 44,
+        clientY: 123,
+      });
+      fireEvent.click(alphaRow);
 
-      await act(async () => {
-        fireEvent.pointerUp(window, {
+      expect(openNoteSpy).toHaveBeenCalledTimes(1);
+      expect(openNoteSpy).toHaveBeenCalledWith("Alpha.md");
+      expect(moveSpy).not.toHaveBeenCalled();
+
+      // 3. Even if Sidebar tree re-orders mid-click (e.g. from PageHeader onBlur rename),
+      //    releasing pointer still opens the originally pressed page on 1st click
+      openNoteSpy.mockClear();
+      fireEvent.pointerDown(archRow, {
+        button: 0,
+        pointerId: 2,
+        clientX: 40,
+        clientY: 150,
+      });
+      act(() => {
+        useVaultStore.setState({
+          tree: [
+            {
+              name: "AAA-Renamed.md",
+              rel_path: "AAA-Renamed.md",
+              is_dir: false,
+              mtime_ms: 1000,
+              children: [],
+            },
+            ...initialTree,
+          ],
+        });
+      });
+      fireEvent.pointerUp(window, {
+        button: 0,
+        pointerId: 2,
+        clientX: 41,
+        clientY: 151,
+      });
+      expect(openNoteSpy).toHaveBeenCalledTimes(1);
+      expect(openNoteSpy).toHaveBeenCalledWith("Architecture.md");
+
+      // 4. Clicking chevron & Favorites Remove X action buttons do NOT open the page
+      openNoteSpy.mockClear();
+      const chevronBtn = screen.getByRole("button", {
+        name: /Collapse Architecture|Expand Architecture/i,
+      });
+      fireEvent.pointerDown(chevronBtn, { button: 0, pointerId: 3 });
+      fireEvent.pointerUp(window, { button: 0, pointerId: 3 });
+      fireEvent.click(chevronBtn);
+      expect(openNoteSpy).not.toHaveBeenCalled();
+
+      const removeFavBtn = screen.getByRole("button", {
+        name: "Remove Alpha from favorites",
+      });
+      fireEvent.click(removeFavBtn);
+      expect(toggleFavSpy).toHaveBeenCalledWith("Alpha.md");
+      expect(openNoteSpy).not.toHaveBeenCalled();
+
+      // 5. Intentional pointer drag (>= 8px) reparents page onto target without opening either page
+      const origElementsFromPoint = document.elementsFromPoint;
+      const latestAlphaRow = container.querySelector(
+        '[data-page-dir="Alpha"]',
+      ) as HTMLElement;
+      const latestArchRow = container.querySelector(
+        '[data-page-dir="Architecture"]',
+      ) as HTMLElement;
+      document.elementsFromPoint = vi.fn().mockReturnValue([latestArchRow]);
+      try {
+        fireEvent.pointerDown(latestAlphaRow, {
           button: 0,
+          pointerId: 4,
+          clientX: 40,
+          clientY: 120,
+        });
+        fireEvent.pointerMove(window, {
           pointerId: 4,
           clientX: 40,
           clientY: 165,
         });
+        expect(screen.getByTestId("sidebar-drag-ghost").textContent).toBe("Alpha");
+        expect(latestArchRow.getAttribute("data-drag-over")).toBe("true");
+
+        await act(async () => {
+          fireEvent.pointerUp(window, {
+            button: 0,
+            pointerId: 4,
+            clientX: 40,
+            clientY: 165,
+          });
+        });
+
+        expect(moveSpy).toHaveBeenCalledTimes(1);
+        expect(moveSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ childDirRel: "Alpha" }),
+          { targetParentDirRel: "Architecture" },
+        );
+        expect(openNoteSpy).not.toHaveBeenCalled();
+
+        // 6. Escape cancels active drag cleanly AND releasing on source row does not open page
+        moveSpy.mockClear();
+        fireEvent.pointerDown(latestAlphaRow, {
+          button: 0,
+          pointerId: 5,
+          clientX: 40,
+          clientY: 120,
+        });
+        fireEvent.pointerMove(window, {
+          pointerId: 5,
+          clientX: 60,
+          clientY: 120,
+        });
+        expect(screen.getByTestId("sidebar-drag-ghost")).toBeTruthy();
+        fireEvent.keyDown(window, { key: "Escape" });
+        expect(screen.queryByTestId("sidebar-drag-ghost")).toBeNull();
+        expect(latestArchRow.getAttribute("data-drag-over")).toBe("false");
+        fireEvent.pointerUp(window, {
+          button: 0,
+          pointerId: 5,
+          clientX: 40,
+          clientY: 120,
+        });
+        fireEvent.click(latestAlphaRow);
+        expect(moveSpy).not.toHaveBeenCalled();
+        expect(openNoteSpy).not.toHaveBeenCalled();
+
+        // 7. Window blur during drag cleans up ghost pill & drop highlight cleanly
+        fireEvent.pointerDown(latestAlphaRow, {
+          button: 0,
+          pointerId: 6,
+          clientX: 40,
+          clientY: 120,
+        });
+        fireEvent.pointerMove(window, {
+          pointerId: 6,
+          clientX: 40,
+          clientY: 165,
+        });
+        expect(screen.getByTestId("sidebar-drag-ghost")).toBeTruthy();
+        fireEvent.blur(window);
+        expect(screen.queryByTestId("sidebar-drag-ghost")).toBeNull();
+        expect(latestArchRow.getAttribute("data-drag-over")).toBe("false");
+      } finally {
+        document.elementsFromPoint = origElementsFromPoint;
+      }
+
+      // 8. openNoteTab rejection surfaces an error toast instead of failing silently
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
       });
-
-      expect(moveSpy).toHaveBeenCalledTimes(1);
-      expect(moveSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ childDirRel: "Alpha" }),
-        { targetParentDirRel: "Architecture" },
-      );
-      expect(openNoteSpy).not.toHaveBeenCalled();
+      openNoteSpy.mockRejectedValueOnce(new Error("Disk read failed"));
+      const latestAlphaRow2 = container.querySelector(
+        '[data-page-dir="Alpha"]',
+      ) as HTMLElement;
+      await act(async () => {
+        fireEvent.click(latestAlphaRow2);
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(useEditorStore.getState().statusToast?.message).toContain(
+          "Disk read failed",
+        );
+      });
     } finally {
-      document.elementsFromPoint = origElementsFromPoint;
+      useVaultStore.setState({
+        openNoteTab: origOpenNoteTab,
+        moveOrRenamePageNode: origMoveOrRenamePageNode,
+        toggleFavorite: origToggleFavorite,
+      });
     }
-
-    // 6. openNoteTab rejection surfaces an error toast instead of failing silently
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    openNoteSpy.mockRejectedValueOnce(new Error("Disk read failed"));
-    const latestAlphaRow2 = container.querySelector(
-      '[data-page-dir="Alpha"]',
-    ) as HTMLElement;
-    await act(async () => {
-      fireEvent.click(latestAlphaRow2);
-      await Promise.resolve();
-    });
-    await waitFor(() => {
-      expect(useEditorStore.getState().statusToast?.message).toContain(
-        "Disk read failed",
-      );
-    });
   });
 });
