@@ -435,6 +435,24 @@ pub mod commands {
         fetch_bookmark_impl(&url).await
     }
 
+    /// Search the public web via Bing RSS (with fallback) and return structured results.
+    #[tauri::command]
+    pub async fn web_search(
+        query: String,
+        limit: Option<usize>,
+    ) -> Result<crate::ai::WebSearchResponse, String> {
+        crate::ai::web_search(&query, limit).await
+    }
+
+    /// Fetch a public web page with strict SSRF protection and extract readable text.
+    #[tauri::command]
+    pub async fn web_fetch(
+        url: String,
+        max_chars: Option<usize>,
+    ) -> Result<crate::ai::WebFetchResponse, String> {
+        crate::ai::web_fetch(&url, max_chars).await
+    }
+
     /// List recently opened Vaults from AppData `global.sqlite`.
     #[tauri::command]
     pub fn get_recent_vaults(state: State<'_, AppState>) -> Result<Vec<RecentVault>, VaultError> {
@@ -1343,7 +1361,7 @@ pub use commands::{
     query_database_notes, read_note_file, restore_note_version, revert_ai_snapshot,
     save_folder_view_schema, save_llm_provider, save_note_version, save_vault_asset, search_notes,
     set_fold_state, set_global_setting, set_tool_approval_policy, set_version_retention_limit,
-    write_note_file, AppHealthInfo, VaultInfo,
+    web_fetch, web_search, write_note_file, AppHealthInfo, VaultInfo,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1378,6 +1396,8 @@ pub fn run() {
             commands::apply_move_note,
             commands::move_page_subtree,
             commands::fetch_bookmark_metadata,
+            commands::web_search,
+            commands::web_fetch,
             commands::get_recent_vaults,
             commands::get_global_setting,
             commands::set_global_setting,

@@ -173,6 +173,29 @@ export interface BookmarkMetadata {
   fetched_offline_fallback: boolean;
 }
 
+export interface WebSearchResultItem {
+  title: string;
+  url: string;
+  snippet: string;
+  published_at: string | null;
+}
+
+export interface WebSearchResponse {
+  query: string;
+  source: string;
+  results: WebSearchResultItem[];
+}
+
+export interface WebFetchResponse {
+  url: string;
+  final_url: string;
+  status: number;
+  content_type: string;
+  title: string | null;
+  content: string;
+  truncated: boolean;
+}
+
 export type DatabaseColumnType =
   | "title"
   | "text"
@@ -838,6 +861,38 @@ export async function fetchBookmarkMetadata(url: string): Promise<BookmarkMetada
     };
   }
   return invoke<BookmarkMetadata>("fetch_bookmark_metadata", { url });
+}
+
+/**
+ * Search the public web via Rust's Bing RSS backend (with automatic fallback).
+ */
+export async function webSearch(
+  query: string,
+  limit?: number,
+): Promise<WebSearchResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error("Web search requires the Tauri desktop runtime.");
+  }
+  return invoke<WebSearchResponse>("web_search", {
+    query,
+    limit: limit ?? null,
+  });
+}
+
+/**
+ * Fetch a public URL via Rust's SSRF-hardened fetcher and return readable text.
+ */
+export async function webFetch(
+  url: string,
+  maxChars?: number,
+): Promise<WebFetchResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error("Web fetch requires the Tauri desktop runtime.");
+  }
+  return invoke<WebFetchResponse>("web_fetch", {
+    url,
+    maxChars: maxChars ?? null,
+  });
 }
 
 export async function getRecentVaults(): Promise<RecentVault[]> {
