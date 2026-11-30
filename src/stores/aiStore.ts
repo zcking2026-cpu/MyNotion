@@ -941,13 +941,13 @@ export const useAiStore = create<AiState>((set, get) => ({
       const effectiveExternalTools = (() => {
         const merged: ToolDefinition[] = [];
         const seen = new Set<string>();
-        for (const tool of options.externalTools ?? []) {
+        for (const tool of APP_TOOL_DEFINITIONS) {
           if (!seen.has(tool.name)) {
             seen.add(tool.name);
             merged.push(tool);
           }
         }
-        for (const tool of APP_TOOL_DEFINITIONS) {
+        for (const tool of options.externalTools ?? []) {
           if (!seen.has(tool.name)) {
             seen.add(tool.name);
             merged.push(tool);

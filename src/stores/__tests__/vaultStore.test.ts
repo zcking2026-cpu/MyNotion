@@ -3678,4 +3678,211 @@ describe("vaultStore auto-save and conflict protection", () => {
     await useAiStore.getState().syncVaultContext("vh-other");
     expect(useAiStore.getState().pendingPostTurnAction).toBeNull();
   });
+
+  it("prunes inNoteAiStore and nav stacks on external FS removed event unless retained as dirty tab, and polishes anchor/ai_hub history", async () => {
+    useEditorStore.setState({ tabsEnabled: true });
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-ext-rem",
+      app_data_dir: "D:/appdata/vh-ext-rem",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      { rel_path: "Home.md", name: "Home.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "NoteA.md", name: "NoteA.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "Other.md", name: "Other.md", is_dir: false, mtime_ms: 1000, children: [] },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: `---\ntitle: ${relPath.replace(/\.md$/, "")}\n---\n\nBody\n`,
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Home.md");
+      await useVaultStore.getState().openNoteTab("NoteA.md");
+    });
+
+    const noteATabId = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "NoteA.md")!.id;
+
+    // Polish check 1: jumping from NoteA.md#P2 to NoteA.md#P4 preserves NoteA.md#P2 in navBackStack
+    useInNoteAiStore.getState().saveSession({
+      chatId: "chat-ext-1",
+      relPath: "NoteA.md",
+      tabId: noteATabId,
+      pane: "primary",
+      messages: [{ id: "m1", role: "user", text: "Check P2", createdAt: 1000 }],
+      lastAnchorBlockId: "P2",
+      updatedAt: 1000,
+    });
+    act(() => {
+      useVaultStore.getState().jumpToNoteAnchorFromDiscuss({
+        relPath: "NoteA.md",
+        tabId: noteATabId,
+        pane: "primary",
+        chatId: "chat-ext-1",
+        anchorBlockId: "P2",
+        anchorSnippet: "First issue",
+      });
+    });
+    useInNoteAiStore.getState().saveSession({
+      chatId: "chat-ext-2",
+      relPath: "NoteA.md",
+      tabId: noteATabId,
+      pane: "primary",
+      messages: [{ id: "m2", role: "user", text: "Check P4", createdAt: 1001 }],
+      lastAnchorBlockId: "P4",
+      updatedAt: 1001,
+    });
+    act(() => {
+      useVaultStore.getState().jumpToNoteAnchorFromDiscuss({
+        relPath: "NoteA.md",
+        tabId: noteATabId,
+        pane: "primary",
+        chatId: "chat-ext-2",
+        anchorBlockId: "P4",
+        anchorSnippet: "Second issue",
+      });
+    });
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "note", relPath: "Home.md" },
+      { kind: "in_note_ai_chat", relPath: "NoteA.md", chatId: "chat-ext-1" },
+      {
+        kind: "note",
+        relPath: "NoteA.md",
+        anchorBlockId: "P2",
+        anchorSnippet: "First issue",
+      },
+      { kind: "in_note_ai_chat", relPath: "NoteA.md", chatId: "chat-ext-2" },
+    ]);
+
+    // Polish check 2: openAiHub with same sessionId while already on ai_hub preserves navForwardStack
+    act(() => {
+      useVaultStore.getState().openAiHub("sess-keep");
+    });
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("Other.md");
+      expect(await useVaultStore.getState().navigateBack()).toBe(true);
+    });
+    expect(useVaultStore.getState().navForwardStack).toEqual([
+      { kind: "note", relPath: "Other.md" },
+    ]);
+    act(() => {
+      useVaultStore.getState().openAiHub("sess-keep");
+    });
+    expect(useVaultStore.getState().navForwardStack).toEqual([
+      { kind: "note", relPath: "Other.md" },
+    ]);
+
+    // Case A: Unopened NoteA.md removed externally -> prunes inNoteAiStore & navBackStack cleanly
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("Other.md");
+      await useVaultStore.getState().closeTab(noteATabId);
+      await useVaultStore.getState().handleExternalFsEvent({
+        kind: "removed",
+        rel_path: "NoteA.md",
+      });
+    });
+    expect(useInNoteAiStore.getState().getSession("chat-ext-1")).toBeUndefined();
+    expect(useInNoteAiStore.getState().getSession("chat-ext-2")).toBeUndefined();
+    expect(
+      useVaultStore
+        .getState()
+        .navBackStack.some(
+          (e) =>
+            (e.kind === "in_note_ai_chat" || e.kind === "note") &&
+            e.relPath === "NoteA.md",
+        ),
+    ).toBe(false);
+
+    // Case B: Clean open NoteA.md removed externally -> closes tab and prunes inNoteAiStore & nav stacks
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("NoteA.md");
+    });
+    const cleanATabId = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "NoteA.md")!.id;
+    useInNoteAiStore.getState().saveSession({
+      chatId: "chat-ext-clean",
+      relPath: "NoteA.md",
+      tabId: cleanATabId,
+      pane: "primary",
+      messages: [{ id: "m3", role: "user", text: "Clean", createdAt: 1002 }],
+      updatedAt: 1002,
+    });
+    act(() => {
+      useVaultStore.getState().jumpToNoteAnchorFromDiscuss({
+        relPath: "NoteA.md",
+        tabId: cleanATabId,
+        pane: "primary",
+        chatId: "chat-ext-clean",
+        anchorBlockId: "P1",
+        anchorSnippet: "Clean anchor",
+      });
+    });
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFsEvent({
+        kind: "removed",
+        rel_path: "NoteA.md",
+      });
+    });
+    expect(
+      useVaultStore.getState().openTabs.some((t) => t.relPath === "NoteA.md"),
+    ).toBe(false);
+    expect(useInNoteAiStore.getState().getSession("chat-ext-clean")).toBeUndefined();
+    expect(useVaultStore.getState().pendingAnchorHighlight).toBeNull();
+    expect(
+      useVaultStore
+        .getState()
+        .navBackStack.some((e) => e.kind === "in_note_ai_chat"),
+    ).toBe(false);
+
+    // Case C: Dirty open NoteA.md removed externally -> retains deletedOnDisk tab, inNoteAiStore & navBackStack for recovery
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("NoteA.md");
+    });
+    const dirtyATabId = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "NoteA.md")!.id;
+    useInNoteAiStore.getState().saveSession({
+      chatId: "chat-ext-dirty",
+      relPath: "NoteA.md",
+      tabId: dirtyATabId,
+      pane: "primary",
+      messages: [{ id: "m4", role: "user", text: "Dirty", createdAt: 1003 }],
+      updatedAt: 1003,
+    });
+    act(() => {
+      useVaultStore.getState().markTabDirty(dirtyATabId, "unsaved user draft");
+      useVaultStore.getState().jumpToNoteAnchorFromDiscuss({
+        relPath: "NoteA.md",
+        tabId: dirtyATabId,
+        pane: "primary",
+        chatId: "chat-ext-dirty",
+        anchorBlockId: "P3",
+        anchorSnippet: "Dirty anchor",
+      });
+    });
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFsEvent({
+        kind: "removed",
+        rel_path: "NoteA.md",
+      });
+    });
+    const dirtyAfter = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === dirtyATabId);
+    expect(dirtyAfter?.deletedOnDisk).toBe(true);
+    expect(useInNoteAiStore.getState().getSession("chat-ext-dirty")).toBeDefined();
+    expect(useVaultStore.getState().navBackStack).toContainEqual({
+      kind: "in_note_ai_chat",
+      relPath: "NoteA.md",
+      chatId: "chat-ext-dirty",
+    });
+  });
 });

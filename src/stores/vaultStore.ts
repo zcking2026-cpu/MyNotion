@@ -1848,6 +1848,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
         focusedPane: targetPane,
         activeFolderView: null,
         aiHubOpen: false,
+        pendingInNoteChatRestore: null,
+        pendingAnchorHighlight: null,
       }));
       recordNavEntry(entryForTab(nextTab));
     },
@@ -2320,9 +2322,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       if (event.kind === "removed") {
         const idx = findTabIndex(get().openTabs, normPath);
+        let keptDirtyTab = false;
         if (idx !== -1) {
           const tab = get().openTabs[idx];
           if (tab.isDirty) {
+            keptDirtyTab = true;
             clearTimerForTab(tab.id);
             set((state) => ({
               openTabs: state.openTabs.map((t) =>
@@ -2331,6 +2335,31 @@ export const useVaultStore = create<VaultState>((set, get) => {
             }));
           } else {
             await get().closeTab(tab.id);
+          }
+        }
+        if (!keptDirtyTab && normPath) {
+          const normLower = normPath.toLowerCase();
+          const stillHasDirtyTab = get().openTabs.some(
+            (t) => t.relPath.toLowerCase() === normLower && t.isDirty,
+          );
+          if (!stillHasDirtyTab) {
+            useInNoteAiStore.getState().removeByNotePath(normPath);
+            const prefixLower = `${normLower}/`;
+            const isDeletedPath = (path: string): boolean => {
+              const lower = normalizeVaultPath(path).toLowerCase();
+              return lower === normLower || lower.startsWith(prefixLower);
+            };
+            set((state) =>
+              pruneDeletedNavState(
+                state,
+                state.openTabs,
+                state.activeTabId,
+                state.splitTabId,
+                state.focusedPane,
+                state.activeFolderView,
+                isDeletedPath,
+              ),
+            );
           }
         }
         await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
@@ -3321,11 +3350,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           for (const [fromLower, moved] of movedByFromLower.entries()) {
             useInNoteAiStore.getState().renameNotePath(fromLower, moved.toRel);
           }
-          if (
-            oldDirPrefix &&
-            newDirPrefix &&
-            oldDirPrefix.toLowerCase() !== newDirPrefix.toLowerCase()
-          ) {
+          if (oldDirPrefix && newDirPrefix && oldDirPrefix !== newDirPrefix) {
             useInNoteAiStore
               .getState()
               .renameNotePath(oldDirPrefix, newDirPrefix);
@@ -3748,6 +3773,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
         activeFolderView:
           mode === "documents" ? null : { folderRel: normFolder, mode },
         aiHubOpen: mode === "documents" ? state.aiHubOpen : false,
+        ...(mode !== "documents"
+          ? {
+              pendingInNoteChatRestore: null,
+              pendingAnchorHighlight: null,
+            }
+          : {}),
       }));
       if (mode === "documents") {
         if (!get().aiHubOpen) {
@@ -3796,6 +3827,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
             ? null
             : { folderRel: normFolder, mode: resolvedMode },
         aiHubOpen: false,
+        pendingInNoteChatRestore: null,
+        pendingAnchorHighlight: null,
       }));
       if (resolvedMode === "documents") {
         recordActiveTabFallback();
@@ -3809,14 +3842,24 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     closeFolderView: () => {
-      set({ activeFolderView: null });
-      recordActiveTabFallback();
+      set({
+        activeFolderView: null,
+        pendingInNoteChatRestore: null,
+        pendingAnchorHighlight: null,
+      });
+      if (!get().aiHubOpen) {
+        recordActiveTabFallback();
+      }
     },
 
     openAiHub: (sessionId?: string | null) => {
       const current = get();
       if (current.navCurrent?.kind === "ai_hub") {
-        if (sessionId === undefined && current.aiHubOpen) {
+        if (
+          current.aiHubOpen &&
+          (sessionId === undefined ||
+            (sessionId ?? null) === (current.navCurrent.sessionId ?? null))
+        ) {
           return;
         }
         const resolvedSessionId =
@@ -3861,7 +3904,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
       if (!get().aiHubOpen) {
         return;
       }
-      set({ aiHubOpen: false });
+      set({
+        aiHubOpen: false,
+        pendingInNoteChatRestore: null,
+        pendingAnchorHighlight: null,
+      });
       const state = get();
       if (state.activeFolderView && state.activeFolderView.mode !== "documents") {
         recordNavEntry({
@@ -3905,6 +3952,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           !navEntryEquals(cur, chatEntry) &&
           !(
             cur.kind === "note" &&
+            !cur.anchorBlockId &&
             normalizeVaultPath(cur.relPath).toLowerCase() ===
               normRel.toLowerCase()
           );
