@@ -20,7 +20,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildPageTree,
   countDescendantPages,
@@ -38,6 +38,72 @@ export interface SidebarProps {
   onOpenSettings?: () => void;
   onOpenHistory?: (node: PageTreeNode) => void;
   onOpenExport?: (node: PageTreeNode) => void;
+}
+
+const SIDEBAR_DRAG_THRESHOLD_PX = 8;
+
+interface PointerDragSession {
+  node: PageTreeNode;
+  startX: number;
+  startY: number;
+  pointerId: number;
+  moved: boolean;
+  targetDir: string | null;
+}
+
+interface PointerDragVisual {
+  title: string;
+  x: number;
+  y: number;
+}
+
+function isSidebarActionTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
+    return false;
+  }
+  return (
+    target.closest(
+      'button[data-sidebar-action="true"], [role="menu"], input, form',
+    ) !== null
+  );
+}
+
+function resolvePointerDropTarget(
+  clientX: number,
+  clientY: number,
+  draggingDir: string,
+): string | null {
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const hitElements: Element[] =
+    typeof document.elementsFromPoint === "function"
+      ? document.elementsFromPoint(clientX, clientY)
+      : (() => {
+          const single = document.elementFromPoint?.(clientX, clientY);
+          return single ? [single] : [];
+        })();
+
+  for (const el of hitElements) {
+    const pageRow = el.closest("[data-page-dir]");
+    if (pageRow) {
+      const targetDir = pageRow.getAttribute("data-page-dir") ?? "";
+      if (
+        !targetDir ||
+        isDescendantPath(draggingDir, targetDir) ||
+        isReservedAssetsChildDir(targetDir)
+      ) {
+        return null;
+      }
+      return targetDir;
+    }
+    if (
+      el.closest('[data-page-root="true"], [data-sidebar-root-dropzone="true"]')
+    ) {
+      return "";
+    }
+  }
+  return null;
 }
 
 function reportSidebarError(err: unknown): void {
@@ -103,11 +169,58 @@ export function Sidebar({
     null,
   );
   const [dragOverDir, setDragOverDir] = useState<string | null>(null);
+  const [pointerDragVisual, setPointerDragVisual] =
+    useState<PointerDragVisual | null>(null);
 
   const draggingDirRef = useRef<string | null>(null);
+  const pointerSessionRef = useRef<PointerDragSession | null>(null);
+  const pointerCleanupRef = useRef<(() => void) | null>(null);
+  const suppressClickNodeRef = useRef<string | null>(null);
+  const suppressClickTimerRef = useRef<number | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const activeMenuRef = useRef<HTMLDivElement | null>(null);
   const activeMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const clearSuppressClick = useCallback(() => {
+    if (suppressClickTimerRef.current !== null) {
+      window.clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = null;
+    }
+    suppressClickNodeRef.current = null;
+  }, []);
+
+  const scheduleSuppressClick = useCallback(
+    (nodeId: string) => {
+      clearSuppressClick();
+      suppressClickNodeRef.current = nodeId;
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        suppressClickTimerRef.current = null;
+        suppressClickNodeRef.current = null;
+      }, 0);
+    },
+    [clearSuppressClick],
+  );
+
+  const cancelPointerSession = useCallback(() => {
+    pointerCleanupRef.current?.();
+    pointerCleanupRef.current = null;
+    pointerSessionRef.current = null;
+    draggingDirRef.current = null;
+    setPointerDragVisual(null);
+    setDragOverDir(null);
+  }, []);
+
+  useEffect(() => {
+    cancelPointerSession();
+    clearSuppressClick();
+  }, [cancelPointerSession, clearSuppressClick, vaultPath]);
+
+  useEffect(() => {
+    return () => {
+      cancelPointerSession();
+      clearSuppressClick();
+    };
+  }, [cancelPointerSession, clearSuppressClick]);
 
   useEffect(() => {
     if (!switcherOpen && !menuNodeId) {
@@ -271,6 +384,30 @@ export function Sidebar({
     }
   };
 
+  const movePageIntoTargetDir = useCallback(
+    async (draggedNode: PageTreeNode, targetParentDirRel: string) => {
+      const normChild = draggedNode.childDirRel;
+      const lastSlash = normChild.lastIndexOf("/");
+      const currentParent =
+        lastSlash === -1 ? "" : normChild.slice(0, lastSlash);
+      if (currentParent.toLowerCase() === targetParentDirRel.toLowerCase()) {
+        return;
+      }
+
+      try {
+        const result = await moveOrRenamePageNode(draggedNode, {
+          targetParentDirRel,
+        });
+        if (result.moved && targetParentDirRel) {
+          setExpandedDirs((prev) => ({ ...prev, [targetParentDirRel]: true }));
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), "error");
+      }
+    },
+    [moveOrRenamePageNode, showToast],
+  );
+
   const handleDropIntoPage = async (
     e: React.DragEvent,
     targetParentDirRel: string,
@@ -285,31 +422,128 @@ export function Sidebar({
       return;
     }
 
-    const normChild = draggedNode.childDirRel;
-    const lastSlash = normChild.lastIndexOf("/");
-    const currentParent = lastSlash === -1 ? "" : normChild.slice(0, lastSlash);
-    if (currentParent.toLowerCase() === targetParentDirRel.toLowerCase()) {
-      return;
-    }
-
-    try {
-      const result = await moveOrRenamePageNode(draggedNode, {
-        targetParentDirRel,
-      });
-      if (result.moved && targetParentDirRel) {
-        setExpandedDirs((prev) => ({ ...prev, [targetParentDirRel]: true }));
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    }
+    await movePageIntoTargetDir(draggedNode, targetParentDirRel);
   };
 
-  const handleOpenPage = (node: PageTreeNode) => {
-    if (node.noteRelPath !== null) {
-      void openNoteTab(node.noteRelPath);
-    } else {
-      void openVirtualParentTab(node.childDirRel, node.title);
+  const handleOpenPage = useCallback(
+    (node: PageTreeNode) => {
+      if (node.noteRelPath !== null) {
+        void openNoteTab(node.noteRelPath).catch(reportSidebarError);
+      } else {
+        void openVirtualParentTab(node.childDirRel, node.title).catch(
+          reportSidebarError,
+        );
+      }
+    },
+    [openNoteTab, openVirtualParentTab],
+  );
+
+  const handleRowPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    node: PageTreeNode,
+  ) => {
+    if (e.button !== 0 || isSidebarActionTarget(e.target)) {
+      return;
     }
+    cancelPointerSession();
+    clearSuppressClick();
+
+    const session: PointerDragSession = {
+      node,
+      startX: e.clientX,
+      startY: e.clientY,
+      pointerId: e.pointerId,
+      moved: false,
+      targetDir: null,
+    };
+    pointerSessionRef.current = session;
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== session.pointerId) {
+        return;
+      }
+      const dist = Math.hypot(
+        moveEvent.clientX - session.startX,
+        moveEvent.clientY - session.startY,
+      );
+      if (!session.moved && dist >= SIDEBAR_DRAG_THRESHOLD_PX) {
+        session.moved = true;
+        draggingDirRef.current = session.node.childDirRel;
+      }
+      if (session.moved) {
+        const targetDir = resolvePointerDropTarget(
+          moveEvent.clientX,
+          moveEvent.clientY,
+          session.node.childDirRel,
+        );
+        session.targetDir = targetDir;
+        setDragOverDir(targetDir);
+        setPointerDragVisual({
+          title: session.node.title,
+          x: moveEvent.clientX,
+          y: moveEvent.clientY,
+        });
+      }
+    };
+
+    const onPointerUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== session.pointerId) {
+        return;
+      }
+      const { moved, targetDir, node: pressedNode } = session;
+      cancelPointerSession();
+      scheduleSuppressClick(pressedNode.id);
+      if (moved) {
+        if (targetDir !== null) {
+          void movePageIntoTargetDir(pressedNode, targetDir);
+        }
+        return;
+      }
+      if (upEvent.button === 0 || upEvent.button === undefined) {
+        handleOpenPage(pressedNode);
+      }
+    };
+
+    const onPointerCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== session.pointerId) {
+        return;
+      }
+      cancelPointerSession();
+    };
+
+    const onKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === "Escape" && session.moved) {
+        keyEvent.preventDefault();
+        cancelPointerSession();
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+    pointerCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("keydown", onKeyDown);
+  };
+
+  const handleRowClick = (
+    e: React.MouseEvent<HTMLDivElement>,
+    node: PageTreeNode,
+  ) => {
+    if (isSidebarActionTarget(e.target)) {
+      return;
+    }
+    if (suppressClickNodeRef.current === node.id) {
+      clearSuppressClick();
+      return;
+    }
+    clearSuppressClick();
+    handleOpenPage(node);
   };
 
   const renderPageNode = (node: PageTreeNode, depth: number) => {
@@ -385,7 +619,8 @@ export function Sidebar({
           <div
             data-page-dir={node.childDirRel}
             data-drag-over={dragOverDir === node.childDirRel ? "true" : "false"}
-            draggable
+            onPointerDown={(e) => handleRowPointerDown(e, node)}
+            onClick={(e) => handleRowClick(e, node)}
             onDragStart={(e) => {
               draggingDirRef.current = node.childDirRel;
               e.dataTransfer?.setData("text/mynotion-pagedir", node.childDirRel);
@@ -428,7 +663,7 @@ export function Sidebar({
             }}
             onDrop={(e) => void handleDropIntoPage(e, node.childDirRel)}
             style={{ paddingLeft: `${depth * 14 + 6}px` }}
-            className={`group flex h-[29px] items-center gap-0.5 rounded-[7px] pr-1 text-[13px] transition-colors ${
+            className={`group flex h-[29px] cursor-pointer items-center gap-0.5 rounded-[7px] pr-1 text-[13px] transition-colors select-none ${
               dragOverDir === node.childDirRel
                 ? "bg-[var(--mn-accent-soft)] ring-1 ring-[var(--mn-accent)]"
                 : isActive
@@ -439,6 +674,7 @@ export function Sidebar({
             {hasChildren ? (
               <button
                 type="button"
+                data-sidebar-action="true"
                 onClick={(e) => {
                   e.stopPropagation();
                   toggleNode(node, depth);
@@ -462,8 +698,7 @@ export function Sidebar({
 
             <button
               type="button"
-              onClick={() => handleOpenPage(node)}
-              className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left"
+              className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left"
             >
               <span className="truncate">{node.title}</span>
               {openTab?.isDirty && (
@@ -483,6 +718,7 @@ export function Sidebar({
             >
               <button
                 type="button"
+                data-sidebar-action="true"
                 title={`Add sub-page to ${node.title}`}
                 aria-label={`Add sub-page to ${node.title}`}
                 onClick={(e) => {
@@ -496,6 +732,7 @@ export function Sidebar({
               <button
                 ref={isMenuOpen ? activeMenuTriggerRef : undefined}
                 type="button"
+                data-sidebar-action="true"
                 title={`Page actions for ${node.title}`}
                 aria-label={`Page actions for ${node.title}`}
                 aria-expanded={isMenuOpen}
@@ -572,11 +809,13 @@ export function Sidebar({
               onClick={() => {
                 setMenuNodeId(null);
                 if (node.noteRelPath !== null) {
-                  void openNoteTab(node.noteRelPath, { pane: "split" });
+                  void openNoteTab(node.noteRelPath, { pane: "split" }).catch(
+                    reportSidebarError,
+                  );
                 } else {
                   void openVirtualParentTab(node.childDirRel, node.title, {
                     pane: "split",
-                  });
+                  }).catch(reportSidebarError);
                 }
               }}
               className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
@@ -874,6 +1113,7 @@ export function Sidebar({
 
       {/* Favorites & Nested Page Tree */}
       <div
+        data-sidebar-root-dropzone="true"
         className="flex-1 overflow-y-auto px-2 pb-3"
         onDragOver={(e) => {
           if (hasDragPayload(e)) {
@@ -907,7 +1147,13 @@ export function Sidebar({
                 return (
                   <div
                     key={favRel}
-                    className={`group flex h-[29px] items-center justify-between rounded-[7px] px-2 text-[13px] transition-colors ${
+                    onClick={(e) => {
+                      if (isSidebarActionTarget(e.target)) {
+                        return;
+                      }
+                      void openNoteTab(favRel).catch(reportSidebarError);
+                    }}
+                    className={`group flex h-[29px] cursor-pointer items-center justify-between rounded-[7px] px-2 text-[13px] transition-colors select-none ${
                       isFavActive
                         ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
                         : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
@@ -915,16 +1161,19 @@ export function Sidebar({
                   >
                     <button
                       type="button"
-                      onClick={() => void openNoteTab(favRel)}
-                      className="min-w-0 flex-1 truncate text-left"
+                      className="flex h-full min-w-0 flex-1 items-center truncate text-left"
                     >
-                      {title}
+                      <span className="truncate">{title}</span>
                     </button>
                     <button
                       type="button"
+                      data-sidebar-action="true"
                       aria-label={`Remove ${title} from favorites`}
                       title="Remove from Favorites"
-                      onClick={() => void toggleFavorite(favRel)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void toggleFavorite(favRel);
+                      }}
                       className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mn-active)] hover:text-[var(--mn-text)]"
                     >
                       <X className="h-3 w-3" />
@@ -1007,6 +1256,21 @@ export function Sidebar({
           <span>Settings</span>
         </button>
       </div>
+
+      {pointerDragVisual && (
+        <div
+          data-testid="sidebar-drag-ghost"
+          aria-hidden="true"
+          style={{
+            position: "fixed",
+            left: pointerDragVisual.x + 12,
+            top: pointerDragVisual.y - 12,
+          }}
+          className="pointer-events-none z-50 max-w-[200px] truncate rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-md)] backdrop-blur-md"
+        >
+          {pointerDragVisual.title}
+        </div>
+      )}
     </aside>
   );
 }
