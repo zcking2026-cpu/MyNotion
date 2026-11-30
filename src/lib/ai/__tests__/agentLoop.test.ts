@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../tauri";
-import { extractCandidatePathsFromTool, runAgentTurn } from "../agentLoop";
+import {
+  buildAgentSystemPrompt,
+  DEFAULT_AGENT_SYSTEM_PROMPT,
+  extractCandidatePathsFromTool,
+  runAgentTurn,
+} from "../agentLoop";
+import { WEB_TOOL_DEFINITIONS } from "../webTools";
 import type { ToolDefinition, VaultToolDefinition, VaultToolResult } from "../types";
 
 const SEARCH_TOOL_DEF: VaultToolDefinition = {
@@ -858,5 +864,98 @@ describe("agentLoop state machine", () => {
         folder_rel: "/Projects/Q3/",
       }),
     ).toEqual(["Projects/Q3"]);
+  });
+
+  it("buildAgentSystemPrompt injects current local date without duplicating and web tools auto-execute unless disabled", async () => {
+    const built = buildAgentSystemPrompt(
+      DEFAULT_AGENT_SYSTEM_PROMPT,
+      new Date(2026, 10, 30, 8, 0, 0),
+    );
+    expect(built).toContain("Current local date: 2026-11-30 (Monday / 星期一)");
+    expect(built).toContain("web_search");
+    expect(built).toContain("web_fetch");
+    // Calling again on an already-dated prompt does not duplicate the date header
+    expect(buildAgentSystemPrompt(built, new Date(2026, 11, 1))).toBe(built);
+
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockImplementation(
+      async (toolId) => (toolId === "web_fetch" ? "disabled" : "ask"),
+    );
+
+    let step = 0;
+    const seenSystems: Array<string | null | undefined> = [];
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(
+      async (req, onEvent) => {
+        step += 1;
+        seenSystems.push(req.system);
+        if (step === 1) {
+          queueMicrotask(() => {
+            onEvent({
+              type: "tool_call_start",
+              id: "web-1",
+              name: "web_search",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "web-1",
+              args_delta: '{"query":"today tech news"}',
+            });
+            onEvent({ type: "tool_call_end", id: "web-1" });
+
+            onEvent({
+              type: "tool_call_start",
+              id: "web-2",
+              name: "web_fetch",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "web-2",
+              args_delta: '{"url":"https://example.com"}',
+            });
+            onEvent({ type: "tool_call_end", id: "web-2" });
+
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          });
+          return "web-s1";
+        }
+        queueMicrotask(() => {
+          onEvent({ type: "text_delta", text: "Here is today's news." });
+          onEvent({ type: "done", stop_reason: "stop" });
+        });
+        return "web-s2";
+      },
+    );
+
+    const executeExternalTool = vi.fn().mockResolvedValue({
+      isError: false,
+      summary: 'Found 1 web result(s) for "today tech news"',
+      content: JSON.stringify({ query: "today tech news", results: [] }),
+    });
+    const requestApproval = vi.fn();
+    const recorded: Array<{ name: string; source: string; status: string }> = [];
+
+    const outcome = await runAgentTurn({
+      sessionId: "sess-web",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "What's the news today?" }],
+      externalTools: WEB_TOOL_DEFINITIONS,
+      executeExternalTool,
+      requestApproval,
+      onToolResult: (_msg, tc) => {
+        recorded.push({ name: tc.name, source: tc.source, status: tc.status });
+      },
+    });
+
+    expect(outcome.status).toBe("completed");
+    expect(seenSystems[0]).toMatch(/Current local date: \d{4}-\d{2}-\d{2}/);
+    expect(requestApproval).not.toHaveBeenCalled();
+    expect(executeExternalTool).toHaveBeenCalledTimes(1);
+    expect(executeExternalTool).toHaveBeenCalledWith("web_search", {
+      query: "today tech news",
+    });
+    expect(recorded).toEqual([
+      { name: "web_search", source: "web", status: "applied" },
+      { name: "web_fetch", source: "web", status: "disabled" },
+    ]);
   });
 });

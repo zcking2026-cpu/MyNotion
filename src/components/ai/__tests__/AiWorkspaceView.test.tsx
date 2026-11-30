@@ -2598,4 +2598,245 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     expect(useEditorStore.getState().commandPaletteOpen).toBe(false);
     expect(screen.queryByRole("dialog", { name: "Command Palette" })).toBeNull();
   });
+
+  it("keeps Ask AI agent textarea focused (readOnly, not disabled) when submitting via Enter during and after streaming", async () => {
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-focus-1",
+      title: "Focus test",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sid, role, json, id) => ({
+        id: id ?? `msg-${Date.now()}-${Math.random()}`,
+        session_id: sid,
+        seq: 1,
+        role,
+        content_json: json,
+        created_at: Date.now(),
+      }),
+    );
+
+    let finishStream!: () => void;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        finishStream = () => {
+          onEvent({ type: "text_delta", text: "Done answering." });
+          onEvent({ type: "done", stop_reason: "stop" });
+        };
+        return req.stream_id ?? "stream-ws-focus-1";
+      });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+    });
+
+    render(<AiWorkspaceView />);
+    await waitFor(() => {
+      expect(useAiStore.getState().isLoadingSessions).toBe(false);
+    });
+
+    const textarea = screen.getByLabelText("Ask AI agent") as HTMLTextAreaElement;
+    textarea.focus();
+    expect(document.activeElement).toBe(textarea);
+
+    fireEvent.change(textarea, {
+      target: { value: "Hello agent", selectionStart: 11 },
+    });
+    await act(async () => {
+      fireEvent.keyDown(textarea, { key: "Enter" });
+    });
+
+    await waitFor(() => {
+      expect(streamSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Stop AI response" })).toBeTruthy();
+    });
+
+    // While busy: textarea is readOnly (NOT disabled) and stays focused!
+    expect(textarea.readOnly).toBe(true);
+    expect(textarea.disabled).toBe(false);
+    expect(document.activeElement).toBe(textarea);
+
+    // Pressing Enter while busy does not re-submit or lose focus
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(textarea);
+
+    // Finish streaming -> textarea returns to editable and remains focused!
+    await act(async () => {
+      finishStream();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Done answering.")).toBeTruthy();
+      expect(textarea.readOnly).toBe(false);
+    });
+    expect(document.activeElement).toBe(textarea);
+  });
+
+  it("exposes web_search and web_fetch as Tier-1 auto-executed tools with live local date in system prompt and renders Web badge in ToolApprovalCard", async () => {
+    // 1. ToolApprovalCard renders Web badge + Globe icon cleanly
+    const { unmount: unmountCard } = render(
+      <ToolApprovalCard
+        toolCall={{
+          id: "tc-web-card-1",
+          name: "web_search",
+          source: "web",
+          args: { query: "today ai news" },
+          rawArguments: '{"query":"today ai news"}',
+          mutating: false,
+          status: "applied",
+          summary: 'Found 2 web result(s) for "today ai news"',
+        }}
+      />,
+    );
+    const webBadge = screen.getByText("Web");
+    expect(webBadge).toBeTruthy();
+    expect(webBadge.getAttribute("title")).toBe("Web Access");
+    expect(
+      screen.getByText('Found 2 web result(s) for "today ai news"'),
+    ).toBeTruthy();
+    unmountCard();
+
+    // 2. End-to-end AI Workspace turn auto-executes web_search + web_fetch without approval and injects local date
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("ask");
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-web-ws",
+      title: "Today news",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sid, role, json, id) => ({
+        id: id ?? `msg-${Date.now()}-${Math.random()}`,
+        session_id: sid,
+        seq: 1,
+        role,
+        content_json: json,
+        created_at: Date.now(),
+      }),
+    );
+
+    const webSearchSpy = vi.spyOn(tauriApi, "webSearch").mockResolvedValue({
+      query: "today global news",
+      source: "bing_rss",
+      results: [
+        {
+          title: "Global Headline",
+          url: "https://example.org/headline",
+          snippet: "Key event summary",
+          published_at: "2026-11-30",
+        },
+      ],
+    });
+    const webFetchSpy = vi.spyOn(tauriApi, "webFetch").mockResolvedValue({
+      url: "https://example.org/headline",
+      final_url: "https://example.org/headline",
+      status: 200,
+      content_type: "text/html",
+      title: "Global Headline",
+      content: "Full article details from example.org.",
+      truncated: false,
+    });
+
+    let turn = 0;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        turn += 1;
+        expect(req.system).toMatch(/Current local date: \d{4}-\d{2}-\d{2}/);
+        expect(req.tools?.map((t) => t.name)).toEqual(
+          expect.arrayContaining(["web_search", "web_fetch"]),
+        );
+        queueMicrotask(() => {
+          if (turn === 1) {
+            onEvent({
+              type: "tool_call_start",
+              id: "ws-call-1",
+              name: "web_search",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "ws-call-1",
+              args_delta: JSON.stringify({ query: "today global news", limit: 5 }),
+            });
+            onEvent({ type: "tool_call_end", id: "ws-call-1" });
+
+            onEvent({
+              type: "tool_call_start",
+              id: "wf-call-2",
+              name: "web_fetch",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "wf-call-2",
+              args_delta: JSON.stringify({
+                url: "https://example.org/headline",
+                max_chars: 4000,
+              }),
+            });
+            onEvent({ type: "tool_call_end", id: "wf-call-2" });
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          } else {
+            onEvent({
+              type: "text_delta",
+              text: "Summary: Full article details (https://example.org/headline).",
+            });
+            onEvent({ type: "done", stop_reason: "stop" });
+          }
+        });
+        return req.stream_id ?? `ws-web-turn-${turn}`;
+      });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+    });
+
+    render(<AiWorkspaceView />);
+    await waitFor(() => {
+      expect(useAiStore.getState().isLoadingSessions).toBe(false);
+    });
+
+    const textarea = screen.getByLabelText("Ask AI agent");
+    fireEvent.change(textarea, {
+      target: { value: "Search today's news", selectionStart: 19 },
+    });
+    await act(async () => {
+      fireEvent.keyDown(textarea, { key: "Enter" });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Summary: Full article details (https://example.org/headline).",
+        ),
+      ).toBeTruthy();
+    });
+
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(webSearchSpy).toHaveBeenCalledWith("today global news", 5);
+    expect(webFetchSpy).toHaveBeenCalledWith(
+      "https://example.org/headline",
+      4000,
+    );
+    expect(useAiStore.getState().pendingApproval).toBeNull();
+    expect(screen.getAllByText("Web")).toHaveLength(2);
+  });
 });

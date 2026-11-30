@@ -78,7 +78,7 @@ export interface ParsedUnifiedDiff {
   deletions: number;
 }
 
-export type ToolSource = "vault" | "app" | "mcp";
+export type ToolSource = "vault" | "app" | "web" | "mcp";
 
 export interface ToolDefinition {
   name: string;

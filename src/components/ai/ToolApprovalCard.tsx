@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileDiff,
+  Globe,
   Loader2,
   RotateCcw,
   ShieldCheck,
@@ -291,6 +292,11 @@ export function ToolApprovalCard({
               className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
               strokeWidth={1.6}
             />
+          ) : toolCall.source === "web" ? (
+            <Globe
+              className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
+              strokeWidth={1.6}
+            />
           ) : (
             <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]" strokeWidth={1.6} />
           )}
@@ -308,6 +314,14 @@ export function ToolApprovalCard({
               className="shrink-0 rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-text-secondary)] ring-1 ring-inset ring-[var(--mn-border)]"
             >
               App
+            </span>
+          )}
+          {toolCall.source === "web" && (
+            <span
+              title="Web Access"
+              className="shrink-0 rounded-md bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mn-text-secondary)] ring-1 ring-inset ring-[var(--mn-border)]"
+            >
+              Web
             </span>
           )}
           {toolCall.summary && (

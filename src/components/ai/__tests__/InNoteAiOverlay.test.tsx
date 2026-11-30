@@ -1267,9 +1267,10 @@ describe("InNoteAiOverlay & diff utils", () => {
       expect(screen.getByText(/文档已手动修改，AI 建议已重置/)).toBeTruthy();
     });
 
-    // While saveNoteVersion is still pending, submit & presets MUST remain disabled
+    // While saveNoteVersion is still pending, input MUST remain readOnly (never disabled/blurring) & presets disabled
     const inputWhilePending = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
-    expect(inputWhilePending.disabled).toBe(true);
+    expect(inputWhilePending.readOnly).toBe(true);
+    expect(inputWhilePending.disabled).toBe(false);
     expect(
       (screen.getByRole("button", { name: "扩写润色" }) as HTMLButtonElement).disabled,
     ).toBe(true);
@@ -1283,7 +1284,7 @@ describe("InNoteAiOverlay & diff utils", () => {
 
     await waitFor(() => {
       expect(
-        (screen.getByLabelText("笔记 AI 指令") as HTMLInputElement).disabled,
+        (screen.getByLabelText("笔记 AI 指令") as HTMLInputElement).readOnly,
       ).toBe(false);
     });
     expect(ed.getText()).toBe("Original race paragraph MID_SAVE_EDIT");
@@ -1782,5 +1783,375 @@ describe("InNoteAiOverlay & diff utils", () => {
     const turn3Msgs = streamSpy.mock.calls[2]?.[0].messages ?? [];
     expect(turn3Msgs.some((m) => m.content === "未完成的追问")).toBe(false);
     expect(turn3Msgs.at(-1)).toEqual({ role: "user", content: "重新追问" });
+  });
+
+  it("keeps 笔记 AI 指令 focused (readOnly, not disabled) when submitting via Enter during and after streaming", async () => {
+    seedTestProvider("prov-focus");
+
+    let finishStream!: () => void;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        finishStream = () => {
+          onEvent({ type: "text_delta", text: "已经完成回答。" });
+          onEvent({ type: "done", stop_reason: "stop" });
+        };
+        return req.stream_id ?? "stream-focus-1";
+      });
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/focus.md"
+        initialRaw={"Focus test paragraph.\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+        notePath="notes/focus.md"
+        onCommitDiff={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    cmdInput.focus();
+    expect(document.activeElement).toBe(cmdInput);
+
+    fireEvent.change(cmdInput, { target: { value: "总结这一段" } });
+    await act(async () => {
+      fireEvent.keyDown(cmdInput, { key: "Enter" });
+    });
+
+    await waitFor(() => {
+      expect(streamSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "停止生成" })).toBeTruthy();
+    });
+
+    // While streaming: input is readOnly (NOT disabled) and stays focused!
+    expect(cmdInput.readOnly).toBe(true);
+    expect(cmdInput.disabled).toBe(false);
+    expect(document.activeElement).toBe(cmdInput);
+
+    // Pressing Enter while streaming must NOT trigger a second stream or blur the input
+    fireEvent.keyDown(cmdInput, { key: "Enter" });
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(cmdInput);
+
+    // Finish streaming -> input becomes editable again and stays focused!
+    await act(async () => {
+      finishStream();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("已经完成回答。")).toBeTruthy();
+      expect(cmdInput.readOnly).toBe(false);
+    });
+    expect(document.activeElement).toBe(cmdInput);
+  });
+
+  it("runs bounded multi-step web tool flow (web_search -> web_fetch -> propose_note_edit) and renders red/green Diff in editor", async () => {
+    seedTestProvider("prov-web-diff");
+
+    const webSearchSpy = vi.spyOn(tauriApi, "webSearch").mockResolvedValue({
+      query: "Tauri 2 release notes",
+      source: "bing_rss",
+      results: [
+        {
+          title: "Tauri 2.0 Release",
+          url: "https://v2.tauri.app/release",
+          snippet: "Tauri 2 brings mobile and desktop support.",
+          published_at: "2026-11-30",
+        },
+      ],
+    });
+    const webFetchSpy = vi.spyOn(tauriApi, "webFetch").mockResolvedValue({
+      url: "https://v2.tauri.app/release",
+      final_url: "https://v2.tauri.app/release",
+      status: 200,
+      content_type: "text/html",
+      title: "Tauri 2.0 Release",
+      content: "Tauri 2.0 adds multi-window IPC and hardened permissions.",
+      truncated: false,
+    });
+
+    let step = 0;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        step += 1;
+        expect(req.system).toMatch(/当前本地日期：\d{4}-\d{2}-\d{2}/);
+        expect(req.tools?.map((t) => t.name)).toEqual([
+          "propose_note_edit",
+          "web_search",
+          "web_fetch",
+        ]);
+        queueMicrotask(() => {
+          if (step === 1) {
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-ws-1",
+              name: "web_search",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-ws-1",
+              args_delta: JSON.stringify({ query: "Tauri 2 release notes", limit: 3 }),
+            });
+            onEvent({ type: "tool_call_end", id: "tc-ws-1" });
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          } else if (step === 2) {
+            const wsToolMsg = req.messages.find(
+              (m) => m.role === "tool" && m.tool_call_id === "tc-ws-1",
+            );
+            expect(wsToolMsg?.content).toContain("https://v2.tauri.app/release");
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-wf-1",
+              name: "web_fetch",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-wf-1",
+              args_delta: JSON.stringify({
+                url: "https://v2.tauri.app/release",
+                max_chars: 4000,
+              }),
+            });
+            onEvent({ type: "tool_call_end", id: "tc-wf-1" });
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          } else {
+            const wfToolMsg = req.messages.find(
+              (m) => m.role === "tool" && m.tool_call_id === "tc-wf-1",
+            );
+            expect(wfToolMsg?.content).toContain("hardened permissions");
+            emitProposeEditToolCall(
+              onEvent,
+              {
+                scope: "cursor",
+                replacement_markdown:
+                  "Tauri 2.0 重点更新：多窗口 IPC 与强化权限体系（来源：https://v2.tauri.app/release）。",
+                summary: "插入 Tauri 2.0 网络调研摘要",
+              },
+              "tc-edit-after-web",
+            );
+          }
+        });
+        return req.stream_id ?? `web-diff-step-${step}`;
+      });
+
+    let editorInstance: Editor | null = null;
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/research.md"
+        initialRaw={"调研记录：\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const endPos = editorInstance!.state.doc.content.size - 1;
+    render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{
+          selectionText: "",
+          range: { from: endPos, to: endPos },
+          mode: "slash",
+        }}
+        notePath="notes/research.md"
+        onCommitDiff={(hunks, applyPending) => {
+          applyInNoteDiffHunksToEditor(editorInstance!, hunks, {
+            applyPendingAsAccepted: applyPending,
+          });
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(cmdInput, {
+      target: { value: "帮我查一下 Tauri 2 最新特性并写到光标处" },
+    });
+    await act(async () => {
+      fireEvent.keyDown(cmdInput, { key: "Enter" });
+    });
+
+    await waitFor(() => {
+      expect(streamSpy).toHaveBeenCalledTimes(3);
+      expect(screen.getByText("修改预览 · 光标处")).toBeTruthy();
+      expect(screen.getByText("插入 Tauri 2.0 网络调研摘要")).toBeTruthy();
+      expect(container.querySelectorAll(".mn-ai-diff-add").length).toBeGreaterThan(0);
+    });
+
+    expect(webSearchSpy).toHaveBeenCalledWith("Tauri 2 release notes", 3);
+    expect(webFetchSpy).toHaveBeenCalledWith("https://v2.tauri.app/release", 4000);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /采用全部修改/i }));
+    });
+    expect(editorInstance!.getText()).toContain("多窗口 IPC 与强化权限体系");
+  });
+
+  it("handles web_search -> Discuss reply cleanly and cancels cleanly when Stop is clicked while web_search is in flight", async () => {
+    seedTestProvider("prov-web-discuss");
+
+    let resolvePendingSearch!: (res: tauriApi.WebSearchResponse) => void;
+    const webSearchSpy = vi
+      .spyOn(tauriApi, "webSearch")
+      .mockResolvedValueOnce({
+        query: "today headlines",
+        source: "bing_rss",
+        results: [
+          {
+            title: "Daily Tech Digest",
+            url: "https://news.example.com/today",
+            snippet: "Major open-source milestone announced.",
+            published_at: "2026-11-30",
+          },
+        ],
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<tauriApi.WebSearchResponse>((resolve) => {
+            resolvePendingSearch = resolve;
+          }),
+      );
+
+    let callNum = 0;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        callNum += 1;
+        queueMicrotask(() => {
+          if (callNum === 1) {
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-d-1",
+              name: "web_search",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-d-1",
+              args_delta: JSON.stringify({ query: "today headlines" }),
+            });
+            onEvent({ type: "tool_call_end", id: "tc-d-1" });
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          } else if (callNum === 2) {
+            onEvent({
+              type: "text_delta",
+              text: "今日要点：开源里程碑发布（https://news.example.com/today）。",
+            });
+            onEvent({ type: "done", stop_reason: "stop" });
+          } else if (callNum === 3) {
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-cancel-1",
+              name: "web_search",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-cancel-1",
+              args_delta: JSON.stringify({ query: "slow pending query" }),
+            });
+            onEvent({ type: "tool_call_end", id: "tc-cancel-1" });
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          }
+        });
+        return req.stream_id ?? `web-discuss-${callNum}`;
+      });
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/news.md"
+        initialRaw={"今日笔记\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+        notePath="notes/news.md"
+        onCommitDiff={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // 1. web_search -> Discuss reply
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(cmdInput, { target: { value: "今天有什么新闻？" } });
+    await act(async () => {
+      fireEvent.keyDown(cmdInput, { key: "Enter" });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "今日要点：开源里程碑发布（https://news.example.com/today）。",
+        ),
+      ).toBeTruthy();
+    });
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("in-note-web-tool-status")).toBeNull();
+
+    // 2. Click Stop WHILE web_search is in flight -> cancels cleanly & never starts next LLM step
+    fireEvent.change(cmdInput, { target: { value: "再查一个慢请求" } });
+    await act(async () => {
+      fireEvent.keyDown(cmdInput, { key: "Enter" });
+    });
+
+    const statusPill = await screen.findByTestId("in-note-web-tool-status");
+    expect(statusPill.textContent).toContain("正在搜索网络：slow pending query");
+    expect(/\p{Extended_Pictographic}/u.test(statusPill.textContent ?? "")).toBe(
+      false,
+    );
+    expect(streamSpy).toHaveBeenCalledTimes(3);
+    expect(webSearchSpy).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "停止生成" }));
+    });
+
+    expect(screen.queryByTestId("in-note-web-tool-status")).toBeNull();
+    expect(screen.queryByText("再查一个慢请求")).toBeNull();
+    expect(cmdInput.readOnly).toBe(false);
+
+    // Now resolve the late in-flight webSearch -> MUST NOT trigger a 4th llmStreamChat turn!
+    await act(async () => {
+      resolvePendingSearch({
+        query: "slow pending query",
+        source: "bing_rss",
+        results: [],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(streamSpy).toHaveBeenCalledTimes(3);
   });
 });

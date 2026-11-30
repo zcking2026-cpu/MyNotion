@@ -16,6 +16,11 @@ import {
   isAppToolName,
   type PendingPostTurnAction,
 } from "../lib/ai/appTools";
+import {
+  executeWebTool,
+  isWebToolName,
+  WEB_TOOL_DEFINITIONS,
+} from "../lib/ai/webTools";
 import type {
   AgentChatMessage,
   ChatContextAttachment,
@@ -961,6 +966,12 @@ export const useAiStore = create<AiState>((set, get) => ({
             merged.push(tool);
           }
         }
+        for (const tool of WEB_TOOL_DEFINITIONS) {
+          if (!seen.has(tool.name)) {
+            seen.add(tool.name);
+            merged.push(tool);
+          }
+        }
         for (const tool of options.externalTools ?? []) {
           if (!seen.has(tool.name)) {
             seen.add(tool.name);
@@ -991,6 +1002,18 @@ export const useAiStore = create<AiState>((set, get) => ({
             };
           }
           return executeAppTool(name, args, effectiveAppToolHost);
+        }
+        if (isWebToolName(name)) {
+          if (!isRunCurrent()) {
+            return {
+              isError: true,
+              summary: "Cancelled because AI turn is no longer active.",
+              content: JSON.stringify({
+                error: "Cancelled because AI turn is no longer active.",
+              }),
+            };
+          }
+          return executeWebTool(name, args);
         }
         if (options.executeExternalTool) {
           return options.executeExternalTool(name, args);

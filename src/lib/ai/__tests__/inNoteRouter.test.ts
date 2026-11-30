@@ -4,6 +4,8 @@ import { createNotionExtensions } from "../../../components/editor/extensions";
 import { parseMarkdownToTiptap } from "../../markdown";
 import { computeInNoteDiffHunks, applyInNoteDiffHunksToEditor } from "../inNoteDiff";
 import {
+  IN_NOTE_AI_TOOLS,
+  MAX_IN_NOTE_WEB_STEPS,
   PROPOSE_NOTE_EDIT_TOOL,
   PROPOSE_NOTE_EDIT_TOOL_NAME,
   buildInNoteSystemPrompt,
@@ -52,9 +54,16 @@ describe("inNoteRouter", () => {
     expect(params.properties.block_id.type).toBe("string");
     expect(params.properties.replacement_markdown.type).toBe("string");
     expect(params.properties.summary.type).toBe("string");
+
+    expect(MAX_IN_NOTE_WEB_STEPS).toBe(5);
+    expect(IN_NOTE_AI_TOOLS.map((t) => t.name)).toEqual([
+      "propose_note_edit",
+      "web_search",
+      "web_fetch",
+    ]);
   });
 
-  it("buildInNoteSystemPrompt injects indexed blocks, selection/cursor context, and autonomous routing rules", () => {
+  it("buildInNoteSystemPrompt injects local date, web access guidance, indexed blocks, selection/cursor context, and autonomous routing rules", () => {
     const editor = createTestEditor("# Title\n\nSecond paragraph body.\n");
     editors.push(editor);
     const blocksText = formatIndexedBlocksForDiscuss(indexEditorBlocks(editor));
@@ -65,7 +74,12 @@ describe("inNoteRouter", () => {
       hasSelection: true,
       selectionText: "Second paragraph",
       selectionBlockId: "P2",
+      currentDate: new Date(2026, 10, 30, 10, 0, 0),
     });
+    expect(selPrompt).toContain("当前本地日期：2026-11-30 (Monday / 星期一)");
+    expect(selPrompt).toContain("【网络访问能力】");
+    expect(selPrompt).toContain("web_search");
+    expect(selPrompt).toContain("web_fetch");
     expect(selPrompt).toContain("work/spec.md");
     expect(selPrompt).toContain("[P1]");
     expect(selPrompt).toContain("[P2]");
@@ -80,6 +94,7 @@ describe("inNoteRouter", () => {
       cursorBlockId: "P2",
       cursorLineEmpty: true,
     });
+    expect(cursorPrompt).toMatch(/当前本地日期：\d{4}-\d{2}-\d{2}/);
     expect(cursorPrompt).toContain("[P2]");
     expect(cursorPrompt).toContain("空行");
     expect(cursorPrompt).toContain("propose_note_edit");

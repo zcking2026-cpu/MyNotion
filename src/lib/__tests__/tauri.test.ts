@@ -15,6 +15,8 @@ import {
   restoreNoteVersion,
   saveNoteVersion,
   setVersionRetentionLimit,
+  webFetch,
+  webSearch,
 } from "../tauri";
 
 vi.mock("@tauri-apps/api/core", async (importOriginal) => {
@@ -207,5 +209,61 @@ describe("Task 1 & 2 Tauri IPC wrappers", () => {
     resolveFlush(true);
     await Promise.all([p1, p2]);
     expect(destroyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("webSearch and webFetch reject outside Tauri desktop runtime", async () => {
+    await expect(webSearch("rust")).rejects.toThrow(/Tauri desktop runtime/i);
+    await expect(webFetch("https://example.com")).rejects.toThrow(
+      /Tauri desktop runtime/i,
+    );
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("webSearch and webFetch sanitize optional uint arguments safely in Tauri mode", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    vi.mocked(invoke).mockResolvedValue({
+      query: "q",
+      source: "bing_rss",
+      results: [],
+    });
+
+    const cases: Array<[number | undefined, number | null]> = [
+      [undefined, null],
+      [Number.NaN, null],
+      [Number.POSITIVE_INFINITY, null],
+      [Number.NEGATIVE_INFINITY, null],
+      [-5, 0],
+      [-0.4, 0],
+      [3.6, 4],
+      [6, 6],
+      [1e30, 0xffff_ffff],
+      [Number.MAX_VALUE, 0xffff_ffff],
+    ];
+
+    for (const [rawLimit, expected] of cases) {
+      await webSearch("latest news", rawLimit);
+      const lastCall = vi.mocked(invoke).mock.calls.at(-1);
+      expect(lastCall?.[0]).toBe("web_search");
+      const payload = lastCall?.[1] as { query: string; limit: number | null };
+      expect(payload.query).toBe("latest news");
+      if (expected === 0) {
+        expect(Object.is(payload.limit, 0)).toBe(true);
+      } else {
+        expect(payload.limit).toBe(expected);
+      }
+    }
+
+    for (const [rawMaxChars, expected] of cases) {
+      await webFetch("https://example.com/news", rawMaxChars);
+      const lastCall = vi.mocked(invoke).mock.calls.at(-1);
+      expect(lastCall?.[0]).toBe("web_fetch");
+      const payload = lastCall?.[1] as { url: string; maxChars: number | null };
+      expect(payload.url).toBe("https://example.com/news");
+      if (expected === 0) {
+        expect(Object.is(payload.maxChars, 0)).toBe(true);
+      } else {
+        expect(payload.maxChars).toBe(expected);
+      }
+    }
   });
 });

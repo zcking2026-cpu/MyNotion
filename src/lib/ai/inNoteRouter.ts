@@ -4,8 +4,10 @@ import type { LlmToolDefinition } from "../tauri";
 import { resolveEditTargetRange, type ResolvedEditTarget } from "./inNoteDiff";
 import { resolveAnchorBlockPos } from "./noteAnchors";
 import type { IndexedNoteBlock } from "./types";
+import { formatCurrentDateContext, WEB_LLM_TOOLS } from "./webTools";
 
 export const PROPOSE_NOTE_EDIT_TOOL_NAME = "propose_note_edit";
+export const MAX_IN_NOTE_WEB_STEPS = 5;
 
 export type ProposedNoteEditScope =
   | "selection"
@@ -62,6 +64,11 @@ export const PROPOSE_NOTE_EDIT_TOOL: LlmToolDefinition = {
   },
 };
 
+export const IN_NOTE_AI_TOOLS: LlmToolDefinition[] = [
+  PROPOSE_NOTE_EDIT_TOOL,
+  ...WEB_LLM_TOOLS,
+];
+
 export interface BuildInNoteSystemPromptParams {
   notePath?: string;
   indexedBlocksText: string;
@@ -70,12 +77,15 @@ export interface BuildInNoteSystemPromptParams {
   selectionBlockId?: string;
   cursorBlockId?: string;
   cursorLineEmpty?: boolean;
+  currentDate?: Date;
 }
 
 export function buildInNoteSystemPrompt(
   params: BuildInNoteSystemPromptParams,
 ): string {
-  const contextLines: string[] = [];
+  const contextLines: string[] = [
+    `当前本地日期：${formatCurrentDateContext(params.currentDate)}`,
+  ];
   if (params.notePath) {
     contextLines.push(`笔记路径：${params.notePath}`);
   }
@@ -119,6 +129,10 @@ export function buildInNoteSystemPrompt(
     "     - 润色、精简、翻译或重构整篇笔记 -> `scope: \"whole_note\"`",
     "   - `replacement_markdown` 必须仅输出干净的目标 Markdown 正文：不要包含寒暄解释或注释，不要包含 YAML frontmatter，也不要在最外层包裹多余的 ```markdown 代码块；保留原有 `[[wikilink]]` 与 `$math$` 语法。",
     "   - `summary` 用简短的一句话概括本次修改意图。",
+    "",
+    "【网络访问能力】",
+    "- 当用户询问今日新闻、最新事件、实时事实、外部资料或需要核验公开网页链接时，请先调用 `web_search` 检索公开网页信息，必要时再调用 `web_fetch` 读取指定网页正文（均为只读工具，自动执行）。",
+    "- 收集到可靠事实后，根据用户意图直接回复总结与来源链接，或调用 `propose_note_edit` 将结构化整理结果（附清晰来源链接）写入当前笔记并生成红绿 Diff 预览。",
   ].join("\n");
 }
 

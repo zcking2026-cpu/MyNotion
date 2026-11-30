@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Check,
   Expand,
+  Globe,
   Loader2,
   MapPin,
   MessageSquarePlus,
@@ -32,6 +33,8 @@ import {
 import {
   buildInNoteSystemPrompt,
   hasNonEmptyBlockAtPos,
+  IN_NOTE_AI_TOOLS,
+  MAX_IN_NOTE_WEB_STEPS,
   parseFallbackEditDirective,
   parseProposedEditFromToolCall,
   PROPOSE_NOTE_EDIT_TOOL,
@@ -50,6 +53,13 @@ import type {
   InNoteChatMessage,
   InNoteDiffHunk,
 } from "../../lib/ai/types";
+import {
+  executeWebTool,
+  extractDisplayHost,
+  isWebToolName,
+  WEB_FETCH_TOOL_NAME,
+  WEB_SEARCH_TOOL_NAME,
+} from "../../lib/ai/webTools";
 import {
   llmAbortStream,
   llmStreamChat,
@@ -195,6 +205,27 @@ function buildRestoredLlmMessages(
     }));
 }
 
+function parseToolArgsObject(
+  raw: string,
+): { ok: true; args: Record<string, unknown> } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, args: {} };
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { ok: true, args: parsed as Record<string, unknown> };
+    }
+    return { ok: false, error: "Tool arguments must be a JSON object." };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Invalid JSON arguments: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 function renderFormattedInlineText(text: string, keyPrefix: string): ReactNode[] {
   const tokenRegex = /(`[^`\n]+`|\*\*[^*\n]+?\*\*)/g;
   const out: ReactNode[] = [];
@@ -307,6 +338,7 @@ export function InNoteAiOverlay({
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [isAccepting, setIsAccepting] = useState(false);
+  const [activeToolStatus, setActiveToolStatus] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [hasRegenerableTurn, setHasRegenerableTurn] = useState(false);
@@ -321,6 +353,8 @@ export function InNoteAiOverlay({
   const isStreamingRef = useRef(false);
   const isAcceptingRef = useRef(false);
   const activeStreamIdRef = useRef<string | null>(null);
+  const cancelActiveStepRef = useRef<(() => void) | null>(null);
+  const activeTurnRollbackRef = useRef<(() => void) | null>(null);
   const runIdRef = useRef(0);
   const chatIdRef = useRef<string>(restoredChatId || createChatId());
   const accumulatedTextRef = useRef("");
@@ -366,10 +400,15 @@ export function InNoteAiOverlay({
     const sid = activeStreamIdRef.current;
     activeStreamIdRef.current = null;
     isStreamingRef.current = false;
+    const cancelStep = cancelActiveStepRef.current;
+    cancelActiveStepRef.current = null;
+    cancelStep?.();
+    activeTurnRollbackRef.current = null;
     accumulatedTextRef.current = "";
     accumulatedReasoningRef.current = "";
     setIsStreaming(false);
     setStreamingHasToolCall(false);
+    setActiveToolStatus(null);
     if (sid) {
       void llmAbortStream(sid);
     }
@@ -419,6 +458,47 @@ export function InNoteAiOverlay({
     }
   }, [hasDiffReview, isFollowUpMode]);
 
+  const prevIsStreamingRef = useRef(false);
+  useEffect(() => {
+    const wasStreaming = prevIsStreamingRef.current;
+    prevIsStreamingRef.current = isStreaming;
+    if (!wasStreaming || isStreaming) {
+      return;
+    }
+    if (hasDiffReview && !isFollowUpMode) {
+      return;
+    }
+    const restoreFocus = () => {
+      if (!isMountedRef.current) {
+        return;
+      }
+      const el = inputRef.current;
+      if (!el) {
+        return;
+      }
+      const active =
+        typeof document !== "undefined" ? document.activeElement : null;
+      if (active === null || active === document.body || active === el) {
+        el.focus();
+      }
+    };
+    restoreFocus();
+    const rafId =
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(restoreFocus)
+        : null;
+    return () => {
+      if (
+        rafId !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [hasDiffReview, isFollowUpMode, isStreaming]);
+
   useEffect(() => {
     if (messages.length > 0 || isStreaming) {
       threadEndRef.current?.scrollIntoView?.({ behavior: "smooth" });
@@ -449,6 +529,7 @@ export function InNoteAiOverlay({
     setStreamingText("");
     setStreamingReasoning("");
     setStreamingHasToolCall(false);
+    setActiveToolStatus(null);
     setIsFollowUpMode(false);
     setStatusNotice(null);
     setErrorMsg(null);
@@ -489,6 +570,7 @@ export function InNoteAiOverlay({
       setStreamingText("");
       setStreamingReasoning("");
       setStreamingHasToolCall(false);
+      setActiveToolStatus(null);
       setIsFollowUpMode(false);
       setStatusNotice("文档已手动修改，AI 建议已重置");
     }
@@ -499,6 +581,10 @@ export function InNoteAiOverlay({
     return () => {
       isMountedRef.current = false;
       runIdRef.current += 1;
+      const cancelStep = cancelActiveStepRef.current;
+      cancelActiveStepRef.current = null;
+      cancelStep?.();
+      activeTurnRollbackRef.current = null;
       if (activeStreamIdRef.current) {
         void llmAbortStream(activeStreamIdRef.current);
         activeStreamIdRef.current = null;
@@ -691,6 +777,9 @@ export function InNoteAiOverlay({
       void llmAbortStream(activeStreamIdRef.current);
       activeStreamIdRef.current = null;
     }
+    const prevCancel = cancelActiveStepRef.current;
+    cancelActiveStepRef.current = null;
+    prevCancel?.();
 
     const liveBlocks = indexEditorBlocks(ed);
     setIndexedBlocks(liveBlocks);
@@ -754,11 +843,13 @@ export function InNoteAiOverlay({
     messagesRef.current = nextUiMessages;
     setMessages(nextUiMessages);
     llmConversationRef.current = nextLlmMessages;
+    activeTurnRollbackRef.current = rollbackCurrentTurn;
 
     clearEditorDiff();
     setPromptInput("");
     setErrorMsg(null);
     setStatusNotice(null);
+    setActiveToolStatus(null);
     accumulatedTextRef.current = "";
     accumulatedReasoningRef.current = "";
     setStreamingText("");
@@ -769,280 +860,521 @@ export function InNoteAiOverlay({
     const streamStartDoc = ed.state.doc;
     streamStartDocRef.current = streamStartDoc;
     const currentRunId = ++runIdRef.current;
-    const streamId = `in-note-ai-${Date.now()}-${++overlayStreamSeq}`;
-    activeStreamIdRef.current = streamId;
     isStreamingRef.current = true;
     setIsStreaming(true);
 
-    let accumulatedText = "";
-    let accumulatedReasoning = "";
-    const toolOrder: string[] = [];
-    const toolMap = new Map<string, LlmToolCall>();
+    const finishStreamingState = () => {
+      cancelActiveStepRef.current = null;
+      activeStreamIdRef.current = null;
+      isStreamingRef.current = false;
+      accumulatedTextRef.current = "";
+      accumulatedReasoningRef.current = "";
+      setIsStreaming(false);
+      setStreamingHasToolCall(false);
+      setStreamingText("");
+      setStreamingReasoning("");
+      setActiveToolStatus(null);
+    };
+
+    const applyDiffFromProposal = (
+      proposal: ProposedNoteEdit,
+      workingHistory: LlmMessage[],
+      toolProposal: ProposedNoteEdit | null,
+      completedToolCalls: LlmToolCall[],
+      cleanProse: string,
+      rawAccumulatedText: string,
+      accumulatedReasoning: string,
+    ) => {
+      const liveEd = editorRef.current;
+      if (!liveEd || liveEd.isDestroyed) {
+        rollbackCurrentTurn();
+        return;
+      }
+      if (liveEd.state.doc !== streamStartDoc) {
+        clearEditorDiff();
+        rollbackCurrentTurn();
+        setStatusNotice("文档在生成期间发生修改，请重新生成");
+        return;
+      }
+
+      const { target, scopeLabel } = resolveProposedEditTarget(
+        liveEd,
+        trigger,
+        proposal,
+      );
+      const cleanedReplacement = unwrapOuterMarkdownFence(
+        proposal.replacementMarkdown,
+      );
+      const result = computeInNoteDiffHunks(
+        liveEd,
+        target,
+        cleanedReplacement,
+      );
+      const isUnchanged = result.unchanged || result.hunks.length === 0;
+
+      if (toolProposal && completedToolCalls.length > 0) {
+        const normalizedCalls = completedToolCalls.map((tc, i) => ({
+          ...tc,
+          id: tc.id || `propose-edit-${i + 1}`,
+          name: tc.name || PROPOSE_NOTE_EDIT_TOOL_NAME,
+        }));
+        const toolReplies: LlmMessage[] = normalizedCalls.map((tc) => ({
+          role: "tool",
+          tool_call_id: tc.id,
+          name: tc.name,
+          content: JSON.stringify({
+            status: isUnchanged ? "unchanged" : "preview_ready",
+            scope: proposal.scope,
+            ...(proposal.blockId ? { block_id: proposal.blockId } : {}),
+          }),
+        }));
+        llmConversationRef.current = [
+          ...workingHistory,
+          {
+            role: "assistant",
+            content: cleanProse,
+            tool_calls: normalizedCalls,
+          },
+          ...toolReplies,
+        ];
+      } else {
+        llmConversationRef.current = [
+          ...workingHistory,
+          { role: "assistant", content: rawAccumulatedText },
+        ];
+      }
+
+      if (isUnchanged) {
+        clearEditorDiff();
+        const appended: InNoteChatMessage[] = [...nextUiMessages];
+        if (cleanProse.trim().length > 0) {
+          appended.push({
+            id: createMessageId(),
+            role: "assistant",
+            text: cleanProse,
+            reasoning: accumulatedReasoning || undefined,
+            createdAt: Date.now(),
+          });
+        }
+        appended.push({
+          id: createMessageId(),
+          role: "assistant",
+          text: "AI 未提出实质改动",
+          isNotice: true,
+          createdAt: Date.now(),
+        });
+        messagesRef.current = appended;
+        setMessages(appended);
+        return;
+      }
+
+      activeTargetRef.current = target;
+      diffHunksRef.current = result.hunks;
+      setDiffHunks(result.hunks);
+      setDiffStats({
+        additions: result.additions,
+        deletions: result.deletions,
+      });
+      setDiffScopeLabel(scopeLabel);
+      setDiffSummary(proposal.summary ?? null);
+      setStatusNotice(null);
+      setAiDiffDecorations(liveEd, result.hunks, diffHandlersRef.current);
+    };
+
+    const workingLlmMessages: LlmMessage[] = [...nextLlmMessages];
+
+    type StepOutcome =
+      | {
+          kind: "done";
+          text: string;
+          reasoning: string;
+          toolCalls: LlmToolCall[];
+        }
+      | {
+          kind: "error";
+          message: string;
+          text: string;
+          reasoning: string;
+        }
+      | { kind: "aborted" };
 
     try {
-      await llmStreamChat(
-        {
-          provider_id: activeProvider.id,
-          stream_id: streamId,
-          system: systemPrompt,
-          messages: nextLlmMessages,
-          tools: [PROPOSE_NOTE_EDIT_TOOL],
-        },
-        (event) => {
-          if (runIdRef.current !== currentRunId) {
-            return;
-          }
-          switch (event.type) {
-            case "text_delta": {
-              accumulatedText += event.text;
-              accumulatedTextRef.current = accumulatedText;
-              setStreamingText(accumulatedText);
-              break;
+      for (let step = 0; step <= MAX_IN_NOTE_WEB_STEPS; step += 1) {
+        if (runIdRef.current !== currentRunId || !isMountedRef.current) {
+          return;
+        }
+
+        const streamId = `in-note-ai-${Date.now()}-${++overlayStreamSeq}`;
+        activeStreamIdRef.current = streamId;
+        const stepTools =
+          step < MAX_IN_NOTE_WEB_STEPS
+            ? IN_NOTE_AI_TOOLS
+            : [PROPOSE_NOTE_EDIT_TOOL];
+
+        const stepOutcome = await new Promise<StepOutcome>((resolve) => {
+          let settled = false;
+          let accumulatedText = "";
+          let accumulatedReasoning = "";
+          const toolOrder: string[] = [];
+          const toolMap = new Map<string, LlmToolCall>();
+
+          const resolveStep = (outcome: StepOutcome) => {
+            if (settled) {
+              return;
             }
-            case "reasoning_delta": {
-              accumulatedReasoning += event.text;
-              accumulatedReasoningRef.current = accumulatedReasoning;
-              setStreamingReasoning(accumulatedReasoning);
-              break;
+            settled = true;
+            if (cancelActiveStepRef.current === cancelStep) {
+              cancelActiveStepRef.current = null;
             }
-            case "tool_call_start": {
-              const existing = toolMap.get(event.id);
-              if (!existing) {
-                toolOrder.push(event.id);
-                toolMap.set(event.id, {
-                  id: event.id,
-                  name: event.name,
-                  arguments: "",
-                });
-              } else if (event.name) {
-                existing.name = event.name;
-              }
-              setStreamingHasToolCall(true);
-              break;
-            }
-            case "tool_call_args_delta": {
-              const existing = toolMap.get(event.id);
-              if (existing) {
-                existing.arguments += event.args_delta;
-              } else {
-                toolOrder.push(event.id);
-                toolMap.set(event.id, {
-                  id: event.id,
-                  name: "",
-                  arguments: event.args_delta,
-                });
-              }
-              setStreamingHasToolCall(true);
-              break;
-            }
-            case "tool_call_end": {
-              break;
-            }
-            case "done": {
-              activeStreamIdRef.current = null;
-              isStreamingRef.current = false;
-              accumulatedTextRef.current = "";
-              accumulatedReasoningRef.current = "";
-              setIsStreaming(false);
-              setStreamingHasToolCall(false);
-              setStreamingText("");
-              setStreamingReasoning("");
+            resolve(outcome);
+          };
 
-              const completedToolCalls = toolOrder
-                .map((id) => toolMap.get(id))
-                .filter((tc): tc is LlmToolCall => Boolean(tc));
+          const cancelStep = () => {
+            resolveStep({ kind: "aborted" });
+          };
+          cancelActiveStepRef.current = cancelStep;
 
-              let toolProposal: ProposedNoteEdit | null = null;
-              for (const tc of completedToolCalls) {
-                const candidate = parseProposedEditFromToolCall(tc);
-                if (candidate) {
-                  toolProposal = candidate;
-                }
-              }
-
-              const fallbackParsed = parseFallbackEditDirective(accumulatedText);
-              const proposal = toolProposal ?? fallbackParsed.proposal;
-              const cleanProse = fallbackParsed.cleanText;
-
-              if (proposal) {
-                const liveEd = editorRef.current;
-                if (!liveEd || liveEd.isDestroyed) {
-                  rollbackCurrentTurn();
-                  return;
-                }
-                if (liveEd.state.doc !== streamStartDoc) {
-                  clearEditorDiff();
-                  rollbackCurrentTurn();
-                  setStatusNotice("文档在生成期间发生修改，请重新生成");
-                  return;
-                }
-
-                const { target, scopeLabel } = resolveProposedEditTarget(
-                  liveEd,
-                  trigger,
-                  proposal,
-                );
-                const cleanedReplacement = unwrapOuterMarkdownFence(
-                  proposal.replacementMarkdown,
-                );
-                const result = computeInNoteDiffHunks(
-                  liveEd,
-                  target,
-                  cleanedReplacement,
-                );
-                const isUnchanged =
-                  result.unchanged || result.hunks.length === 0;
-
-                if (toolProposal && completedToolCalls.length > 0) {
-                  const normalizedCalls = completedToolCalls.map((tc, i) => ({
-                    ...tc,
-                    id: tc.id || `propose-edit-${i + 1}`,
-                    name: tc.name || PROPOSE_NOTE_EDIT_TOOL_NAME,
-                  }));
-                  const toolReplies: LlmMessage[] = normalizedCalls.map((tc) => ({
-                    role: "tool",
-                    tool_call_id: tc.id,
-                    name: tc.name,
-                    content: JSON.stringify({
-                      status: isUnchanged ? "unchanged" : "preview_ready",
-                      scope: proposal.scope,
-                      ...(proposal.blockId ? { block_id: proposal.blockId } : {}),
-                    }),
-                  }));
-                  llmConversationRef.current = [
-                    ...nextLlmMessages,
-                    {
-                      role: "assistant",
-                      content: cleanProse,
-                      tool_calls: normalizedCalls,
-                    },
-                    ...toolReplies,
-                  ];
-                } else {
-                  llmConversationRef.current = [
-                    ...nextLlmMessages,
-                    { role: "assistant", content: accumulatedText },
-                  ];
-                }
-
-                if (isUnchanged) {
-                  clearEditorDiff();
-                  const appended: InNoteChatMessage[] = [...nextUiMessages];
-                  if (cleanProse.trim().length > 0) {
-                    appended.push({
-                      id: createMessageId(),
-                      role: "assistant",
-                      text: cleanProse,
-                      reasoning: accumulatedReasoning || undefined,
-                      createdAt: Date.now(),
-                    });
-                  }
-                  appended.push({
-                    id: createMessageId(),
-                    role: "assistant",
-                    text: "AI 未提出实质改动",
-                    isNotice: true,
-                    createdAt: Date.now(),
-                  });
-                  messagesRef.current = appended;
-                  setMessages(appended);
-                  return;
-                }
-
-                activeTargetRef.current = target;
-                diffHunksRef.current = result.hunks;
-                setDiffHunks(result.hunks);
-                setDiffStats({
-                  additions: result.additions,
-                  deletions: result.deletions,
-                });
-                setDiffScopeLabel(scopeLabel);
-                setDiffSummary(proposal.summary ?? null);
-                setStatusNotice(null);
-                setAiDiffDecorations(liveEd, result.hunks, diffHandlersRef.current);
+          void llmStreamChat(
+            {
+              provider_id: activeProvider.id,
+              stream_id: streamId,
+              system: systemPrompt,
+              messages: [...workingLlmMessages],
+              tools: stepTools,
+            },
+            (event) => {
+              if (
+                settled ||
+                runIdRef.current !== currentRunId ||
+                !isMountedRef.current
+              ) {
                 return;
               }
-
-              // Discuss / Clarification / Safe degradation path
-              if (cleanProse.trim().length > 0) {
-                const assistantMsg: InNoteChatMessage = {
-                  id: createMessageId(),
-                  role: "assistant",
-                  text: cleanProse,
-                  reasoning: accumulatedReasoning || undefined,
-                  createdAt: Date.now(),
-                };
-                const updatedUi = [...nextUiMessages, assistantMsg];
-                messagesRef.current = updatedUi;
-                setMessages(updatedUi);
-                llmConversationRef.current = [
-                  ...nextLlmMessages,
-                  { role: "assistant", content: cleanProse },
-                ];
-                onSaveDiscussSession?.({
-                  chatId: chatIdRef.current,
-                  messages: updatedUi,
-                });
-              } else if (completedToolCalls.length > 0) {
-                rollbackCurrentTurn();
-                setStatusNotice("AI 返回的修改格式无效，请重试或补充说明");
-              } else {
-                rollbackCurrentTurn();
-                setStatusNotice("AI 未返回有效内容");
+              switch (event.type) {
+                case "text_delta": {
+                  setActiveToolStatus(null);
+                  accumulatedText += event.text;
+                  accumulatedTextRef.current = accumulatedText;
+                  setStreamingText(accumulatedText);
+                  break;
+                }
+                case "reasoning_delta": {
+                  setActiveToolStatus(null);
+                  accumulatedReasoning += event.text;
+                  accumulatedReasoningRef.current = accumulatedReasoning;
+                  setStreamingReasoning(accumulatedReasoning);
+                  break;
+                }
+                case "tool_call_start": {
+                  const existing = toolMap.get(event.id);
+                  if (!existing) {
+                    toolOrder.push(event.id);
+                    toolMap.set(event.id, {
+                      id: event.id,
+                      name: event.name,
+                      arguments: "",
+                    });
+                  } else if (event.name) {
+                    existing.name = event.name;
+                  }
+                  if (isWebToolName(event.name)) {
+                    setActiveToolStatus(
+                      event.name === WEB_SEARCH_TOOL_NAME
+                        ? "正在准备网络搜索..."
+                        : "正在准备读取网页...",
+                    );
+                  } else {
+                    setActiveToolStatus(null);
+                  }
+                  setStreamingHasToolCall(true);
+                  break;
+                }
+                case "tool_call_args_delta": {
+                  const existing = toolMap.get(event.id);
+                  if (existing) {
+                    existing.arguments += event.args_delta;
+                  } else {
+                    toolOrder.push(event.id);
+                    toolMap.set(event.id, {
+                      id: event.id,
+                      name: "",
+                      arguments: event.args_delta,
+                    });
+                  }
+                  setStreamingHasToolCall(true);
+                  break;
+                }
+                case "tool_call_end": {
+                  break;
+                }
+                case "done": {
+                  activeStreamIdRef.current = null;
+                  const orderedToolCalls = toolOrder
+                    .map((id) => toolMap.get(id))
+                    .filter((tc): tc is LlmToolCall => Boolean(tc));
+                  resolveStep({
+                    kind: "done",
+                    text: accumulatedText,
+                    reasoning: accumulatedReasoning,
+                    toolCalls: orderedToolCalls,
+                  });
+                  break;
+                }
+                case "error": {
+                  activeStreamIdRef.current = null;
+                  resolveStep({
+                    kind: "error",
+                    message: event.message,
+                    text: accumulatedText,
+                    reasoning: accumulatedReasoning,
+                  });
+                  break;
+                }
+                default:
+                  break;
               }
-              break;
-            }
-            case "error": {
+            },
+          )
+            .then((returnedId) => {
+              if (!returnedId) {
+                return;
+              }
+              if (runIdRef.current === currentRunId && !settled) {
+                activeStreamIdRef.current = returnedId;
+              } else if (
+                runIdRef.current !== currentRunId &&
+                returnedId !== streamId
+              ) {
+                void llmAbortStream(returnedId);
+              }
+            })
+            .catch((err) => {
               activeStreamIdRef.current = null;
-              isStreamingRef.current = false;
-              accumulatedTextRef.current = "";
-              accumulatedReasoningRef.current = "";
-              setIsStreaming(false);
-              setStreamingHasToolCall(false);
-              setStreamingText("");
-              setStreamingReasoning("");
+              resolveStep({
+                kind: "error",
+                message: err instanceof Error ? err.message : String(err),
+                text: accumulatedText,
+                reasoning: accumulatedReasoning,
+              });
+            });
+        });
 
-              const { displayText } = stripStreamingEditDirective(accumulatedText);
-              if (displayText.trim().length > 0) {
-                const partialMsg: InNoteChatMessage = {
-                  id: createMessageId(),
-                  role: "assistant",
-                  text: displayText,
-                  reasoning: accumulatedReasoning || undefined,
-                  createdAt: Date.now(),
-                };
-                const updatedUi = [...nextUiMessages, partialMsg];
-                messagesRef.current = updatedUi;
-                setMessages(updatedUi);
-                llmConversationRef.current = [
-                  ...nextLlmMessages,
-                  { role: "assistant", content: displayText },
-                ];
-                onSaveDiscussSession?.({
-                  chatId: chatIdRef.current,
-                  messages: updatedUi,
-                });
-              } else {
-                rollbackCurrentTurn();
-              }
-              setErrorMsg(event.message);
-              break;
-            }
-            default:
-              break;
+        if (
+          stepOutcome.kind === "aborted" ||
+          runIdRef.current !== currentRunId ||
+          !isMountedRef.current
+        ) {
+          return;
+        }
+
+        if (stepOutcome.kind === "error") {
+          finishStreamingState();
+          activeTurnRollbackRef.current = null;
+          const { displayText } = stripStreamingEditDirective(stepOutcome.text);
+          if (displayText.trim().length > 0) {
+            const partialMsg: InNoteChatMessage = {
+              id: createMessageId(),
+              role: "assistant",
+              text: displayText,
+              reasoning: stepOutcome.reasoning || undefined,
+              createdAt: Date.now(),
+            };
+            const updatedUi = [...nextUiMessages, partialMsg];
+            messagesRef.current = updatedUi;
+            setMessages(updatedUi);
+            llmConversationRef.current = [
+              ...workingLlmMessages,
+              { role: "assistant", content: displayText },
+            ];
+            onSaveDiscussSession?.({
+              chatId: chatIdRef.current,
+              messages: updatedUi,
+            });
+          } else {
+            rollbackCurrentTurn();
           }
-        },
-      );
+          setErrorMsg(stepOutcome.message);
+          return;
+        }
+
+        const completedToolCalls = stepOutcome.toolCalls;
+        const accumulatedText = stepOutcome.text;
+        const accumulatedReasoning = stepOutcome.reasoning;
+
+        let toolProposal: ProposedNoteEdit | null = null;
+        for (const tc of completedToolCalls) {
+          const candidate = parseProposedEditFromToolCall(tc);
+          if (candidate) {
+            toolProposal = candidate;
+          }
+        }
+
+        // 1. Direct propose_note_edit tool call -> finish turn with red/green diff
+        if (toolProposal) {
+          finishStreamingState();
+          activeTurnRollbackRef.current = null;
+          const fallbackParsed = parseFallbackEditDirective(accumulatedText);
+          applyDiffFromProposal(
+            toolProposal,
+            workingLlmMessages,
+            toolProposal,
+            completedToolCalls,
+            fallbackParsed.cleanText,
+            accumulatedText,
+            accumulatedReasoning,
+          );
+          return;
+        }
+
+        const hasWebToolCall = completedToolCalls.some((tc) =>
+          isWebToolName(tc.name),
+        );
+
+        // 2. Bounded web tool execution loop (web_search / web_fetch)
+        if (hasWebToolCall && step < MAX_IN_NOTE_WEB_STEPS) {
+          accumulatedTextRef.current = "";
+          accumulatedReasoningRef.current = "";
+          setStreamingText("");
+          setStreamingReasoning("");
+          setStreamingHasToolCall(false);
+
+          const normalizedCalls: LlmToolCall[] = completedToolCalls.map(
+            (tc, idx) => ({
+              ...tc,
+              id: tc.id || `in-note-tool-${step}-${idx + 1}`,
+            }),
+          );
+
+          workingLlmMessages.push({
+            role: "assistant",
+            content: accumulatedText,
+            tool_calls: normalizedCalls,
+          });
+
+          for (const tc of normalizedCalls) {
+            if (runIdRef.current !== currentRunId || !isMountedRef.current) {
+              return;
+            }
+            if (isWebToolName(tc.name)) {
+              const parsedArgs = parseToolArgsObject(tc.arguments);
+              if (!parsedArgs.ok) {
+                workingLlmMessages.push({
+                  role: "tool",
+                  tool_call_id: tc.id,
+                  name: tc.name,
+                  content: JSON.stringify({ error: parsedArgs.error }),
+                  is_error: true,
+                });
+                continue;
+              }
+
+              if (tc.name === WEB_SEARCH_TOOL_NAME) {
+                const query =
+                  typeof parsedArgs.args.query === "string"
+                    ? parsedArgs.args.query.trim()
+                    : "";
+                setActiveToolStatus(
+                  query ? `正在搜索网络：${query}` : "正在搜索网络...",
+                );
+              } else if (tc.name === WEB_FETCH_TOOL_NAME) {
+                const rawUrl =
+                  typeof parsedArgs.args.url === "string"
+                    ? parsedArgs.args.url.trim()
+                    : "";
+                const hostOrUrl = rawUrl ? extractDisplayHost(rawUrl) : "";
+                setActiveToolStatus(
+                  hostOrUrl ? `正在读取网页：${hostOrUrl}` : "正在读取网页...",
+                );
+              }
+
+              const output = await executeWebTool(tc.name, parsedArgs.args);
+              if (runIdRef.current !== currentRunId || !isMountedRef.current) {
+                return;
+              }
+              workingLlmMessages.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                name: tc.name,
+                content: output.content,
+                is_error: output.isError,
+              });
+            } else {
+              workingLlmMessages.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                name: tc.name,
+                content: JSON.stringify({
+                  error: `Unsupported tool: ${tc.name}`,
+                }),
+                is_error: true,
+              });
+            }
+          }
+
+          if (runIdRef.current !== currentRunId || !isMountedRef.current) {
+            return;
+          }
+          llmConversationRef.current = [...workingLlmMessages];
+          setActiveToolStatus("正在整理网络结果...");
+          continue;
+        }
+
+        // 3 & 4. Fallback <mynotion_edit> directive, Discuss reply, or bounded-step fallback
+        finishStreamingState();
+        activeTurnRollbackRef.current = null;
+
+        const fallbackParsed = parseFallbackEditDirective(accumulatedText);
+        const proposal = fallbackParsed.proposal;
+        const cleanProse = fallbackParsed.cleanText;
+
+        if (proposal) {
+          applyDiffFromProposal(
+            proposal,
+            workingLlmMessages,
+            null,
+            completedToolCalls,
+            cleanProse,
+            accumulatedText,
+            accumulatedReasoning,
+          );
+          return;
+        }
+
+        if (cleanProse.trim().length > 0) {
+          const assistantMsg: InNoteChatMessage = {
+            id: createMessageId(),
+            role: "assistant",
+            text: cleanProse,
+            reasoning: accumulatedReasoning || undefined,
+            createdAt: Date.now(),
+          };
+          const updatedUi = [...nextUiMessages, assistantMsg];
+          messagesRef.current = updatedUi;
+          setMessages(updatedUi);
+          llmConversationRef.current = [
+            ...workingLlmMessages,
+            { role: "assistant", content: cleanProse },
+          ];
+          onSaveDiscussSession?.({
+            chatId: chatIdRef.current,
+            messages: updatedUi,
+          });
+        } else if (hasWebToolCall) {
+          rollbackCurrentTurn();
+          setStatusNotice("已完成多轮网络检索，请继续提问以获取最终结果");
+        } else if (completedToolCalls.length > 0) {
+          rollbackCurrentTurn();
+          setStatusNotice("AI 返回的修改格式无效，请重试或补充说明");
+        } else {
+          rollbackCurrentTurn();
+          setStatusNotice("AI 未返回有效内容");
+        }
+        return;
+      }
     } catch (err) {
-      if (runIdRef.current === currentRunId) {
-        activeStreamIdRef.current = null;
-        isStreamingRef.current = false;
-        accumulatedTextRef.current = "";
-        accumulatedReasoningRef.current = "";
-        setIsStreaming(false);
-        setStreamingHasToolCall(false);
-        setStreamingText("");
-        setStreamingReasoning("");
+      if (runIdRef.current === currentRunId && isMountedRef.current) {
+        finishStreamingState();
+        activeTurnRollbackRef.current = null;
         rollbackCurrentTurn();
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
@@ -1057,12 +1389,18 @@ export function InNoteAiOverlay({
     runIdRef.current += 1;
     activeStreamIdRef.current = null;
     isStreamingRef.current = false;
+    const cancelStep = cancelActiveStepRef.current;
+    cancelActiveStepRef.current = null;
+    cancelStep?.();
+    const rollbackFn = activeTurnRollbackRef.current;
+    activeTurnRollbackRef.current = null;
     const rawText = accumulatedTextRef.current;
     const rawReasoning = accumulatedReasoningRef.current;
     accumulatedTextRef.current = "";
     accumulatedReasoningRef.current = "";
     setIsStreaming(false);
     setStreamingHasToolCall(false);
+    setActiveToolStatus(null);
     if (sid) {
       void llmAbortStream(sid);
     }
@@ -1087,6 +1425,8 @@ export function InNoteAiOverlay({
         chatId: chatIdRef.current,
         messages: updatedUi,
       });
+    } else if (rollbackFn) {
+      rollbackFn();
     } else if (llmConversationRef.current.at(-1)?.role === "user") {
       llmConversationRef.current = llmConversationRef.current.slice(0, -1);
       if (messagesRef.current.at(-1)?.role === "user") {
@@ -1101,7 +1441,11 @@ export function InNoteAiOverlay({
 
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (isStreamingRef.current || isAcceptingRef.current) {
+    if (
+      isComposingRef.current ||
+      isStreamingRef.current ||
+      isAcceptingRef.current
+    ) {
       return;
     }
     const text = promptInput.trim();
@@ -1333,7 +1677,12 @@ export function InNoteAiOverlay({
             onCompositionEnd={() => {
               isComposingRef.current = false;
             }}
-            onChange={(e) => setPromptInput(e.target.value)}
+            onChange={(e) => {
+              if (isStreamingRef.current || isAcceptingRef.current) {
+                return;
+              }
+              setPromptInput(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (
                 isComposingRef.current ||
@@ -1342,9 +1691,19 @@ export function InNoteAiOverlay({
               ) {
                 return;
               }
+              if (isStreamingRef.current || isAcceptingRef.current) {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                }
+                return;
+              }
+              if (e.key === "Enter") {
+                e.preventDefault();
+                handleSubmit();
+              }
             }}
-            disabled={isStreaming || isAccepting}
-            className="min-w-0 flex-1 bg-transparent py-0.5 text-[13px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:outline-none disabled:opacity-60"
+            readOnly={isStreaming || isAccepting}
+            className="min-w-0 flex-1 bg-transparent py-0.5 text-[13px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:outline-none read-only:opacity-60"
           />
           {hasSelection && (
             <span className="shrink-0 rounded-full bg-[var(--mn-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--mn-accent)]">
@@ -1506,14 +1865,26 @@ export function InNoteAiOverlay({
 
           {isStreaming && (
             <div className="rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] px-3 py-2 shadow-[var(--mn-shadow-sm)]">
-              <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-[var(--mn-accent)]">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                <span>
-                  {streamingHasToolCall || streamingDisplay.hasEditTag
-                    ? "正在生成修改预览..."
-                    : "正在思考..."}
-                </span>
-              </div>
+              {activeToolStatus ? (
+                <div
+                  role="status"
+                  data-testid="in-note-web-tool-status"
+                  className="mb-1 inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--mn-accent)]/25 bg-[var(--mn-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--mn-accent)]"
+                >
+                  <Globe className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />
+                  <span className="truncate">{activeToolStatus}</span>
+                </div>
+              ) : (
+                <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-[var(--mn-accent)]">
+                  <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
+                  <span>
+                    {streamingHasToolCall || streamingDisplay.hasEditTag
+                      ? "正在生成修改预览..."
+                      : "正在思考..."}
+                  </span>
+                </div>
+              )}
               {streamingReasoning && !streamingDisplay.displayText && (
                 <div className="mb-1 text-[11px] italic text-[var(--mn-muted)]">
                   正在梳理段落...

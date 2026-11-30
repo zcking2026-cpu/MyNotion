@@ -7,6 +7,7 @@ import type {
   LlmToolDefinition,
 } from "../tauri";
 import { ALWAYS_CONFIRM_TOOL_NAMES } from "./appTools";
+import { formatCurrentDateContext } from "./webTools";
 import type {
   AgentChatMessage,
   ApprovalPolicy,
@@ -21,19 +22,31 @@ import type {
 export const MAX_AGENT_TOOL_STEPS = 15;
 
 export const DEFAULT_AGENT_SYSTEM_PROMPT = `You are MyNotion's AI Workspace Assistant.
-You have unified access to the user's entire local Vault and application workspace via:
+You have unified access to the user's entire local Vault, application workspace, and the public web via:
 - 11 Vault tools: read/search/extract notes and tasks (auto-executed), create/edit/move/rename/frontmatter-update/create folders (previewed with user approval), and delete_note (moves to OS Trash and always requires explicit per-call confirmation).
 - 7 App Control tools: inspect live workspace state (app_get_workspace_state), open notes or Table/Kanban folder views (app_open_note, app_open_folder_view), star/unstar favorites (app_toggle_favorite), adjust UI preferences (app_set_ui_preferences), open modals (app_open_modal), and navigate history (app_navigate).
+- 2 Web Access tools: search the public web (web_search) and fetch readable text from public http(s) URLs (web_fetch) — both read-only and auto-executed.
 - Any connected MCP server tools.
 
 Guidelines:
 - Inspect workspace state and search or read relevant notes before proposing edits so changes are grounded in exact content.
+- When asked for real-time news, live facts, current events, up-to-date documentation, or external web pages, use web_search (and web_fetch to read full page details when needed) and cite source URLs clearly.
 - Cite referenced notes with clickable wikilinks such as [[folder/note.md]] or [[note.md]].
 - When organizing notes, plan logically (for example, call create_folder before move_or_rename_note and update frontmatter consistently).
 - Keep edits minimal, accurate, and faithful to the user's Markdown formatting and YAML frontmatter.
 - Explain clearly why a note should be deleted before invoking delete_note; never assume deletion will be auto-approved.
 - Note that navigation and modal actions (app_open_note, app_open_folder_view, app_open_modal, app_navigate) validate immediately and open once the turn completes so tool previews remain visible.
 - If a tool call is rejected or disabled, acknowledge the constraint and continue helpfully without retrying the rejected action unless asked.`;
+
+export function buildAgentSystemPrompt(
+  basePrompt: string = DEFAULT_AGENT_SYSTEM_PROMPT,
+  now: Date = new Date(),
+): string {
+  if (/Current local date:/i.test(basePrompt)) {
+    return basePrompt;
+  }
+  return `Current local date: ${formatCurrentDateContext(now)}\n\n${basePrompt}`;
+}
 
 export type ApprovalDecision =
   | { action: "approve" }
@@ -740,7 +753,7 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
   const {
     sessionId,
     providerId,
-    systemPrompt = DEFAULT_AGENT_SYSTEM_PROMPT,
+    systemPrompt,
     history,
     signal,
     maxToolSteps = MAX_AGENT_TOOL_STEPS,
@@ -757,6 +770,11 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
     syncAfterMutation,
     deps,
   } = params;
+
+  const effectiveSystemPrompt =
+    systemPrompt !== undefined
+      ? systemPrompt
+      : buildAgentSystemPrompt(DEFAULT_AGENT_SYSTEM_PROMPT);
 
   const listVaultToolsFn =
     deps?.listVaultToolDefinitions ?? tauriApi.listVaultToolDefinitions;
@@ -830,7 +848,7 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
         request: {
           provider_id: providerId,
           stream_id: nextId("agent-stream"),
-          system: systemPrompt,
+          system: effectiveSystemPrompt,
           messages: [...workingHistory],
           tools: combinedLlmTools,
         },
@@ -1040,7 +1058,7 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
           vaultDef?.default_policy ?? extDef?.default_policy ?? "ask";
         let policy: ApprovalPolicy = fallbackPolicy;
         if (
-          extDef?.source === "app" &&
+          (extDef?.source === "app" || extDef?.source === "web") &&
           extDef.default_policy === "always_allow"
         ) {
           try {

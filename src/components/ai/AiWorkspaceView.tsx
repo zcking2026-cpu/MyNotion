@@ -745,6 +745,46 @@ export function AiWorkspaceView({
     messagesEndRef.current?.scrollIntoView?.({ behavior: "smooth" });
   }, [currentMessages.length, agentStatus]);
 
+  const isBusy = agentStatus !== "idle";
+
+  const prevIsBusyRef = useRef(false);
+  useEffect(() => {
+    const wasBusy = prevIsBusyRef.current;
+    prevIsBusyRef.current = isBusy;
+    if (!wasBusy || isBusy) {
+      return;
+    }
+    if (pendingApproval || historyOpen || Boolean(pendingPromptState)) {
+      return;
+    }
+    const restoreFocus = () => {
+      const el = textareaRef.current;
+      if (!el) {
+        return;
+      }
+      const active =
+        typeof document !== "undefined" ? document.activeElement : null;
+      if (active === null || active === document.body) {
+        el.focus();
+      }
+    };
+    restoreFocus();
+    const rafId =
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(restoreFocus)
+        : null;
+    return () => {
+      if (
+        rafId !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [historyOpen, isBusy, pendingApproval, pendingPromptState]);
+
   const atTrigger = useMemo(
     () => detectTriggerQuery(draft, cursorPos, "@"),
     [cursorPos, draft],
@@ -757,7 +797,7 @@ export function AiWorkspaceView({
     ? `${slashTrigger.start}:${slashTrigger.query}`
     : null;
 
-  const contextPickerOpen = manualContextOpen || atTrigger !== null;
+  const contextPickerOpen = !isBusy && (manualContextOpen || atTrigger !== null);
   const contextQuery = atTrigger?.query ?? "";
   const contextItems = useMemo(
     () =>
@@ -771,6 +811,7 @@ export function AiWorkspaceView({
   );
 
   const promptPickerOpen =
+    !isBusy &&
     !contextPickerOpen &&
     !pendingPromptState &&
     slashTrigger !== null &&
@@ -994,7 +1035,6 @@ export function AiWorkspaceView({
     await dispatchPrompt(clean);
   };
 
-  const isBusy = agentStatus !== "idle";
   const effectiveProviderId =
     activeProviderId ??
     providers.find((p) => p.is_default)?.id ??
@@ -1581,7 +1621,7 @@ export function AiWorkspaceView({
                 ref={textareaRef}
                 rows={2}
                 value={draft}
-                disabled={isBusy}
+                readOnly={isBusy}
                 aria-label="Ask AI agent"
                 placeholder="Ask AI to search, organize, edit notes, or control workspace... (@ context, / prompts)"
                 onCompositionStart={() => {
@@ -1595,6 +1635,9 @@ export function AiWorkspaceView({
                   );
                 }}
                 onChange={(e) => {
+                  if (isBusy) {
+                    return;
+                  }
                   setDraft(e.target.value);
                   setCursorPos(
                     e.target.selectionStart ?? e.target.value.length,
@@ -1614,6 +1657,13 @@ export function AiWorkspaceView({
                     e.nativeEvent.isComposing ||
                     e.keyCode === 229
                   ) {
+                    return;
+                  }
+
+                  if (isBusy) {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                    }
                     return;
                   }
 
@@ -1687,7 +1737,7 @@ export function AiWorkspaceView({
                     void handleSend();
                   }
                 }}
-                className="max-h-[180px] w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:outline-none disabled:opacity-60"
+                className="max-h-[180px] w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:outline-none read-only:opacity-60"
               />
 
               {/* Clean Bottom Bar INSIDE Composer Housing */}
