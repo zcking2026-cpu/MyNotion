@@ -67,6 +67,38 @@ describe("SettingsModal & GeneralSettings", () => {
     expect(btn100.getAttribute("aria-pressed")).toBe("true");
   });
 
+  it("test_version_retention_limit_displays_non_standard_persisted_value", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockImplementation(async (key) =>
+      key === "versions.max_per_note" ? "25" : null,
+    );
+    const setLimitSpy = vi
+      .spyOn(tauriApi, "setVersionRetentionLimit")
+      .mockImplementation(async (n) => n);
+
+    await act(async () => {
+      await useEditorStore.getState().hydrateUiSettings();
+    });
+    expect(useEditorStore.getState().versionRetentionLimit).toBe(25);
+
+    render(<SettingsModal open={true} initialTab="general" onClose={vi.fn()} />);
+
+    expect(screen.getByText("Custom (25)")).toBeTruthy();
+    for (const preset of ["10", "30", "50", "100"]) {
+      expect(
+        screen.getByRole("button", { name: preset }).getAttribute("aria-pressed"),
+      ).toBe("false");
+    }
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "50" }));
+    });
+    expect(setLimitSpy).toHaveBeenCalledWith(50);
+    expect(screen.queryByText("Custom (25)")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "50" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+  });
+
   it("test_navigation_tabs_switch_persists_setting_and_collapses_tabs_safely", async () => {
     vi.spyOn(tauriApi, "openVault").mockResolvedValue({
       root_path: "D:/vault",

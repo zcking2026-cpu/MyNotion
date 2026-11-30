@@ -77,9 +77,11 @@ export function ExportModal({
   const isOpenRef = useRef(open);
   const activePathRef = useRef(noteRelPath);
   const exportSeqRef = useRef(0);
+  const isExportingRef = useRef(false);
 
   isOpenRef.current = open;
   activePathRef.current = noteRelPath;
+  isExportingRef.current = isExporting;
 
   useEffect(() => {
     exportSeqRef.current += 1;
@@ -96,7 +98,9 @@ export function ExportModal({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        if (!isExportingRef.current) {
+          onClose();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -205,7 +209,7 @@ export function ExportModal({
       aria-modal="true"
       aria-label="Export Note"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
+        if (e.target === e.currentTarget && !isExporting) {
           onClose();
         }
       }}
@@ -232,8 +236,13 @@ export function ExportModal({
           <button
             type="button"
             aria-label="Close Export Note"
-            onClick={onClose}
-            className="rounded-lg p-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            disabled={isExporting}
+            onClick={() => {
+              if (!isExporting) {
+                onClose();
+              }
+            }}
+            className="rounded-lg p-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:pointer-events-none disabled:opacity-40"
           >
             <X className="h-4 w-4" strokeWidth={1.6} />
           </button>
@@ -379,8 +388,13 @@ export function ExportModal({
             <>
               <button
                 type="button"
-                onClick={onClose}
-                className="rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                disabled={isExporting}
+                onClick={() => {
+                  if (!isExporting) {
+                    onClose();
+                  }
+                }}
+                className="rounded-lg border border-[var(--mn-border)] px-3 py-1.5 text-xs font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:pointer-events-none disabled:opacity-45"
               >
                 Cancel
               </button>

@@ -922,7 +922,7 @@ export function WorkspaceLayout({
       <VersionHistoryModal
         open={historyTarget !== null}
         noteRelPath={liveHistoryTab?.relPath ?? historyTarget?.noteRelPath ?? null}
-        tabId={liveHistoryTab?.id ?? historyTarget?.tabId ?? null}
+        tabId={liveHistoryTab?.id ?? null}
         currentContent={liveHistoryTab?.content ?? null}
         onClose={() => setHistoryTarget(null)}
       />
@@ -930,7 +930,7 @@ export function WorkspaceLayout({
         open={exportTarget !== null}
         noteRelPath={liveExportTab?.relPath ?? exportTarget?.noteRelPath ?? null}
         noteTitle={liveExportTab?.title ?? exportTarget?.noteTitle ?? null}
-        tabId={liveExportTab?.id ?? exportTarget?.tabId ?? null}
+        tabId={liveExportTab?.id ?? null}
         onClose={() => setExportTarget(null)}
       />
     </div>

@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  AlertTriangle,
   BookmarkPlus,
   Clock,
   FileDiff,
@@ -143,20 +144,26 @@ export function VersionHistoryModal({
     "snapshot" | "restore" | "delete" | null
   >(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [warningMsg, setWarningMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
   const isOpenRef = useRef(open);
   const activePathRef = useRef(noteRelPath);
+  const tabIdRef = useRef<string | null>(tabId);
   const listSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const mutationSeqRef = useRef(0);
   const selectedIdRef = useRef<number | null>(null);
   const versionsRef = useRef<NoteVersionSummary[]>([]);
   const currentContentRef = useRef<string | null>(currentContent);
+  const isBusyRef = useRef(false);
 
   isOpenRef.current = open;
   activePathRef.current = noteRelPath;
+  tabIdRef.current = tabId;
   versionsRef.current = versions;
   currentContentRef.current = currentContent;
+  isBusyRef.current = mutatingAction !== null;
 
   const isStaleSession = useCallback(
     (targetPath: string, seqRef: { current: number }, expectedSeq: number) =>
@@ -166,12 +173,21 @@ export function VersionHistoryModal({
     [],
   );
 
+  const isStaleMutation = useCallback(
+    (targetPath: string, expectedMutationSeq: number) =>
+      !isOpenRef.current ||
+      activePathRef.current !== targetPath ||
+      mutationSeqRef.current !== expectedMutationSeq,
+    [],
+  );
+
   const loadVersionDetail = useCallback(
     async (versionId: number, targetPath: string) => {
       const reqId = ++detailSeqRef.current;
       selectedIdRef.current = versionId;
       setSelectedId(versionId);
       setDetail(null);
+      setErrorMsg(null);
       setLoadingDetail(true);
       try {
         const fetched = await getNoteVersion(versionId);
@@ -215,11 +231,19 @@ export function VersionHistoryModal({
       const reqId = ++listSeqRef.current;
       setLoadingList(true);
       setErrorMsg(null);
+      if (options?.flushBeforeList) {
+        setWarningMsg(null);
+      }
+
+      let nextIdToLoad: number | null = null;
       try {
         if (options?.flushBeforeList) {
           const state = useVaultStore.getState();
+          const currentTabId = tabIdRef.current;
           const matchingTab =
-            (tabId ? state.openTabs.find((t) => t.id === tabId) : undefined) ??
+            (currentTabId
+              ? state.openTabs.find((t) => t.id === currentTabId)
+              : undefined) ??
             state.openTabs.find(
               (t) =>
                 !t.isVirtual &&
@@ -231,17 +255,24 @@ export function VersionHistoryModal({
             matchingTab.conflict === null &&
             !matchingTab.deletedOnDisk
           ) {
-            await state.flushSave(matchingTab.id);
-          }
-          if (isStaleSession(targetPath, listSeqRef, reqId)) {
-            return;
+            const flushed = await state.flushSave(matchingTab.id);
+            if (isStaleSession(targetPath, listSeqRef, reqId)) {
+              return;
+            }
+            if (!flushed) {
+              setWarningMsg(
+                "Pending edits could not be flushed; snapshots reflect the last saved version.",
+              );
+            }
           }
         }
 
         const shouldReadDisk = currentContentRef.current === null;
         const [items, diskNote] = await Promise.all([
           listNoteVersions(targetPath),
-          shouldReadDisk ? readNoteFile(targetPath) : Promise.resolve(null),
+          shouldReadDisk
+            ? readNoteFile(targetPath).catch(() => null)
+            : Promise.resolve(null),
         ]);
         if (isStaleSession(targetPath, listSeqRef, reqId)) {
           return;
@@ -254,7 +285,7 @@ export function VersionHistoryModal({
         setVersions(items);
 
         const preferred = options?.preferredId;
-        const nextId =
+        nextIdToLoad =
           preferred && items.some((v) => v.id === preferred)
             ? preferred
             : selectedIdRef.current !== null &&
@@ -262,9 +293,7 @@ export function VersionHistoryModal({
               ? selectedIdRef.current
               : (items[0]?.id ?? null);
 
-        if (nextId !== null) {
-          await loadVersionDetail(nextId, targetPath);
-        } else {
+        if (nextIdToLoad === null) {
           selectedIdRef.current = null;
           setSelectedId(null);
           setDetail(null);
@@ -279,13 +308,21 @@ export function VersionHistoryModal({
           setLoadingList(false);
         }
       }
+
+      if (
+        nextIdToLoad !== null &&
+        !isStaleSession(targetPath, listSeqRef, reqId)
+      ) {
+        await loadVersionDetail(nextIdToLoad, targetPath);
+      }
     },
-    [isStaleSession, loadVersionDetail, tabId],
+    [isStaleSession, loadVersionDetail],
   );
 
   useEffect(() => {
     listSeqRef.current += 1;
     detailSeqRef.current += 1;
+    mutationSeqRef.current += 1;
     selectedIdRef.current = null;
     versionsRef.current = [];
     setVersions([]);
@@ -297,6 +334,7 @@ export function VersionHistoryModal({
     setLoadingDetail(false);
     setMutatingAction(null);
     setErrorMsg(null);
+    setWarningMsg(null);
     setNoticeMsg(null);
 
     if (!open || !noteRelPath) {
@@ -307,6 +345,7 @@ export function VersionHistoryModal({
     return () => {
       listSeqRef.current += 1;
       detailSeqRef.current += 1;
+      mutationSeqRef.current += 1;
     };
   }, [loadVersionsList, noteRelPath, open]);
 
@@ -317,7 +356,9 @@ export function VersionHistoryModal({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        if (!isBusyRef.current) {
+          onClose();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -351,13 +392,17 @@ export function VersionHistoryModal({
       return;
     }
     const targetPath = noteRelPath;
+    const mySeq = ++mutationSeqRef.current;
     setMutatingAction("snapshot");
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
       const storeState = useVaultStore.getState();
+      const liveTabId = tabIdRef.current;
       const matchingTab =
-        (tabId ? storeState.openTabs.find((t) => t.id === tabId) : undefined) ??
+        (liveTabId
+          ? storeState.openTabs.find((t) => t.id === liveTabId)
+          : undefined) ??
         storeState.openTabs.find(
           (t) =>
             !t.isVirtual &&
@@ -371,22 +416,23 @@ export function VersionHistoryModal({
       ) {
         await storeState.flushSave(matchingTab.id);
       }
-      if (!isOpenRef.current || activePathRef.current !== targetPath) {
+      if (isStaleMutation(targetPath, mySeq)) {
         return;
       }
 
+      const latestTabId = tabIdRef.current;
       const freshTab = useVaultStore
         .getState()
         .openTabs.find(
           (t) =>
-            (tabId && t.id === tabId) ||
+            (latestTabId && t.id === latestTabId) ||
             (!t.isVirtual && t.relPath.toLowerCase() === targetPath.toLowerCase()),
         );
       const snapshotContent =
-        freshTab?.content ?? currentContent ?? loadedDiskContent ?? null;
+        freshTab?.content ?? currentContentRef.current ?? loadedDiskContent ?? null;
 
       const created = await saveNoteVersion(targetPath, "manual", snapshotContent);
-      if (!isOpenRef.current || activePathRef.current !== targetPath) {
+      if (isStaleMutation(targetPath, mySeq)) {
         return;
       }
       if (created === null) {
@@ -399,11 +445,11 @@ export function VersionHistoryModal({
         preferredId: created?.id ?? null,
       });
     } catch (err) {
-      if (isOpenRef.current && activePathRef.current === targetPath) {
+      if (!isStaleMutation(targetPath, mySeq)) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (isOpenRef.current && activePathRef.current === targetPath) {
+      if (!isStaleMutation(targetPath, mySeq)) {
         setMutatingAction(null);
       }
     }
@@ -414,12 +460,13 @@ export function VersionHistoryModal({
       return;
     }
     const targetPath = noteRelPath;
+    const mySeq = ++mutationSeqRef.current;
     setMutatingAction("delete");
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
       await deleteNoteVersion(summary.id);
-      if (!isOpenRef.current || activePathRef.current !== targetPath) {
+      if (isStaleMutation(targetPath, mySeq)) {
         return;
       }
       const remaining = versionsRef.current.filter(
@@ -439,11 +486,11 @@ export function VersionHistoryModal({
         }
       }
     } catch (err) {
-      if (isOpenRef.current && activePathRef.current === targetPath) {
+      if (!isStaleMutation(targetPath, mySeq)) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (isOpenRef.current && activePathRef.current === targetPath) {
+      if (!isStaleMutation(targetPath, mySeq)) {
         setMutatingAction(null);
       }
     }
@@ -455,33 +502,75 @@ export function VersionHistoryModal({
     }
     const targetPath = noteRelPath;
     const targetId = selectedId;
+    const mySeq = ++mutationSeqRef.current;
     setMutatingAction("restore");
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
-      const restored = await restoreNoteVersion(targetPath, targetId);
       const vaultState = useVaultStore.getState();
+      const liveTabId = tabIdRef.current;
       const targetTab =
-        (tabId ? vaultState.openTabs.find((t) => t.id === tabId) : undefined) ??
+        (liveTabId
+          ? vaultState.openTabs.find((t) => t.id === liveTabId)
+          : undefined) ??
         vaultState.openTabs.find(
           (t) =>
             !t.isVirtual &&
             t.relPath.toLowerCase() === targetPath.toLowerCase(),
         );
-      vaultState.applyRestoredNote(tabId ?? targetPath, restored);
-      if (!targetTab && vaultState.vaultPath) {
-        void vaultState.refreshNotesCatalog().catch(() => {});
+
+      if (targetTab) {
+        if (targetTab.conflict !== null || targetTab.deletedOnDisk) {
+          await saveNoteVersion(targetPath, "pre_restore", targetTab.content);
+          if (isStaleMutation(targetPath, mySeq)) {
+            return;
+          }
+        } else if (targetTab.isDirty) {
+          const flushed = await vaultState.flushSave(targetTab.id);
+          if (isStaleMutation(targetPath, mySeq)) {
+            return;
+          }
+          if (!flushed) {
+            setErrorMsg(
+              "Unable to save pending edits before restoring. Resolve any save errors first.",
+            );
+            return;
+          }
+        }
+      }
+
+      const restored = await restoreNoteVersion(targetPath, targetId);
+      const postRestoreState = useVaultStore.getState();
+      const latestTabId = tabIdRef.current;
+      const postTab =
+        (latestTabId
+          ? postRestoreState.openTabs.find((t) => t.id === latestTabId)
+          : undefined) ??
+        postRestoreState.openTabs.find(
+          (t) =>
+            !t.isVirtual &&
+            t.relPath.toLowerCase() === targetPath.toLowerCase(),
+        );
+      if (postTab) {
+        postRestoreState.applyRestoredNote(postTab.id, restored);
+      } else {
+        postRestoreState.applyRestoredNote(targetPath, restored);
+        if (postRestoreState.vaultPath) {
+          void postRestoreState.refreshNotesCatalog().catch(() => {});
+        }
+      }
+
+      if (isStaleMutation(targetPath, mySeq)) {
+        return;
       }
       useEditorStore.getState().showToast("Restored version snapshot.", "info");
-      if (isOpenRef.current && activePathRef.current === targetPath) {
-        onClose();
-      }
+      onClose();
     } catch (err) {
-      if (isOpenRef.current && activePathRef.current === targetPath) {
+      if (!isStaleMutation(targetPath, mySeq)) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (isOpenRef.current && activePathRef.current === targetPath) {
+      if (!isStaleMutation(targetPath, mySeq)) {
         setMutatingAction(null);
       }
     }
@@ -504,7 +593,7 @@ export function VersionHistoryModal({
       aria-modal="true"
       aria-label="Version History"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
+        if (e.target === e.currentTarget && !isBusy) {
           onClose();
         }
       }}
@@ -546,15 +635,20 @@ export function VersionHistoryModal({
             <button
               type="button"
               aria-label="Close Version History"
-              onClick={onClose}
-              className="rounded-lg p-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              disabled={isBusy}
+              onClick={() => {
+                if (!isBusy) {
+                  onClose();
+                }
+              }}
+              className="rounded-lg p-1 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:pointer-events-none disabled:opacity-40"
             >
               <X className="h-4 w-4" strokeWidth={1.6} />
             </button>
           </div>
         </div>
 
-        {/* Error / Notice Strip */}
+        {/* Error / Warning / Notice Strip */}
         {errorMsg && (
           <div
             role="alert"
@@ -564,7 +658,16 @@ export function VersionHistoryModal({
             <span className="min-w-0 flex-1">{errorMsg}</span>
           </div>
         )}
-        {noticeMsg && !errorMsg && (
+        {warningMsg && !errorMsg && (
+          <div
+            role="status"
+            className="flex items-center gap-2 border-b border-amber-500/25 bg-amber-500/10 px-5 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.7} />
+            <span className="min-w-0 flex-1">{warningMsg}</span>
+          </div>
+        )}
+        {noticeMsg && !errorMsg && !warningMsg && (
           <div
             role="status"
             className="border-b border-[var(--mn-border)] bg-[var(--mn-elevated)] px-5 py-2 text-xs text-[var(--mn-text-secondary)]"
@@ -613,10 +716,11 @@ export function VersionHistoryModal({
                         <button
                           type="button"
                           aria-pressed={isSelected}
+                          disabled={isBusy}
                           onClick={() =>
                             void loadVersionDetail(item.id, noteRelPath)
                           }
-                          className="min-w-0 flex-1 px-2.5 py-2 pr-7 text-left"
+                          className="min-w-0 flex-1 px-2.5 py-2 pr-7 text-left disabled:pointer-events-none disabled:opacity-60"
                         >
                           <div className="flex items-center justify-between gap-1.5">
                             <span

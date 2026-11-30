@@ -10,6 +10,8 @@ import { Sidebar } from "../Sidebar";
 import { VersionHistoryModal } from "../VersionHistoryModal";
 import { WorkspaceLayout } from "../WorkspaceLayout";
 
+const ORIGINAL_FLUSH_SAVE = useVaultStore.getState().flushSave;
+
 function makeTab(overrides: Partial<OpenNoteTab> = {}): OpenNoteTab {
   return {
     id: "tab-1",
@@ -40,6 +42,7 @@ describe("VersionHistoryModal, ExportModal, Sidebar & WorkspaceLayout integratio
     useAiStore.getState().resetStore();
     useMcpStore.getState().resetStore();
     useVaultStore.getState().resetStore?.();
+    useVaultStore.setState({ flushSave: ORIGINAL_FLUSH_SAVE });
     useEditorStore.setState({
       theme: "light",
       tabsEnabled: false,
@@ -709,5 +712,449 @@ describe("VersionHistoryModal, ExportModal, Sidebar & WorkspaceLayout integratio
       screen.getByRole("dialog", { name: "Version History" }),
     ).toBeTruthy();
     expect(listVersionsSpy).toHaveBeenCalledWith("Alpha.md");
+  });
+
+  it("test_restore_flushes_dirty_tab_aborts_on_flush_failure_and_snapshots_conflicted_or_deleted_tabs", async () => {
+    const v1: tauriApi.NoteVersionSummary = {
+      id: 301,
+      rel_path: "notes/dirty.md",
+      content_hash: "h-301",
+      byte_len: 32,
+      reason: "manual",
+      created_at: 1_700_000_100_000,
+      preview: "Old clean",
+    };
+
+    vi.spyOn(tauriApi, "listNoteVersions").mockResolvedValue([v1]);
+    vi.spyOn(tauriApi, "getNoteVersion").mockResolvedValue({
+      summary: v1,
+      content: "---\ntitle: Dirty\n---\n\nRestored content\n",
+    });
+
+    // 1. Open modal when tab is dirty & flushSave fails on open -> shows non-blocking warning while still loading versions
+    const dirtyTab = makeTab({
+      id: "tab-dirty-restore",
+      relPath: "notes/dirty.md",
+      title: "Dirty",
+      content: "---\ntitle: Dirty\n---\n\nUnsaved buffer edit\n",
+      isDirty: true,
+    });
+    const callOrder: string[] = [];
+    const flushSpy = vi
+      .fn()
+      .mockResolvedValueOnce(false) // initial modal-open flush fails
+      .mockResolvedValueOnce(false) // restore flush fails -> abort
+      .mockImplementationOnce(async () => {
+        callOrder.push("flushSave");
+        return true;
+      });
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      openTabs: [dirtyTab],
+      activeTabId: dirtyTab.id,
+      flushSave: flushSpy,
+    });
+
+    const restoreSpy = vi
+      .spyOn(tauriApi, "restoreNoteVersion")
+      .mockImplementation(async () => {
+        callOrder.push("restoreNoteVersion");
+        return {
+          rel_path: "notes/dirty.md",
+          content: "---\ntitle: Dirty\n---\n\nRestored content\n",
+          hash: "h-restored",
+          mtime_ms: 9000,
+        };
+      });
+
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <VersionHistoryModal
+        open={true}
+        noteRelPath={dirtyTab.relPath}
+        tabId={dirtyTab.id}
+        currentContent={dirtyTab.content}
+        onClose={onClose}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Old clean")).toBeTruthy();
+      expect(screen.getByRole("status").textContent).toContain(
+        "could not be flushed",
+      );
+    });
+
+    // Click Restore Version while flushSave fails -> aborts restore and displays error
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Restore Version/i }));
+    });
+    expect(restoreSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toContain("save pending edits");
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Retry Restore Version when flushSave succeeds -> flushSave runs BEFORE restoreNoteVersion
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Restore Version/i }));
+    });
+    expect(callOrder).toEqual(["flushSave", "restoreNoteVersion"]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 2. Conflicted tab -> saveNoteVersion("pre_restore", content) runs BEFORE restoreNoteVersion
+    callOrder.length = 0;
+    restoreSpy.mockClear();
+    onClose.mockClear();
+
+    const conflictedTab = makeTab({
+      id: "tab-conflict-restore",
+      relPath: "notes/dirty.md",
+      content: "---\ntitle: Dirty\n---\n\nConflicted local draft\n",
+      isDirty: true,
+      conflict: {
+        diskContent: "External disk edit",
+        diskHash: "h-ext",
+        diskMtimeMs: 2000,
+        detectedAt: 2000,
+      },
+    });
+    useVaultStore.setState({
+      openTabs: [conflictedTab],
+      activeTabId: conflictedTab.id,
+    });
+    const savePreRestoreSpy = vi
+      .spyOn(tauriApi, "saveNoteVersion")
+      .mockImplementation(async () => {
+        callOrder.push("saveNoteVersion:pre_restore");
+        return v1;
+      });
+
+    rerender(
+      <VersionHistoryModal
+        open={false}
+        noteRelPath={conflictedTab.relPath}
+        tabId={conflictedTab.id}
+        currentContent={conflictedTab.content}
+        onClose={onClose}
+      />,
+    );
+    rerender(
+      <VersionHistoryModal
+        open={true}
+        noteRelPath={conflictedTab.relPath}
+        tabId={conflictedTab.id}
+        currentContent={conflictedTab.content}
+        onClose={onClose}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Old clean")).toBeTruthy();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Restore Version/i }));
+    });
+    expect(savePreRestoreSpy).toHaveBeenCalledWith(
+      "notes/dirty.md",
+      "pre_restore",
+      conflictedTab.content,
+    );
+    expect(callOrder).toEqual(["saveNoteVersion:pre_restore", "restoreNoteVersion"]);
+
+    // 3. Deleted-on-disk tab -> also preserves buffer via pre_restore and works when readNoteFile fails
+    callOrder.length = 0;
+    const deletedTab = makeTab({
+      id: "tab-deleted-restore",
+      relPath: "notes/dirty.md",
+      content: "---\ntitle: Dirty\n---\n\nPreserved deleted draft\n",
+      isDirty: true,
+      deletedOnDisk: true,
+    });
+    useVaultStore.setState({
+      openTabs: [deletedTab],
+      activeTabId: deletedTab.id,
+    });
+    vi.spyOn(tauriApi, "readNoteFile").mockRejectedValue(
+      new Error("ENOENT: missing on disk"),
+    );
+
+    rerender(
+      <VersionHistoryModal
+        open={false}
+        noteRelPath={deletedTab.relPath}
+        tabId={deletedTab.id}
+        currentContent={null}
+        onClose={onClose}
+      />,
+    );
+    rerender(
+      <VersionHistoryModal
+        open={true}
+        noteRelPath={deletedTab.relPath}
+        tabId={deletedTab.id}
+        currentContent={null}
+        onClose={onClose}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Old clean")).toBeTruthy();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Restore Version/i }));
+    });
+    expect(savePreRestoreSpy).toHaveBeenCalledWith(
+      "notes/dirty.md",
+      "pre_restore",
+      deletedTab.content,
+    );
+    expect(callOrder).toEqual(["saveNoteVersion:pre_restore", "restoreNoteVersion"]);
+  });
+
+  it("test_busy_state_suppresses_close_and_timeline_and_handles_background_export_and_closed_tab_fallback", async () => {
+    // 1. VersionHistoryModal busy-state Escape/backdrop/X/timeline guards + stale mutationSeqRef
+    const v2: tauriApi.NoteVersionSummary = {
+      id: 402,
+      rel_path: "notes/busy.md",
+      content_hash: "h-402",
+      byte_len: 30,
+      reason: "manual",
+      created_at: 1_700_000_200_000,
+      preview: "V2 snapshot",
+    };
+    const v1: tauriApi.NoteVersionSummary = {
+      id: 401,
+      rel_path: "notes/busy.md",
+      content_hash: "h-401",
+      byte_len: 20,
+      reason: "checkpoint",
+      created_at: 1_700_000_100_000,
+      preview: "V1 snapshot",
+    };
+
+    vi.spyOn(tauriApi, "listNoteVersions").mockResolvedValue([v2, v1]);
+    vi.spyOn(tauriApi, "getNoteVersion").mockResolvedValue({
+      summary: v2,
+      content: "---\ntitle: Busy\n---\n\nSnap\n",
+    });
+
+    let resolveRestore!: (val: tauriApi.NoteFileContent) => void;
+    vi.spyOn(tauriApi, "restoreNoteVersion").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRestore = resolve;
+        }),
+    );
+
+    const onCloseVh = vi.fn();
+    const { rerender, unmount } = render(
+      <VersionHistoryModal
+        open={true}
+        noteRelPath="notes/busy.md"
+        tabId={null}
+        currentContent="---\ntitle: Busy\n---\n\nCurrent\n"
+        onClose={onCloseVh}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("V2 snapshot")).toBeTruthy();
+      expect(screen.getByText("V1 snapshot")).toBeTruthy();
+    });
+
+    // Trigger restore (now busy)
+    fireEvent.click(screen.getByRole("button", { name: /Restore Version/i }));
+
+    const vhDialog = screen.getByRole("dialog", { name: "Version History" });
+    const closeVhBtn = screen.getByRole("button", {
+      name: "Close Version History",
+    }) as HTMLButtonElement;
+    const v1RowBtn = screen.getByText("V1 snapshot").closest("button") as HTMLButtonElement;
+
+    expect(closeVhBtn.disabled).toBe(true);
+    expect(v1RowBtn.disabled).toBe(true);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.mouseDown(vhDialog);
+    fireEvent.click(closeVhBtn);
+    expect(onCloseVh).not.toHaveBeenCalled();
+
+    // Close & reopen modal for same note while prior restore was still pending -> stale restore must NOT close new modal
+    rerender(
+      <VersionHistoryModal
+        open={false}
+        noteRelPath="notes/busy.md"
+        tabId={null}
+        currentContent="---\ntitle: Busy\n---\n\nCurrent\n"
+        onClose={onCloseVh}
+      />,
+    );
+    rerender(
+      <VersionHistoryModal
+        open={true}
+        noteRelPath="notes/busy.md"
+        tabId={null}
+        currentContent="---\ntitle: Busy\n---\n\nCurrent\n"
+        onClose={onCloseVh}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("V2 snapshot")).toBeTruthy();
+    });
+
+    await act(async () => {
+      resolveRestore({
+        rel_path: "notes/busy.md",
+        content: "---\ntitle: Busy\n---\n\nSnap\n",
+        hash: "h-snap",
+        mtime_ms: 4000,
+      });
+      await Promise.resolve();
+    });
+    expect(onCloseVh).not.toHaveBeenCalled();
+    unmount();
+
+    // 2. ExportModal busy-state Escape/backdrop/X/Cancel suppression
+    useVaultStore.setState({ vaultPath: "D:/vault", openTabs: [] });
+    vi.spyOn(tauriApi, "pickExportZipPath").mockResolvedValue("D:/out.zip");
+    let resolveExport!: (val: tauriApi.ExportReceipt) => void;
+    vi.spyOn(tauriApi, "exportNoteBundle").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveExport = resolve;
+        }),
+    );
+
+    const onCloseExport = vi.fn();
+    const exportRender = render(
+      <ExportModal
+        open={true}
+        noteRelPath="notes/busy.md"
+        noteTitle="Busy"
+        tabId={null}
+        onClose={onCloseExport}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Export$/i }));
+      await Promise.resolve();
+    });
+
+    const expDialog = screen.getByRole("dialog", { name: "Export Note" });
+    const closeExpBtn = screen.getByRole("button", {
+      name: "Close Export Note",
+    }) as HTMLButtonElement;
+    const cancelExpBtn = screen.getByRole("button", {
+      name: "Cancel",
+    }) as HTMLButtonElement;
+
+    expect(closeExpBtn.disabled).toBe(true);
+    expect(cancelExpBtn.disabled).toBe(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.mouseDown(expDialog);
+    fireEvent.click(closeExpBtn);
+    fireEvent.click(cancelExpBtn);
+    expect(onCloseExport).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveExport({
+        dest_path: "D:/out.zip",
+        format: "markdown_zip",
+        included_assets: [],
+        missing_assets: [],
+        total_bytes: 128,
+      });
+    });
+    exportRender.unmount();
+
+    // 3. Exporting a dirty background tab via Sidebar ··· & closing it while ExportModal stays open
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      { rel_path: "Alpha.md", name: "Alpha.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "Beta.md", name: "Beta.md", is_dir: false, mtime_ms: 1000, children: [] },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    const writeSpy = vi.spyOn(tauriApi, "writeNoteFile").mockResolvedValue({
+      rel_path: "Beta.md",
+      hash: "h-beta-saved",
+      mtime_ms: 5000,
+    });
+    vi.spyOn(tauriApi, "pickExportZipPath").mockResolvedValue("D:/exports/beta.zip");
+    const bundleSpy = vi
+      .spyOn(tauriApi, "exportNoteBundle")
+      .mockImplementation(async (_relPath, format, destPath) => ({
+        dest_path: destPath,
+        format,
+        included_assets: [],
+        missing_assets: [],
+        total_bytes: 256,
+      }));
+
+    const alphaTab = makeTab({ id: "tab-alpha", relPath: "Alpha.md", title: "Alpha" });
+    const betaDirtyTab = makeTab({
+      id: "tab-beta-bg",
+      relPath: "Beta.md",
+      title: "Beta",
+      content: "---\ntitle: Beta\n---\n\nBackground dirty edit\n",
+      savedContent: "---\ntitle: Beta\n---\n\nOriginal Beta\n",
+      isDirty: true,
+    });
+    useEditorStore.setState({ tabsEnabled: true, sidebarOpen: true });
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      vaultHash: "vh-bg",
+      tree: [
+        { rel_path: "Alpha.md", name: "Alpha.md", is_dir: false, mtime_ms: 1000, children: [] },
+        { rel_path: "Beta.md", name: "Beta.md", is_dir: false, mtime_ms: 1000, children: [] },
+      ],
+      notesCatalog: [
+        { relPath: "Alpha.md", title: "Alpha", icon: null, fileStem: "Alpha" },
+        { relPath: "Beta.md", title: "Beta", icon: null, fileStem: "Beta" },
+      ],
+      openTabs: [alphaTab, betaDirtyTab],
+      activeTabId: alphaTab.id,
+    });
+
+    render(<WorkspaceLayout />);
+
+    // Open ExportModal for background dirty tab Beta via Sidebar ···
+    fireEvent.click(screen.getByRole("button", { name: "Page actions for Beta" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Export Note..." }));
+    const bgExportDialog = screen.getByRole("dialog", { name: "Export Note" });
+    expect(bgExportDialog).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(
+        within(bgExportDialog).getByRole("button", { name: /^Export$/i }),
+      );
+    });
+    expect(writeSpy).toHaveBeenCalledWith(
+      "Beta.md",
+      "---\ntitle: Beta\n---\n\nBackground dirty edit\n",
+    );
+    expect(bundleSpy).toHaveBeenCalledWith(
+      "Beta.md",
+      "markdown_zip",
+      "D:/exports/beta.zip",
+    );
+
+    // Close Beta tab while ExportModal remains open -> WorkspaceLayout drops stale tabId to null so Export Again succeeds cleanly
+    await act(async () => {
+      await useVaultStore.getState().closeTab("tab-beta-bg");
+    });
+    bundleSpy.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Export Again" }));
+    });
+    expect(bundleSpy).toHaveBeenCalledWith(
+      "Beta.md",
+      "markdown_zip",
+      "D:/exports/beta.zip",
+    );
   });
 });

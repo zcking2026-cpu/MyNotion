@@ -135,29 +135,41 @@ export function GeneralSettings() {
             </p>
           </div>
 
-          <div
-            role="group"
-            aria-label="Version History Limit"
-            className="inline-flex shrink-0 items-center rounded-lg border border-[var(--mn-border)] bg-[var(--mn-sidebar)] p-0.5"
-          >
-            {VERSION_RETENTION_OPTIONS.map((limit) => {
-              const selected = versionRetentionLimit === limit;
-              return (
-                <button
-                  key={limit}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => void setVersionRetentionLimit(limit)}
-                  className={`min-w-[40px] rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors duration-150 active:scale-[0.98] ${
-                    selected
-                      ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] ring-1 ring-[var(--mn-border)]"
-                      : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
-                  }`}
-                >
-                  {limit}
-                </button>
-              );
-            })}
+          <div className="flex shrink-0 items-center gap-2">
+            {!VERSION_RETENTION_OPTIONS.includes(
+              versionRetentionLimit as (typeof VERSION_RETENTION_OPTIONS)[number],
+            ) && (
+              <span
+                aria-label={`Active custom limit ${versionRetentionLimit}`}
+                className="inline-flex items-center rounded-md border border-[var(--mn-accent)]/30 bg-[var(--mn-accent-soft)] px-2 py-1 text-xs font-medium text-[var(--mn-accent)] tabular-nums"
+              >
+                Custom ({versionRetentionLimit})
+              </span>
+            )}
+            <div
+              role="group"
+              aria-label="Version History Limit"
+              className="inline-flex shrink-0 items-center rounded-lg border border-[var(--mn-border)] bg-[var(--mn-sidebar)] p-0.5"
+            >
+              {VERSION_RETENTION_OPTIONS.map((limit) => {
+                const selected = versionRetentionLimit === limit;
+                return (
+                  <button
+                    key={limit}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => void setVersionRetentionLimit(limit)}
+                    className={`min-w-[40px] rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors duration-150 active:scale-[0.98] ${
+                      selected
+                        ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] ring-1 ring-[var(--mn-border)]"
+                        : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
+                    }`}
+                  >
+                    {limit}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       </div>
