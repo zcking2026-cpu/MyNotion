@@ -323,6 +323,8 @@ export function InNoteAiOverlay({
   const activeStreamIdRef = useRef<string | null>(null);
   const runIdRef = useRef(0);
   const chatIdRef = useRef<string>(restoredChatId || createChatId());
+  const accumulatedTextRef = useRef("");
+  const accumulatedReasoningRef = useRef("");
 
   const llmConversationRef = useRef<LlmMessage[]>(
     buildRestoredLlmMessages(restoredMessages),
@@ -343,30 +345,29 @@ export function InNoteAiOverlay({
   const prevNotePathRef = useRef(notePath);
   const prevInvalidatedNonceRef = useRef(diffInvalidatedNonce);
 
-  const effectiveProviderId = useMemo(() => {
+  const activeProvider = useMemo(() => {
     if (activeProviderId) {
-      return activeProviderId;
+      const matched = providers.find((p) => p.id === activeProviderId);
+      if (matched) {
+        return matched;
+      }
     }
-    const def = providers.find((p) => p.is_default);
-    return def?.id ?? providers[0]?.id ?? null;
+    return providers.find((p) => p.is_default) ?? providers[0] ?? null;
   }, [activeProviderId, providers]);
 
-  const activeProvider = useMemo(
-    () => providers.find((p) => p.id === effectiveProviderId) ?? null,
-    [effectiveProviderId, providers],
-  );
-
   useEffect(() => {
-    if (!activeProviderId && providers.length === 0) {
+    if (!activeProvider && providers.length === 0) {
       void loadProviders();
     }
-  }, [activeProviderId, loadProviders, providers.length]);
+  }, [activeProvider, loadProviders, providers.length]);
 
   const abortActiveStream = useCallback(() => {
     runIdRef.current += 1;
     const sid = activeStreamIdRef.current;
     activeStreamIdRef.current = null;
     isStreamingRef.current = false;
+    accumulatedTextRef.current = "";
+    accumulatedReasoningRef.current = "";
     setIsStreaming(false);
     setStreamingHasToolCall(false);
     if (sid) {
@@ -483,6 +484,8 @@ export function InNoteAiOverlay({
       lastTurnRef.current = null;
       streamStartDocRef.current = null;
       setHasRegenerableTurn(false);
+      accumulatedTextRef.current = "";
+      accumulatedReasoningRef.current = "";
       setStreamingText("");
       setStreamingReasoning("");
       setStreamingHasToolCall(false);
@@ -674,7 +677,7 @@ export function InNoteAiOverlay({
     if (!cleanPrompt || isAcceptingRef.current) {
       return;
     }
-    if (!effectiveProviderId) {
+    if (!activeProvider) {
       setErrorMsg("尚未配置 AI 模型，请先前往设置添加模型配置。");
       return;
     }
@@ -742,6 +745,12 @@ export function InNoteAiOverlay({
       { role: "user", content: cleanPrompt },
     ];
 
+    const rollbackCurrentTurn = () => {
+      messagesRef.current = baseUiMessages;
+      setMessages(baseUiMessages);
+      llmConversationRef.current = baseLlmMessages;
+    };
+
     messagesRef.current = nextUiMessages;
     setMessages(nextUiMessages);
     llmConversationRef.current = nextLlmMessages;
@@ -750,6 +759,8 @@ export function InNoteAiOverlay({
     setPromptInput("");
     setErrorMsg(null);
     setStatusNotice(null);
+    accumulatedTextRef.current = "";
+    accumulatedReasoningRef.current = "";
     setStreamingText("");
     setStreamingReasoning("");
     setStreamingHasToolCall(false);
@@ -771,7 +782,7 @@ export function InNoteAiOverlay({
     try {
       await llmStreamChat(
         {
-          provider_id: effectiveProviderId,
+          provider_id: activeProvider.id,
           stream_id: streamId,
           system: systemPrompt,
           messages: nextLlmMessages,
@@ -784,11 +795,13 @@ export function InNoteAiOverlay({
           switch (event.type) {
             case "text_delta": {
               accumulatedText += event.text;
+              accumulatedTextRef.current = accumulatedText;
               setStreamingText(accumulatedText);
               break;
             }
             case "reasoning_delta": {
               accumulatedReasoning += event.text;
+              accumulatedReasoningRef.current = accumulatedReasoning;
               setStreamingReasoning(accumulatedReasoning);
               break;
             }
@@ -828,6 +841,8 @@ export function InNoteAiOverlay({
             case "done": {
               activeStreamIdRef.current = null;
               isStreamingRef.current = false;
+              accumulatedTextRef.current = "";
+              accumulatedReasoningRef.current = "";
               setIsStreaming(false);
               setStreamingHasToolCall(false);
               setStreamingText("");
@@ -852,14 +867,31 @@ export function InNoteAiOverlay({
               if (proposal) {
                 const liveEd = editorRef.current;
                 if (!liveEd || liveEd.isDestroyed) {
+                  rollbackCurrentTurn();
                   return;
                 }
                 if (liveEd.state.doc !== streamStartDoc) {
                   clearEditorDiff();
-                  llmConversationRef.current = baseLlmMessages;
+                  rollbackCurrentTurn();
                   setStatusNotice("文档在生成期间发生修改，请重新生成");
                   return;
                 }
+
+                const { target, scopeLabel } = resolveProposedEditTarget(
+                  liveEd,
+                  trigger,
+                  proposal,
+                );
+                const cleanedReplacement = unwrapOuterMarkdownFence(
+                  proposal.replacementMarkdown,
+                );
+                const result = computeInNoteDiffHunks(
+                  liveEd,
+                  target,
+                  cleanedReplacement,
+                );
+                const isUnchanged =
+                  result.unchanged || result.hunks.length === 0;
 
                 if (toolProposal && completedToolCalls.length > 0) {
                   const normalizedCalls = completedToolCalls.map((tc, i) => ({
@@ -872,7 +904,7 @@ export function InNoteAiOverlay({
                     tool_call_id: tc.id,
                     name: tc.name,
                     content: JSON.stringify({
-                      status: "preview_ready",
+                      status: isUnchanged ? "unchanged" : "preview_ready",
                       scope: proposal.scope,
                       ...(proposal.blockId ? { block_id: proposal.blockId } : {}),
                     }),
@@ -893,21 +925,7 @@ export function InNoteAiOverlay({
                   ];
                 }
 
-                const { target, scopeLabel } = resolveProposedEditTarget(
-                  liveEd,
-                  trigger,
-                  proposal,
-                );
-                const cleanedReplacement = unwrapOuterMarkdownFence(
-                  proposal.replacementMarkdown,
-                );
-                const result = computeInNoteDiffHunks(
-                  liveEd,
-                  target,
-                  cleanedReplacement,
-                );
-
-                if (result.unchanged || result.hunks.length === 0) {
+                if (isUnchanged) {
                   clearEditorDiff();
                   const appended: InNoteChatMessage[] = [...nextUiMessages];
                   if (cleanProse.trim().length > 0) {
@@ -966,10 +984,10 @@ export function InNoteAiOverlay({
                   messages: updatedUi,
                 });
               } else if (completedToolCalls.length > 0) {
-                llmConversationRef.current = baseLlmMessages;
+                rollbackCurrentTurn();
                 setStatusNotice("AI 返回的修改格式无效，请重试或补充说明");
               } else {
-                llmConversationRef.current = baseLlmMessages;
+                rollbackCurrentTurn();
                 setStatusNotice("AI 未返回有效内容");
               }
               break;
@@ -977,6 +995,8 @@ export function InNoteAiOverlay({
             case "error": {
               activeStreamIdRef.current = null;
               isStreamingRef.current = false;
+              accumulatedTextRef.current = "";
+              accumulatedReasoningRef.current = "";
               setIsStreaming(false);
               setStreamingHasToolCall(false);
               setStreamingText("");
@@ -1003,7 +1023,7 @@ export function InNoteAiOverlay({
                   messages: updatedUi,
                 });
               } else {
-                llmConversationRef.current = baseLlmMessages;
+                rollbackCurrentTurn();
               }
               setErrorMsg(event.message);
               break;
@@ -1017,11 +1037,13 @@ export function InNoteAiOverlay({
       if (runIdRef.current === currentRunId) {
         activeStreamIdRef.current = null;
         isStreamingRef.current = false;
+        accumulatedTextRef.current = "";
+        accumulatedReasoningRef.current = "";
         setIsStreaming(false);
         setStreamingHasToolCall(false);
         setStreamingText("");
         setStreamingReasoning("");
-        llmConversationRef.current = baseLlmMessages;
+        rollbackCurrentTurn();
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
     }
@@ -1035,19 +1057,23 @@ export function InNoteAiOverlay({
     runIdRef.current += 1;
     activeStreamIdRef.current = null;
     isStreamingRef.current = false;
+    const rawText = accumulatedTextRef.current;
+    const rawReasoning = accumulatedReasoningRef.current;
+    accumulatedTextRef.current = "";
+    accumulatedReasoningRef.current = "";
     setIsStreaming(false);
     setStreamingHasToolCall(false);
     if (sid) {
       void llmAbortStream(sid);
     }
 
-    const { displayText } = stripStreamingEditDirective(streamingText);
+    const { displayText } = stripStreamingEditDirective(rawText);
     if (displayText.trim().length > 0) {
       const partialMsg: InNoteChatMessage = {
         id: createMessageId(),
         role: "assistant",
         text: displayText,
-        reasoning: streamingReasoning || undefined,
+        reasoning: rawReasoning || undefined,
         createdAt: Date.now(),
       };
       const updatedUi = [...messagesRef.current, partialMsg];
@@ -1063,6 +1089,11 @@ export function InNoteAiOverlay({
       });
     } else if (llmConversationRef.current.at(-1)?.role === "user") {
       llmConversationRef.current = llmConversationRef.current.slice(0, -1);
+      if (messagesRef.current.at(-1)?.role === "user") {
+        const rolledBackUi = messagesRef.current.slice(0, -1);
+        messagesRef.current = rolledBackUi;
+        setMessages(rolledBackUi);
+      }
     }
     setStreamingText("");
     setStreamingReasoning("");
@@ -1148,10 +1179,9 @@ export function InNoteAiOverlay({
 
   const handleJumpAnchorClick = useCallback(
     (blockId: string, label: string) => {
-      if (isAcceptingRef.current) {
+      if (isAcceptingRef.current || isStreamingRef.current) {
         return;
       }
-      abortActiveStream();
       const matched = blocksById.get(blockId);
       const snippet = matched?.snippet || label;
       const latestMessages = messagesRef.current;
@@ -1168,7 +1198,7 @@ export function InNoteAiOverlay({
         messages: latestMessages,
       });
     },
-    [abortActiveStream, blocksById, onJumpToAnchor, onSaveDiscussSession],
+    [blocksById, onJumpToAnchor, onSaveDiscussSession],
   );
 
   const handleAnchorEditClick = useCallback(
@@ -1205,7 +1235,7 @@ export function InNoteAiOverlay({
               >
                 <button
                   type="button"
-                  disabled={isAccepting}
+                  disabled={isAccepting || isStreaming}
                   onClick={() => handleJumpAnchorClick(seg.blockId, seg.label)}
                   title={`跳转到 ${seg.blockId}`}
                   className="inline-flex items-center gap-1 px-2 py-0.5 transition-colors hover:bg-[var(--mn-accent)]/15 disabled:opacity-50"
@@ -1377,7 +1407,7 @@ export function InNoteAiOverlay({
             />
             <span className="truncate">{errorMsg}</span>
           </div>
-          {onOpenSettings && !effectiveProviderId && (
+          {onOpenSettings && !activeProvider && (
             <button
               type="button"
               disabled={isAccepting}

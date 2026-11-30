@@ -986,12 +986,21 @@ describe("InNoteAiOverlay & diff utils", () => {
     expect(streamSpy).toHaveBeenCalledTimes(1);
     fireEvent.compositionEnd(cmdInput);
 
-    // 3. Submit receives malformed tool call -> degrades safely to prose without crash or diff
+    // 3. Submit receives malformed tool call -> degrades safely to prose without crash or diff,
+    // and Turn 2 receives status: "unchanged" for the prior unchanged propose_note_edit tool call
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
     });
     await waitFor(() => {
       expect(screen.getByText("我可以帮你直接调整这段表述。")).toBeTruthy();
+    });
+    const unchangedToolReply = streamSpy.mock.calls[1]?.[0].messages.find(
+      (m) => m.role === "tool",
+    );
+    expect(unchangedToolReply).toBeTruthy();
+    expect(JSON.parse(unchangedToolReply!.content)).toMatchObject({
+      status: "unchanged",
+      scope: "selection",
     });
     expect(aiDiffDecorationPluginKey.getState(editorInstance!.state)?.hunks.length ?? 0).toBe(0);
 
@@ -1526,5 +1535,252 @@ describe("InNoteAiOverlay & diff utils", () => {
         ]),
       }),
     );
+  });
+
+  it("rolls back unanswered user bubble and llmConversationRef on Stop mid-tool-call, and flushes same-tick text_delta via accumulatedTextRef", async () => {
+    seedTestProvider("prov-stop-rollback");
+    const abortSpy = vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
+    const onSaveDiscussSession = vi.fn();
+
+    let callCount = 0;
+    let captureOnEvent: ((ev: tauriApi.LlmStreamEvent) => void) | null = null;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        callCount += 1;
+        captureOnEvent = onEvent;
+        if (callCount === 1) {
+          queueMicrotask(() => {
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-stop-1",
+              name: PROPOSE_NOTE_EDIT_TOOL_NAME,
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-stop-1",
+              args_delta: '{"scope":"whole_note"',
+            });
+          });
+        }
+        return req.stream_id ?? `stop-rollback-${callCount}`;
+      });
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/stop-rollback.md"
+        initialRaw={"Paragraph one\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+        notePath="notes/stop-rollback.md"
+        onCommitDiff={vi.fn()}
+        onSaveDiscussSession={onSaveDiscussSession}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Turn 1: user submits prompt; model streams tool_call_start + args_delta with zero text_delta
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(cmdInput, { target: { value: "帮我全面重写" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("正在生成修改预览...")).toBeTruthy();
+      expect(screen.getByText("帮我全面重写")).toBeTruthy();
+    });
+
+    // User clicks 停止 -> unanswered user bubble & llmConversationRef roll back, restoring quick pills
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "停止生成" }));
+    });
+
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("帮我全面重写")).toBeNull();
+    expect(screen.getByRole("button", { name: "扩写润色" })).toBeTruthy();
+
+    // Turn 2: fresh prompt sends only 1 user message (rolled-back Turn 1 prompt is NOT leaked)
+    fireEvent.change(cmdInput, { target: { value: "改为分析结构" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
+    });
+    await waitFor(() => {
+      expect(streamSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: "停止生成" })).toBeTruthy();
+    });
+
+    expect(streamSpy.mock.calls[1]?.[0].messages).toEqual([
+      { role: "user", content: "改为分析结构" },
+    ]);
+
+    // Same-tick text_delta immediately followed by Stop click before React flushes streamingText
+    await act(async () => {
+      const stopBtn = screen.getByRole("button", { name: "停止生成" });
+      captureOnEvent?.({ type: "text_delta", text: "同帧保留的部分回复" });
+      fireEvent.click(stopBtn);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("同帧保留的部分回复")).toBeTruthy();
+    });
+    expect(screen.getByText("改为分析结构")).toBeTruthy();
+    expect(onSaveDiscussSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messages: expect.arrayContaining([
+          expect.objectContaining({ role: "user", text: "改为分析结构" }),
+          expect.objectContaining({ role: "assistant", text: "同帧保留的部分回复" }),
+        ]),
+      }),
+    );
+  });
+
+  it("guards stale activeProviderId with empty providers, disables MapPin anchors while streaming, and rolls back unanswered user bubble on empty stream error", async () => {
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    useAiStore.setState({
+      providers: [],
+      activeProviderId: "stale-deleted-provider",
+    });
+
+    let callIdx = 0;
+    let triggerTurn2Error: ((ev: tauriApi.LlmStreamEvent) => void) | null = null;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          queueMicrotask(() => {
+            onEvent({
+              type: "text_delta",
+              text: "请查看 [[#P1|第1段问题]]",
+            });
+            onEvent({ type: "done", stop_reason: "stop" });
+          });
+        } else if (callIdx === 2) {
+          triggerTurn2Error = onEvent;
+        } else {
+          queueMicrotask(() => {
+            onEvent({ type: "text_delta", text: "恢复后的新回复" });
+            onEvent({ type: "done", stop_reason: "stop" });
+          });
+        }
+        return req.stream_id ?? `anchor-guard-${callIdx}`;
+      });
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/anchor-guard.md"
+        initialRaw={"First paragraph content\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const onJumpToAnchor = vi.fn();
+    const onOpenSettings = vi.fn();
+    const { rerender } = render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+        notePath="notes/anchor-guard.md"
+        onCommitDiff={vi.fn()}
+        onJumpToAnchor={onJumpToAnchor}
+        onOpenSettings={onOpenSettings}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Stale activeProviderId with empty providers MUST NOT invoke llmStreamChat
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
+    });
+    expect(streamSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toContain("尚未配置 AI 模型");
+    expect(screen.getByRole("button", { name: "前往配置" })).toBeTruthy();
+
+    // Seed valid provider and run Turn 1 diagnostic with clickable MapPin anchor
+    await act(async () => {
+      seedTestProvider("prov-valid");
+      rerender(
+        <InNoteAiOverlay
+          editor={editorInstance}
+          trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+          notePath="notes/anchor-guard.md"
+          onCommitDiff={vi.fn()}
+          onJumpToAnchor={onJumpToAnchor}
+          onOpenSettings={onOpenSettings}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "找出段落问题" }));
+    });
+
+    const mapPinBtn = (await screen.findByRole("button", {
+      name: /P1 · 第1段问题/i,
+    })) as HTMLButtonElement;
+    expect(mapPinBtn.disabled).toBe(false);
+
+    // Turn 2 starts streaming -> MapPin and PenLine buttons MUST both be disabled while streaming
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(cmdInput, { target: { value: "未完成的追问" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "停止生成" })).toBeTruthy();
+    });
+    expect(mapPinBtn.disabled).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "修改此段" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    fireEvent.click(mapPinBtn);
+    expect(onJumpToAnchor).not.toHaveBeenCalled();
+
+    // Empty mid-stream error rolls back unanswered Turn 2 user bubble cleanly
+    await act(async () => {
+      triggerTurn2Error?.({ type: "error", message: "Stream dropped" });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Stream dropped");
+    });
+    expect(screen.queryByText("未完成的追问")).toBeNull();
+    expect(mapPinBtn.disabled).toBe(false);
+
+    // Turn 3 sends only Turn 1 messages + Turn 3 (no leaked "未完成的追问")
+    fireEvent.change(cmdInput, { target: { value: "重新追问" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("恢复后的新回复")).toBeTruthy();
+    });
+    const turn3Msgs = streamSpy.mock.calls[2]?.[0].messages ?? [];
+    expect(turn3Msgs.some((m) => m.content === "未完成的追问")).toBe(false);
+    expect(turn3Msgs.at(-1)).toEqual({ role: "user", content: "重新追问" });
   });
 });

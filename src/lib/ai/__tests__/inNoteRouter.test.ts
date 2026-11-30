@@ -339,4 +339,80 @@ describe("inNoteRouter", () => {
     expect(editor.getText()).toContain("Third refined paragraph here.");
     expect(editor.getText()).toContain("Bullet A");
   });
+
+  it("resolves scope: 'block' targeting an empty paragraph P<n> and computes clean insertion diff without corrupting neighbors", () => {
+    const editor = new Editor({
+      extensions: createNotionExtensions({
+        getNotePath: () => "notes/empty-para.md",
+        getNotesCatalog: () => [],
+        onOpenWikilink: () => undefined,
+        getRenderDatabaseBlock: () => undefined,
+      }),
+      content: {
+        type: "doc",
+        content: [
+          {
+            type: "heading",
+            attrs: { level: 1 },
+            content: [{ type: "text", text: "Intro" }],
+          },
+          { type: "paragraph" },
+          {
+            type: "paragraph",
+            content: [{ type: "text", text: "Closing paragraph." }],
+          },
+        ],
+      },
+    });
+    editors.push(editor);
+
+    const blocks = indexEditorBlocks(editor);
+    expect(blocks.map((b) => [b.id, b.nodeType, b.text])).toEqual([
+      ["P1", "heading", "Intro"],
+      ["P2", "paragraph", ""],
+      ["P3", "paragraph", "Closing paragraph."],
+    ]);
+
+    const resolved = resolveProposedEditTarget(
+      editor,
+      { selectionText: "", range: { from: 1, to: 1 }, mode: "slash" },
+      {
+        scope: "block",
+        blockId: "P2",
+        replacementMarkdown: "Newly filled second paragraph.",
+      },
+    );
+    expect(resolved.scopeLabel).toBe("第 2 段");
+    expect(resolved.target.scope).toBe("paragraph");
+    expect(resolved.target.from).toBe(resolved.target.to);
+    expect(resolved.target.isPlainInline).toBe(true);
+
+    const noopDiff = computeInNoteDiffHunks(editor, resolved.target, "");
+    expect(noopDiff.unchanged).toBe(true);
+    expect(noopDiff.hunks).toHaveLength(0);
+
+    const diff = computeInNoteDiffHunks(
+      editor,
+      resolved.target,
+      "Newly filled second paragraph.",
+    );
+    expect(diff.unchanged).toBe(false);
+    expect(diff.additions).toBe("Newly filled second paragraph.".length);
+    expect(diff.deletions).toBe(0);
+    expect(diff.hunks).toHaveLength(1);
+    expect(diff.hunks[0]).toMatchObject({
+      kind: "inline",
+      deletedText: "",
+      insertedText: "Newly filled second paragraph.",
+    });
+
+    expect(
+      applyInNoteDiffHunksToEditor(editor, diff.hunks, {
+        applyPendingAsAccepted: true,
+      }),
+    ).toBe(true);
+    expect(editor.getText()).toContain("Intro");
+    expect(editor.getText()).toContain("Newly filled second paragraph.");
+    expect(editor.getText()).toContain("Closing paragraph.");
+  });
 });
