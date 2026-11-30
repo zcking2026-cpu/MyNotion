@@ -482,18 +482,7 @@ export function WorkspaceLayout({
           }
         })();
       } else if (key === "j") {
-        if (
-          e.defaultPrevented ||
-          settingsOpen ||
-          useEditorStore.getState().commandPaletteOpen
-        ) {
-          return;
-        }
-        if (
-          typeof Element !== "undefined" &&
-          e.target instanceof Element &&
-          e.target.closest('[role="dialog"]')
-        ) {
+        if (e.defaultPrevented || !canTriggerGlobalAiShortcut()) {
           return;
         }
         const state = useVaultStore.getState();

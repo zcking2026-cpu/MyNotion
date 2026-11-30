@@ -279,7 +279,8 @@ async function resolveContextTextBlocks(
       }
       attachedPathsSeen.add(cleanRel.toLowerCase());
       const openTab = vaultState.openTabs.find(
-        (t) => t.relPath.toLowerCase() === cleanRel.toLowerCase(),
+        (t) =>
+          t.relPath.toLowerCase() === cleanRel.toLowerCase() && !t.isVirtual,
       );
       if (openTab) {
         contextSections.push(

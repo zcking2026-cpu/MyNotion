@@ -196,7 +196,10 @@ export interface VaultState {
   openFolderView: (folderRel: string, mode?: FolderViewMode) => void;
   closeFolderView: () => void;
 
-  openAiHub: (sessionId?: string | null) => void;
+  openAiHub: (
+    sessionId?: string | null,
+    options?: { syncActivator?: boolean },
+  ) => void;
   closeAiHub: () => void;
   clearPendingAiHubSessionId: () => void;
   jumpToNoteAnchorFromDiscuss: (params: {
@@ -2321,34 +2324,45 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
 
       if (event.kind === "removed") {
-        const idx = findTabIndex(get().openTabs, normPath);
-        let keptDirtyTab = false;
-        if (idx !== -1) {
-          const tab = get().openTabs[idx];
-          if (tab.isDirty) {
-            keptDirtyTab = true;
-            clearTimerForTab(tab.id);
+        if (normPath) {
+          const normLower = normPath.toLowerCase();
+          const prefixLower = `${normLower}/`;
+          const isDeletedPath = (path: string): boolean => {
+            const lower = normalizeVaultPath(path).toLowerCase();
+            return lower === normLower || lower.startsWith(prefixLower);
+          };
+
+          const matchingTabs = get().openTabs.filter((t) =>
+            isDeletedPath(t.relPath),
+          );
+          const dirtyTabIds = new Set<string>();
+          const cleanTabIds: string[] = [];
+          for (const tab of matchingTabs) {
+            if (tab.isDirty) {
+              dirtyTabIds.add(tab.id);
+              clearTimerForTab(tab.id);
+            } else {
+              cleanTabIds.push(tab.id);
+            }
+          }
+
+          if (dirtyTabIds.size > 0) {
             set((state) => ({
               openTabs: state.openTabs.map((t) =>
-                t.id === tab.id ? { ...t, deletedOnDisk: true } : t,
+                dirtyTabIds.has(t.id) ? { ...t, deletedOnDisk: true } : t,
               ),
             }));
-          } else {
-            await get().closeTab(tab.id);
           }
-        }
-        if (!keptDirtyTab && normPath) {
-          const normLower = normPath.toLowerCase();
+
+          for (const cleanId of cleanTabIds) {
+            await get().closeTab(cleanId);
+          }
+
           const stillHasDirtyTab = get().openTabs.some(
-            (t) => t.relPath.toLowerCase() === normLower && t.isDirty,
+            (t) => isDeletedPath(t.relPath) && t.isDirty,
           );
           if (!stillHasDirtyTab) {
             useInNoteAiStore.getState().removeByNotePath(normPath);
-            const prefixLower = `${normLower}/`;
-            const isDeletedPath = (path: string): boolean => {
-              const lower = normalizeVaultPath(path).toLowerCase();
-              return lower === normLower || lower.startsWith(prefixLower);
-            };
             set((state) =>
               pruneDeletedNavState(
                 state,
@@ -3852,7 +3866,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
     },
 
-    openAiHub: (sessionId?: string | null) => {
+    openAiHub: (
+      sessionId?: string | null,
+      options?: { syncActivator?: boolean },
+    ) => {
+      const syncActivator = options?.syncActivator ?? true;
       const current = get();
       if (current.navCurrent?.kind === "ai_hub") {
         if (
@@ -3869,12 +3887,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
         set({
           aiHubOpen: true,
           navCurrent: { kind: "ai_hub", sessionId: resolvedSessionId },
-          pendingAiHubSessionId: resolvedSessionId,
+          pendingAiHubSessionId: syncActivator ? resolvedSessionId : null,
           pendingInNoteChatRestore: null,
           pendingAnchorHighlight: null,
           ...(sessionId !== undefined ? { navForwardStack: [] } : {}),
         });
-        if (resolvedSessionId) {
+        if (syncActivator && resolvedSessionId) {
           aiHubSessionActivator?.(resolvedSessionId);
         }
         return;
@@ -3891,11 +3909,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
           : state.navBackStack,
         navForwardStack: [],
         navCurrent: nextEntry,
-        pendingAiHubSessionId: sessionId ?? null,
+        pendingAiHubSessionId: syncActivator ? (sessionId ?? null) : null,
         pendingInNoteChatRestore: null,
         pendingAnchorHighlight: null,
       }));
-      if (sessionId) {
+      if (syncActivator && sessionId) {
         aiHubSessionActivator?.(sessionId);
       }
     },

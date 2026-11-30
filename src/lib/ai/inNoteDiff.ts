@@ -1,6 +1,6 @@
 import type { Editor } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
-import { Slice, type Node as PMNode } from "@tiptap/pm/model";
+import { Fragment, Slice, type Node as PMNode } from "@tiptap/pm/model";
 import { TextSelection, type Transaction } from "@tiptap/pm/state";
 import { diffArrays, diffWordsWithSpace } from "diff";
 import {
@@ -711,7 +711,37 @@ function applyParsedSliceHunk(
     $from.sameParent($to) &&
     $from.parent.isTextblock
   ) {
-    const inlineFrag = parsedDoc.firstChild.content;
+    let inlineFrag = parsedDoc.firstChild.content;
+    if (!insertedText.includes("\n") && inlineFrag.size > 0) {
+      const leadingWs = insertedText.match(/^[ \t]+/)?.[0] ?? "";
+      const trailingWs = insertedText.match(/[ \t]+$/)?.[0] ?? "";
+      const fragFirst = inlineFrag.firstChild;
+      const fragLast = inlineFrag.lastChild;
+      if (
+        leadingWs &&
+        !(
+          fragFirst?.isText &&
+          fragFirst.marks.length === 0 &&
+          fragFirst.text?.startsWith(leadingWs)
+        )
+      ) {
+        inlineFrag = Fragment.from(editor.schema.text(leadingWs)).append(
+          inlineFrag,
+        );
+      }
+      if (
+        trailingWs &&
+        !(
+          fragLast?.isText &&
+          fragLast.marks.length === 0 &&
+          fragLast.text?.endsWith(trailingWs)
+        )
+      ) {
+        inlineFrag = inlineFrag.append(
+          Fragment.from(editor.schema.text(trailingWs)),
+        );
+      }
+    }
     if (inlineFrag.size > 0) {
       const nextTr = tr.replaceWith(from, to, inlineFrag);
       return { tr: nextTr, caretAnchor: from + inlineFrag.size };

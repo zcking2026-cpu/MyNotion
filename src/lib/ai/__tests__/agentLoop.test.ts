@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../tauri";
-import { runAgentTurn } from "../agentLoop";
+import { extractCandidatePathsFromTool, runAgentTurn } from "../agentLoop";
 import type { ToolDefinition, VaultToolDefinition, VaultToolResult } from "../types";
 
 const SEARCH_TOOL_DEF: VaultToolDefinition = {
@@ -850,5 +850,13 @@ describe("agentLoop state machine", () => {
     expect(persistedRecords).toEqual([
       { alwaysAllowed: undefined, requireAlwaysConfirm: true },
     ]);
+  });
+
+  it("extracts folder_rel candidate paths for create_folder prior to preview results", () => {
+    expect(
+      extractCandidatePathsFromTool("create_folder", {
+        folder_rel: "/Projects/Q3/",
+      }),
+    ).toEqual(["Projects/Q3"]);
   });
 });

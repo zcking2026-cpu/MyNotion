@@ -1934,4 +1934,116 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       );
     });
   });
+
+  it("invokes chatListMessages once per session click and updates navCurrent.sessionId only after selectSession succeeds", async () => {
+    setupCommonWorkspaceMocks();
+    const sess1: tauriApi.ChatSessionRecord = {
+      id: "sess-once-1",
+      title: "Session One",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 1000,
+      updated_at: 1000,
+    };
+    const sess2: tauriApi.ChatSessionRecord = {
+      id: "sess-once-2",
+      title: "Session Two",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 2000,
+      updated_at: 2000,
+    };
+    const sess3: tauriApi.ChatSessionRecord = {
+      id: "sess-once-3",
+      title: "Session Broken",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 3000,
+      updated_at: 3000,
+    };
+    vi.spyOn(tauriApi, "chatListSessions").mockResolvedValue([sess1, sess2, sess3]);
+
+    let resolveSess2!: (msgs: tauriApi.ChatMessageRecord[]) => void;
+    const listMsgsSpy = vi
+      .spyOn(tauriApi, "chatListMessages")
+      .mockImplementation((sid) => {
+        if (sid === "sess-once-2") {
+          return new Promise<tauriApi.ChatMessageRecord[]>((resolve) => {
+            resolveSess2 = resolve;
+          });
+        }
+        if (sid === "sess-once-3") {
+          return Promise.reject(new Error("Failed loading sess-once-3"));
+        }
+        return Promise.resolve([]);
+      });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      aiHubOpen: true,
+      navCurrent: { kind: "ai_hub", sessionId: "sess-once-1" },
+      pendingAiHubSessionId: "sess-once-1",
+    });
+
+    render(<AiWorkspaceView />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Session Two" })).toBeTruthy();
+      expect(useAiStore.getState().activeSessionId).toBe("sess-once-1");
+    });
+
+    listMsgsSpy.mockClear();
+
+    // Click Session Two while chatListMessages("sess-once-2") is still pending
+    fireEvent.click(screen.getByRole("button", { name: "Session Two" }));
+
+    expect(listMsgsSpy).toHaveBeenCalledTimes(1);
+    expect(listMsgsSpy).toHaveBeenCalledWith("sess-once-2");
+    // navCurrent.sessionId must NOT have mutated before selectSession resolves
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-once-1",
+    });
+
+    await act(async () => {
+      resolveSess2([
+        {
+          id: "m-once-2",
+          session_id: "sess-once-2",
+          seq: 1,
+          role: "assistant",
+          content_json: JSON.stringify({ text: "Loaded Session Two body" }),
+          created_at: 2000,
+        },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Loaded Session Two body")).toBeTruthy();
+      expect(useVaultStore.getState().navCurrent).toEqual({
+        kind: "ai_hub",
+        sessionId: "sess-once-2",
+      });
+    });
+    // Total IPC calls for clicking Session Two must stay strictly 1
+    expect(listMsgsSpy).toHaveBeenCalledTimes(1);
+
+    // When selectSession fails (chatListMessages rejects), navCurrent.sessionId remains "sess-once-2"
+    listMsgsSpy.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Session Broken" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Failed loading sess-once-3")).toBeTruthy();
+    });
+    expect(listMsgsSpy).toHaveBeenCalledTimes(1);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-once-2",
+    });
+  });
 });

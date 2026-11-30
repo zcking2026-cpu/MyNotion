@@ -315,6 +315,14 @@ describe("appTools", () => {
     expect(typeof invalid === "object" && invalid.isError).toBe(true);
     expect(setTheme).not.toHaveBeenCalled();
 
+    const invalidFloatLimit = await executeAppTool(
+      "app_set_ui_preferences",
+      { version_retention_limit: 25.5 },
+      host,
+    );
+    expect(typeof invalidFloatLimit === "object" && invalidFloatLimit.isError).toBe(true);
+    expect(setVersionRetentionLimit).not.toHaveBeenCalled();
+
     const empty = await executeAppTool("app_set_ui_preferences", {}, host);
     expect(typeof empty === "object" && empty.isError).toBe(true);
 

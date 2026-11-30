@@ -3885,4 +3885,146 @@ describe("vaultStore auto-save and conflict protection", () => {
       chatId: "chat-ext-dirty",
     });
   });
+
+  it("preserves dirty descendant open tab, inNoteAiStore session, and nav entries when parent folder is removed externally, and prunes cleanly when no dirty descendants exist", async () => {
+    useEditorStore.setState({ tabsEnabled: true });
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-ext-folder-rem",
+      app_data_dir: "D:/appdata/vh-ext-folder-rem",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const writeSpy = vi.spyOn(tauriApi, "writeNoteFile").mockResolvedValue({
+      rel_path: "Guides/Doc.md",
+      hash: "h-written",
+      mtime_ms: 2000,
+    });
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: `---\ntitle: ${relPath.replace(/\.md$/, "")}\n---\n\nBody\n`,
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Home.md");
+      await useVaultStore.getState().openNoteTab("Guides/Clean.md");
+      await useVaultStore.getState().openNoteTab("Guides/Doc.md");
+    });
+
+    const docTabId = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "Guides/Doc.md")!.id;
+
+    useInNoteAiStore.getState().saveSession({
+      chatId: "chat-guides-dirty",
+      relPath: "Guides/Doc.md",
+      tabId: docTabId,
+      pane: "primary",
+      messages: [{ id: "m-g1", role: "user", text: "Check P2", createdAt: 1000 }],
+      lastAnchorBlockId: "P2",
+      updatedAt: 1000,
+    });
+
+    act(() => {
+      useVaultStore.getState().jumpToNoteAnchorFromDiscuss({
+        relPath: "Guides/Doc.md",
+        tabId: docTabId,
+        pane: "primary",
+        chatId: "chat-guides-dirty",
+        anchorBlockId: "P2",
+        anchorSnippet: "Draft paragraph",
+      });
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("Other.md");
+    });
+
+    act(() => {
+      useVaultStore.getState().markTabDirty(docTabId, "unsaved folder draft");
+      // Seed a forward entry under Guides/ as well to verify neither back nor forward is pruned
+      useVaultStore.setState({
+        navForwardStack: [{ kind: "note", relPath: "Guides/Clean.md" }],
+      });
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFsEvent({
+        kind: "removed",
+        rel_path: "Guides",
+      });
+    });
+
+    // Clean descendant tab was closed, while dirty descendant tab was preserved with deletedOnDisk: true
+    expect(
+      useVaultStore.getState().openTabs.some((t) => t.relPath === "Guides/Clean.md"),
+    ).toBe(false);
+    const dirtyDocAfter = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === docTabId);
+    expect(dirtyDocAfter?.deletedOnDisk).toBe(true);
+    expect(dirtyDocAfter?.isDirty).toBe(true);
+
+    // Autosave timer for the dirty descendant tab was cancelled
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(writeSpy).not.toHaveBeenCalled();
+
+    // inNoteAiStore discuss session & Back/Forward nav entries are preserved while dirty descendant exists
+    expect(useInNoteAiStore.getState().getSession("chat-guides-dirty")).toBeDefined();
+    expect(useVaultStore.getState().navBackStack).toContainEqual({
+      kind: "in_note_ai_chat",
+      relPath: "Guides/Doc.md",
+      chatId: "chat-guides-dirty",
+    });
+    expect(useVaultStore.getState().navBackStack).toContainEqual({
+      kind: "note",
+      relPath: "Guides/Doc.md",
+      anchorBlockId: "P2",
+      anchorSnippet: "Draft paragraph",
+    });
+    expect(useVaultStore.getState().navForwardStack).toEqual([
+      { kind: "note", relPath: "Guides/Clean.md" },
+    ]);
+
+    // Case 2: Once no dirty descendant tabs exist, external folder removal prunes tabs, discuss sessions, and nav entries
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === docTabId ? { ...t, isDirty: false, deletedOnDisk: false } : t,
+        ),
+      }));
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFsEvent({
+        kind: "removed",
+        rel_path: "Guides",
+      });
+    });
+
+    expect(
+      useVaultStore.getState().openTabs.some((t) => t.relPath.startsWith("Guides/")),
+    ).toBe(false);
+    expect(useInNoteAiStore.getState().getSession("chat-guides-dirty")).toBeUndefined();
+    expect(
+      useVaultStore
+        .getState()
+        .navBackStack.some(
+          (e) =>
+            (e.kind === "note" || e.kind === "in_note_ai_chat") &&
+            e.relPath.startsWith("Guides/"),
+        ),
+    ).toBe(false);
+    expect(useVaultStore.getState().navForwardStack).toEqual([]);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "Other.md",
+    });
+  });
 });

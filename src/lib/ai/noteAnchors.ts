@@ -245,7 +245,7 @@ function scanPlainTextAnchors(
   if (!plainText) {
     return;
   }
-  const tokenRegex = /\[\[#([Pp]\d+)(?:\|([^\]]*))?\]\]|\[(P\d+)\](?!\()/g;
+  const tokenRegex = /\[\[#([Pp]\d+)(?:\|([^\]]*))?\]\]|\[([Pp]\d+)\](?!\()/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
@@ -301,7 +301,7 @@ function findMatchingInlineCodeEnd(
 ): number {
   let pos = openEnd;
   while (pos < text.length) {
-    if (text[pos] === "\n" && text[pos + 1] === "\n") {
+    if (text.startsWith("\n\n", pos) || text.startsWith("\r\n\r\n", pos)) {
       return -1;
     }
     if (text[pos] === "`") {

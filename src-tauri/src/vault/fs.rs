@@ -26,10 +26,20 @@ static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const FORBIDDEN_FILENAME_CHARS: &[char] = &[':', '/', '\\', '?', '*', '<', '>', '|', '"'];
 
-const WINDOWS_RESERVED_STEMS: &[&str] = &[
+pub const WINDOWS_RESERVED_STEMS: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+/// Return `true` when `segment`'s base stem (before `.`) matches a Windows reserved device name.
+pub fn is_windows_reserved_stem(segment: &str) -> bool {
+    let upper_base = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .to_ascii_uppercase();
+    WINDOWS_RESERVED_STEMS.contains(&upper_base.as_str())
+}
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -301,12 +311,7 @@ impl VaultFs {
             return "Untitled".to_string();
         }
 
-        let upper_base = stem
-            .split('.')
-            .next()
-            .unwrap_or(&stem)
-            .to_ascii_uppercase();
-        if WINDOWS_RESERVED_STEMS.contains(&upper_base.as_str()) {
+        if is_windows_reserved_stem(&stem) {
             stem.push_str("-note");
         }
 

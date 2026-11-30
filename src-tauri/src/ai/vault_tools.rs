@@ -7,7 +7,7 @@ use crate::index::{
     ApprovalPolicy, DatabaseQuery, DatabaseRow, FrontmatterFilter, SearchQuery, TaskFilter, VaultDb,
 };
 use crate::llm::LlmToolDefinition;
-use crate::vault::fs::is_markdown_filename;
+use crate::vault::fs::{is_markdown_filename, is_windows_reserved_stem};
 use crate::vault::mover::build_unified_diff;
 use crate::vault::{
     extract_note_meta, patch_yaml_frontmatter, plan_move_or_rename, MovePatchKind,
@@ -1431,11 +1431,54 @@ fn validate_folder_rel_path(fs: &VaultFs, folder_rel: &str) -> Result<(PathBuf, 
                 matches!(ch, ':' | '/' | '\\' | '?' | '*' | '<' | '>' | '|' | '"')
                     || ch.is_control()
             })
+            || is_windows_reserved_stem(seg)
         {
             return Err(format!("invalid folder segment '{seg}' in '{norm}'"));
         }
     }
     Ok((abs, norm))
+}
+
+fn rollback_created_dirs(created: &[(PathBuf, String)]) {
+    for (seg_abs, _) in created.iter().rev() {
+        let _ = std::fs::remove_dir(seg_abs);
+    }
+}
+
+fn create_folder_segments<F>(
+    missing_segments: &[(PathBuf, String)],
+    norm: &str,
+    mut create_dir_fn: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    let mut created: Vec<(PathBuf, String)> = Vec::with_capacity(missing_segments.len());
+    for (seg_abs, seg_rel) in missing_segments {
+        match create_dir_fn(seg_abs) {
+            Ok(()) => created.push((seg_abs.clone(), seg_rel.clone())),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                match std::fs::symlink_metadata(seg_abs) {
+                    Ok(sym_meta) if !sym_meta.file_type().is_symlink() && sym_meta.is_dir() => {}
+                    Ok(_) => {
+                        rollback_created_dirs(&created);
+                        return Err(format!(
+                            "cannot create folder '{norm}': '{seg_rel}' already exists and is not a directory"
+                        ));
+                    }
+                    Err(meta_err) => {
+                        rollback_created_dirs(&created);
+                        return Err(meta_err.to_string());
+                    }
+                }
+            }
+            Err(err) => {
+                rollback_created_dirs(&created);
+                return Err(format!("creating folder '{seg_rel}': {err}"));
+            }
+        }
+    }
+    Ok(created.into_iter().map(|(_, rel)| rel).collect())
 }
 
 fn run_create_folder(
@@ -1462,8 +1505,7 @@ fn run_create_folder(
         if missing_segments.is_empty() {
             match std::fs::symlink_metadata(&cur_abs) {
                 Ok(sym_meta) => {
-                    let meta = std::fs::metadata(&cur_abs).map_err(|e| e.to_string())?;
-                    if sym_meta.file_type().is_symlink() || !meta.is_dir() {
+                    if sym_meta.file_type().is_symlink() || !sym_meta.is_dir() {
                         return Err(format!(
                             "cannot create folder '{norm}': '{cur_rel}' already exists and is not a directory"
                         ));
@@ -1515,21 +1557,9 @@ fn run_create_folder(
         });
     }
 
-    let mut created_rels: Vec<String> = Vec::with_capacity(missing_segments.len());
-    for (seg_abs, seg_rel) in &missing_segments {
-        match std::fs::create_dir(seg_abs) {
-            Ok(()) => created_rels.push(seg_rel.clone()),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let meta = std::fs::metadata(seg_abs).map_err(|e| e.to_string())?;
-                if !meta.is_dir() {
-                    return Err(format!(
-                        "cannot create folder '{norm}': '{seg_rel}' already exists and is not a directory"
-                    ));
-                }
-            }
-            Err(err) => return Err(format!("creating folder '{seg_rel}': {err}")),
-        }
-    }
+    let created_rels = create_folder_segments(&missing_segments, &norm, |seg_abs| {
+        std::fs::create_dir(seg_abs)
+    })?;
 
     if created_rels.is_empty() {
         return Ok(VaultToolResult {
@@ -2286,6 +2316,110 @@ mod tests {
                 res.is_err(),
                 "expected create_folder to reject invalid path '{bad_path}'"
             );
+        }
+    }
+
+    #[test]
+    fn test_create_folder_rejects_windows_reserved_stems_symlinks_and_rolls_back_mid_loop_failures() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let fs = VaultFs::open(vault_dir).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = SelfWriteTracker::default();
+        let snapshots = SnapshotStore::default();
+
+        // 1. Windows reserved device stems (case-insensitive, with or without extension) are rejected
+        for reserved in ["CON", "Projects/nul.txt", "com1", "LPT9", "aux.md"] {
+            let res = execute_vault_tool_with_deps(
+                &fs,
+                &db,
+                &tracker,
+                &snapshots,
+                "create_folder",
+                json!({ "folder_rel": reserved }),
+                false,
+            );
+            assert!(
+                res.is_err(),
+                "expected create_folder to reject reserved Windows stem '{reserved}'"
+            );
+        }
+        assert!(!fs.root().join("Projects").exists());
+
+        // Non-reserved prefixes like "console" remain allowed
+        let ok_res = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "create_folder",
+            json!({ "folder_rel": "console" }),
+            false,
+        )
+        .unwrap();
+        assert!(ok_res.applied);
+        assert!(fs.root().join("console").is_dir());
+
+        // 2. Mid-loop create_dir failure rolls back all newly created parent directories cleanly
+        let segs = vec![
+            (fs.root().join("RollbackA"), "RollbackA".to_string()),
+            (fs.root().join("RollbackA").join("Sub"), "RollbackA/Sub".to_string()),
+            (
+                fs.root().join("RollbackA").join("Sub").join("Leaf"),
+                "RollbackA/Sub/Leaf".to_string(),
+            ),
+        ];
+        let mut step = 0usize;
+        let rollback_err = create_folder_segments(&segs, "RollbackA/Sub/Leaf", |seg_abs| {
+            step += 1;
+            if step < 3 {
+                std::fs::create_dir(seg_abs)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated mid-loop failure",
+                ))
+            }
+        })
+        .unwrap_err();
+        assert!(rollback_err.contains("RollbackA/Sub/Leaf"));
+        assert!(!fs.root().join("RollbackA").join("Sub").exists());
+        assert!(!fs.root().join("RollbackA").exists());
+
+        // 3. AlreadyExists race against a non-directory rolls back earlier created parent directories
+        let collision_file = fs.root().join("existing_file");
+        std::fs::write(&collision_file, "not a dir").unwrap();
+        let race_segs = vec![
+            (fs.root().join("RaceParent"), "RaceParent".to_string()),
+            (collision_file.clone(), "existing_file".to_string()),
+        ];
+        let race_err = create_folder_segments(&race_segs, "RaceParent/existing_file", |seg_abs| {
+            std::fs::create_dir(seg_abs)
+        })
+        .unwrap_err();
+        assert!(race_err.contains("already exists and is not a directory"));
+        assert!(!fs.root().join("RaceParent").exists());
+
+        // 4. Dangling symlink is rejected cleanly via symlink_metadata without following the target
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                fs.root().join("nonexistent_target"),
+                fs.root().join("dangling_link"),
+            )
+            .unwrap();
+            let sym_err = execute_vault_tool_with_deps(
+                &fs,
+                &db,
+                &tracker,
+                &snapshots,
+                "create_folder",
+                json!({ "folder_rel": "dangling_link/child" }),
+                false,
+            )
+            .unwrap_err();
+            assert!(sym_err.contains("already exists and is not a directory"));
         }
     }
 }

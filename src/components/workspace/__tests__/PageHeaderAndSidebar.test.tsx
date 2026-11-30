@@ -1691,7 +1691,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       useEditorStore.getState().setCommandPaletteOpen(false);
     });
 
-    // Guard B: Settings modal (Ctrl+,) blocks Alt+Left/Right and mouse 3/4
+    // Guard B: Settings modal (Ctrl+,) blocks Alt+Left/Right, mouse 3/4, and Ctrl+J even when focus is outside dialog
     await act(async () => {
       fireEvent.keyDown(window, { key: ",", ctrlKey: true });
     });
@@ -1699,8 +1699,12 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
     fireEvent.mouseUp(window, { button: 3 });
     fireEvent.mouseUp(window, { button: 4 });
+    fireEvent.keyDown(window, { key: "j", ctrlKey: true });
     expect(navBackSpy).not.toHaveBeenCalled();
     expect(navForwardSpy).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("dialog", { name: "笔记 AI 助手" }),
+    ).toBeNull();
 
     // Close Settings modal via Escape
     await act(async () => {

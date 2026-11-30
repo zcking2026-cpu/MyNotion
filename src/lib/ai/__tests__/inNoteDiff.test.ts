@@ -369,4 +369,66 @@ describe("inNoteDiff engine", () => {
     expect(multiEditor.getText()).toContain("Edited cleanly.");
     expect(multiEditor.getText()).toContain("Tail block.");
   });
+
+  it("preserves leading and trailing horizontal spaces on Path B single-line formatted slice edits and reverts in one undo", () => {
+    // 1. Cursor insertion at word boundary with leading space + bold mark
+    const cursorEditor = createTestEditor("hello\n");
+    editors.push(cursorEditor);
+
+    const cursorTarget = resolveEditTargetRange(
+      cursorEditor,
+      { selectionText: "", range: { from: 6, to: 6 }, mode: "slash" },
+      "cursor",
+    );
+    const cursorDiff = computeInNoteDiffHunks(
+      cursorEditor,
+      cursorTarget,
+      " **important**",
+    );
+    expect(cursorDiff.unchanged).toBe(false);
+    expect(cursorDiff.hunks).toHaveLength(1);
+    expect(cursorDiff.hunks[0].kind).toBe("slice");
+    expect(cursorDiff.hunks[0].insertedText).toBe(" **important**");
+
+    expect(
+      applyInNoteDiffHunksToEditor(cursorEditor, cursorDiff.hunks, {
+        applyPendingAsAccepted: true,
+      }),
+    ).toBe(true);
+    expect(cursorEditor.getText()).toBe("hello important");
+    const cursorParaChildren = cursorEditor.getJSON().content?.[0]?.content ?? [];
+    expect(cursorParaChildren).toEqual([
+      { type: "text", text: "hello " },
+      { type: "text", text: "important", marks: [{ type: "bold" }] },
+    ]);
+
+    expect(cursorEditor.commands.undo()).toBe(true);
+    expect(cursorEditor.getText()).toBe("hello");
+
+    // 2. Selection replacement preserving both leading and trailing spaces around formatted text
+    const selEditor = createTestEditor("hello world!\n");
+    editors.push(selEditor);
+
+    const selTarget = resolveEditTargetRange(
+      selEditor,
+      { selectionText: " world", range: { from: 6, to: 12 }, mode: "selection" },
+      "selection",
+    );
+    const selDiff = computeInNoteDiffHunks(
+      selEditor,
+      selTarget,
+      " **critical** ",
+    );
+    expect(selDiff.hunks).toHaveLength(1);
+    expect(selDiff.hunks[0].kind).toBe("slice");
+
+    expect(
+      applyInNoteDiffHunksToEditor(selEditor, selDiff.hunks, {
+        applyPendingAsAccepted: true,
+      }),
+    ).toBe(true);
+    expect(selEditor.getText()).toBe("hello critical !");
+    expect(selEditor.commands.undo()).toBe(true);
+    expect(selEditor.getText()).toBe("hello world!");
+  });
 });

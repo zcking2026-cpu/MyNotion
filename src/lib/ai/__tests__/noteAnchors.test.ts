@@ -242,4 +242,25 @@ describe("noteAnchors engine", () => {
     expect(formatted).toContain(`[${lateFocus.id}]`);
     expect(formatted).toContain("Late focused paragraph 58");
   });
+
+  it("normalizes lowercase [p3] bracket anchors to P3 and stops unclosed inline backtick scans on CRLF blank lines", () => {
+    const known = new Set(["P1", "P2", "P3"]);
+    const input =
+      "Review [p3] and skip [p3](https://example.com). Also `unclosed code\r\n\r\nNext paragraph [p2] and [[#p1]].";
+
+    const segments = parseDiscussAnchors(input, known);
+    const anchors = segments.filter((s) => s.type === "anchor");
+
+    expect(anchors).toEqual([
+      { type: "anchor", blockId: "P3", label: "P3" },
+      { type: "anchor", blockId: "P2", label: "P2" },
+      { type: "anchor", blockId: "P1", label: "P1" },
+    ]);
+
+    const plainText = segments
+      .filter((s) => s.type === "text")
+      .map((s) => s.text)
+      .join("");
+    expect(plainText).toContain("[p3](https://example.com)");
+  });
 });

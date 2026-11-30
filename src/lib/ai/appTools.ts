@@ -642,12 +642,12 @@ export async function executeAppTool(
       if (
         hasLimit &&
         (typeof args.version_retention_limit !== "number" ||
-          !Number.isFinite(args.version_retention_limit) ||
+          !Number.isInteger(args.version_retention_limit) ||
           args.version_retention_limit < 5 ||
           args.version_retention_limit > 200)
       ) {
         return errorResult(
-          "Argument 'version_retention_limit' must be a number between 5 and 200.",
+          "Argument 'version_retention_limit' must be an integer between 5 and 200.",
         );
       }
 
@@ -670,7 +670,7 @@ export async function executeAppTool(
       }
       if (hasLimit) {
         await host.setVersionRetentionLimit(
-          Math.round(args.version_retention_limit as number),
+          args.version_retention_limit as number,
         );
       }
 

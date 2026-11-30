@@ -540,7 +540,9 @@ export function AiWorkspaceView({
       vs.navCurrent?.kind === "ai_hub" &&
       (vs.navCurrent.sessionId ?? null) !== (sessionId ?? null)
     ) {
-      vs.openAiHub(sessionId);
+      vs.openAiHub(sessionId, { syncActivator: false });
+    }
+    if (useVaultStore.getState().pendingAiHubSessionId !== null) {
       vs.clearPendingAiHubSessionId();
     }
   }, []);
@@ -744,9 +746,13 @@ export function AiWorkspaceView({
     if (agentStatus !== "idle") {
       return;
     }
-    syncNavHubSession(sessionId);
     try {
       await selectSession(sessionId);
+      const aiState = useAiStore.getState();
+      if (aiState.chatError || aiState.activeSessionId !== sessionId) {
+        return;
+      }
+      syncNavHubSession(sessionId);
     } catch (err) {
       reportWorkspaceError(err);
     }

@@ -180,6 +180,7 @@ export function extractCandidatePathsFromTool(
   };
 
   add(args.rel_path);
+  add(args.folder_rel);
   add(args.from_rel);
   add(args.to_rel);
   add(args.target_rel_path);
