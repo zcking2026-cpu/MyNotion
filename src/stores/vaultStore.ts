@@ -9,6 +9,7 @@ import {
   sanitizePageSlug,
 } from "../lib/pageTree";
 import { useEditorStore } from "./editorStore";
+import { useInNoteAiStore } from "./inNoteAiStore";
 import {
   applyMoveNote,
   createFolder as apiCreateFolder,
@@ -43,9 +44,16 @@ const UNTITLED_STEM_RE = /^Untitled(?:-\d+)?$/i;
 export type FolderViewMode = "documents" | "table" | "kanban";
 
 export type NavEntry =
-  | { kind: "note"; relPath: string }
+  | {
+      kind: "note";
+      relPath: string;
+      anchorBlockId?: string;
+      anchorSnippet?: string;
+    }
   | { kind: "virtual_note"; childDirRel: string; title: string }
-  | { kind: "folder_view"; folderRel: string; mode: "table" | "kanban" };
+  | { kind: "folder_view"; folderRel: string; mode: "table" | "kanban" }
+  | { kind: "ai_hub"; sessionId?: string | null }
+  | { kind: "in_note_ai_chat"; relPath: string; chatId: string };
 
 export interface TabConflict {
   diskContent: string;
@@ -120,6 +128,19 @@ export interface VaultState {
   navBackStack: NavEntry[];
   navForwardStack: NavEntry[];
   navCurrent: NavEntry | null;
+  aiHubOpen: boolean;
+  pendingAiHubSessionId: string | null;
+  pendingInNoteChatRestore: {
+    chatId: string;
+    relPath: string;
+    nonce: number;
+  } | null;
+  pendingAnchorHighlight: {
+    relPath: string;
+    blockId: string;
+    snippet?: string;
+    nonce: number;
+  } | null;
   isLoadingVault: boolean;
   vaultError: string | null;
   lastFsSyncAt: number;
@@ -175,6 +196,20 @@ export interface VaultState {
   openFolderView: (folderRel: string, mode?: FolderViewMode) => void;
   closeFolderView: () => void;
 
+  openAiHub: (sessionId?: string | null) => void;
+  closeAiHub: () => void;
+  clearPendingAiHubSessionId: () => void;
+  jumpToNoteAnchorFromDiscuss: (params: {
+    relPath: string;
+    tabId: string;
+    pane: "primary" | "split";
+    chatId: string;
+    anchorBlockId: string;
+    anchorSnippet: string;
+  }) => void;
+  clearPendingInNoteChatRestore: () => void;
+  clearPendingAnchorHighlight: () => void;
+
   inspectAffectedOpenTabs: (paths: string[]) => AffectedTabStatus[];
   prepareTabsForAiMutation: (
     paths: string[],
@@ -203,6 +238,16 @@ let navStepQueue: Promise<unknown> = Promise.resolve();
 let navEpoch = 0;
 let navRestoreDepth = 0;
 let tabSequence = 0;
+let navSignalNonce = 0;
+
+type AiHubSessionActivator = (sessionId: string) => void;
+let aiHubSessionActivator: AiHubSessionActivator | null = null;
+
+export function registerAiHubSessionActivator(
+  activator: AiHubSessionActivator | null,
+): void {
+  aiHubSessionActivator = activator;
+}
 
 function findInFlightMoveForTab(
   tabId: string,
@@ -454,7 +499,17 @@ function favoritesSettingKey(vaultHash: string | null, vaultPath: string | null)
 
 function normalizeNavEntry(entry: NavEntry): NavEntry {
   if (entry.kind === "note") {
-    return { kind: "note", relPath: normalizeVaultPath(entry.relPath) };
+    const normalized: Extract<NavEntry, { kind: "note" }> = {
+      kind: "note",
+      relPath: normalizeVaultPath(entry.relPath),
+    };
+    if (entry.anchorBlockId !== undefined) {
+      normalized.anchorBlockId = entry.anchorBlockId;
+    }
+    if (entry.anchorSnippet !== undefined) {
+      normalized.anchorSnippet = entry.anchorSnippet;
+    }
+    return normalized;
   }
   if (entry.kind === "virtual_note") {
     return {
@@ -463,10 +518,23 @@ function normalizeNavEntry(entry: NavEntry): NavEntry {
       title: entry.title,
     };
   }
+  if (entry.kind === "folder_view") {
+    return {
+      kind: "folder_view",
+      folderRel: normalizeVaultPath(entry.folderRel),
+      mode: entry.mode,
+    };
+  }
+  if (entry.kind === "ai_hub") {
+    return {
+      kind: "ai_hub",
+      sessionId: entry.sessionId ?? null,
+    };
+  }
   return {
-    kind: "folder_view",
-    folderRel: normalizeVaultPath(entry.folderRel),
-    mode: entry.mode,
+    kind: "in_note_ai_chat",
+    relPath: normalizeVaultPath(entry.relPath),
+    chatId: entry.chatId,
   };
 }
 
@@ -480,7 +548,8 @@ function navEntryEquals(a: NavEntry | null, b: NavEntry | null): boolean {
   if (a.kind === "note" && b.kind === "note") {
     return (
       normalizeVaultPath(a.relPath).toLowerCase() ===
-      normalizeVaultPath(b.relPath).toLowerCase()
+        normalizeVaultPath(b.relPath).toLowerCase() &&
+      (a.anchorBlockId ?? "") === (b.anchorBlockId ?? "")
     );
   }
   if (a.kind === "virtual_note" && b.kind === "virtual_note") {
@@ -495,7 +564,89 @@ function navEntryEquals(a: NavEntry | null, b: NavEntry | null): boolean {
         normalizeVaultPath(b.folderRel).toLowerCase() && a.mode === b.mode
     );
   }
+  if (a.kind === "ai_hub" && b.kind === "ai_hub") {
+    return (a.sessionId ?? null) === (b.sessionId ?? null);
+  }
+  if (a.kind === "in_note_ai_chat" && b.kind === "in_note_ai_chat") {
+    return (
+      a.chatId === b.chatId &&
+      normalizeVaultPath(a.relPath).toLowerCase() ===
+        normalizeVaultPath(b.relPath).toLowerCase()
+    );
+  }
   return false;
+}
+
+function remapNavEntryPath(
+  entry: NavEntry,
+  remapPath: (relPath: string) => string,
+  options?: {
+    remapVirtual?: (
+      entry: Extract<NavEntry, { kind: "virtual_note" }>,
+    ) => NavEntry;
+    remapFolder?: (folderRel: string) => string;
+  },
+): NavEntry {
+  if (entry.kind === "note") {
+    const normRel = normalizeVaultPath(entry.relPath);
+    const nextRel = normalizeVaultPath(remapPath(normRel));
+    if (!nextRel || nextRel === normRel) {
+      return entry;
+    }
+    return normalizeNavEntry({ ...entry, relPath: nextRel });
+  }
+  if (entry.kind === "in_note_ai_chat") {
+    const normRel = normalizeVaultPath(entry.relPath);
+    const nextRel = normalizeVaultPath(remapPath(normRel));
+    if (!nextRel || nextRel === normRel) {
+      return entry;
+    }
+    return { ...entry, relPath: nextRel };
+  }
+  if (entry.kind === "virtual_note") {
+    return options?.remapVirtual ? options.remapVirtual(entry) : entry;
+  }
+  if (entry.kind === "folder_view") {
+    if (!options?.remapFolder) {
+      return entry;
+    }
+    const normFolder = normalizeVaultPath(entry.folderRel);
+    const nextFolder = normalizeVaultPath(options.remapFolder(normFolder));
+    return nextFolder !== normFolder
+      ? { ...entry, folderRel: nextFolder }
+      : entry;
+  }
+  return entry;
+}
+
+function isNavEntryDeleted(
+  entry: NavEntry,
+  isDeletedPath: (path: string) => boolean,
+): boolean {
+  if (entry.kind === "note" || entry.kind === "in_note_ai_chat") {
+    return isDeletedPath(entry.relPath);
+  }
+  if (entry.kind === "virtual_note") {
+    return (
+      isDeletedPath(entry.childDirRel) ||
+      isDeletedPath(`${entry.childDirRel}.md`)
+    );
+  }
+  if (entry.kind === "ai_hub") {
+    return false;
+  }
+  return isDeletedPath(entry.folderRel);
+}
+
+function pruneNavEntriesForDeletedPath(
+  entries: NavEntry[],
+  isDeletedPath: (path: string) => boolean,
+  excludeTail?: NavEntry | null,
+): NavEntry[] {
+  return collapseNavStack(
+    entries.filter((e) => !isNavEntryDeleted(e, isDeletedPath)),
+    excludeTail,
+  );
 }
 
 function entryForTab(tab: OpenNoteTab): NavEntry {
@@ -539,6 +690,17 @@ function pruneDeletedNavState(
     navBackStack: NavEntry[];
     navForwardStack: NavEntry[];
     navCurrent: NavEntry | null;
+    pendingInNoteChatRestore: {
+      chatId: string;
+      relPath: string;
+      nonce: number;
+    } | null;
+    pendingAnchorHighlight: {
+      relPath: string;
+      blockId: string;
+      snippet?: string;
+      nonce: number;
+    } | null;
   },
   nextTabs: OpenNoteTab[],
   nextActive: string | null,
@@ -550,22 +712,20 @@ function pruneDeletedNavState(
   navBackStack: NavEntry[];
   navForwardStack: NavEntry[];
   navCurrent: NavEntry | null;
+  pendingInNoteChatRestore: {
+    chatId: string;
+    relPath: string;
+    nonce: number;
+  } | null;
+  pendingAnchorHighlight: {
+    relPath: string;
+    blockId: string;
+    snippet?: string;
+    nonce: number;
+  } | null;
 } {
-  const isNavEntryDeleted = (entry: NavEntry): boolean => {
-    if (entry.kind === "note") {
-      return isDeletedPath(entry.relPath);
-    }
-    if (entry.kind === "virtual_note") {
-      return (
-        isDeletedPath(entry.childDirRel) ||
-        isDeletedPath(`${entry.childDirRel}.md`)
-      );
-    }
-    return isDeletedPath(entry.folderRel);
-  };
-
   let nextNavCurrent = state.navCurrent;
-  if (nextNavCurrent && isNavEntryDeleted(nextNavCurrent)) {
+  if (nextNavCurrent && isNavEntryDeleted(nextNavCurrent, isDeletedPath)) {
     const nextFgId =
       nextFocused === "split" && nextSplit ? nextSplit : nextActive;
     const nextFgTab = nextFgId
@@ -584,15 +744,27 @@ function pruneDeletedNavState(
   }
 
   return {
-    navBackStack: collapseNavStack(
-      state.navBackStack.filter((e) => !isNavEntryDeleted(e)),
+    navBackStack: pruneNavEntriesForDeletedPath(
+      state.navBackStack,
+      isDeletedPath,
       nextNavCurrent,
     ),
-    navForwardStack: collapseNavStack(
-      state.navForwardStack.filter((e) => !isNavEntryDeleted(e)),
+    navForwardStack: pruneNavEntriesForDeletedPath(
+      state.navForwardStack,
+      isDeletedPath,
       nextNavCurrent,
     ),
     navCurrent: nextNavCurrent,
+    pendingInNoteChatRestore:
+      state.pendingInNoteChatRestore &&
+      isDeletedPath(state.pendingInNoteChatRestore.relPath)
+        ? null
+        : state.pendingInNoteChatRestore,
+    pendingAnchorHighlight:
+      state.pendingAnchorHighlight &&
+      isDeletedPath(state.pendingAnchorHighlight.relPath)
+        ? null
+        : state.pendingAnchorHighlight,
   };
 }
 
@@ -663,6 +835,19 @@ function createInitialDataState() {
     navBackStack: [] as NavEntry[],
     navForwardStack: [] as NavEntry[],
     navCurrent: null as NavEntry | null,
+    aiHubOpen: false,
+    pendingAiHubSessionId: null as string | null,
+    pendingInNoteChatRestore: null as {
+      chatId: string;
+      relPath: string;
+      nonce: number;
+    } | null,
+    pendingAnchorHighlight: null as {
+      relPath: string;
+      blockId: string;
+      snippet?: string;
+      nonce: number;
+    } | null,
     isLoadingVault: false,
     vaultError: null as string | null,
     lastFsSyncAt: 0,
@@ -800,6 +985,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
   async function activateLoadedVault(info: VaultInfo): Promise<VaultInfo> {
     clearAllTimers();
+    useInNoteAiStore.getState().clearAll();
     set({
       vaultPath: info.root_path,
       vaultHash: info.vault_hash,
@@ -813,6 +999,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
       navBackStack: [],
       navForwardStack: [],
       navCurrent: null,
+      aiHubOpen: false,
+      pendingAiHubSessionId: null,
+      pendingInNoteChatRestore: null,
+      pendingAnchorHighlight: null,
       favorites: [],
       vaultError: null,
       isLoadingVault: false,
@@ -971,6 +1161,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
       splitTabId: targetPane === "split" ? targetTab.id : state.splitTabId,
       focusedPane: targetPane,
       activeFolderView: null,
+      aiHubOpen: false,
+      ...(navRestoreDepth === 0
+        ? {
+            pendingInNoteChatRestore: null,
+            pendingAnchorHighlight: null,
+          }
+        : {}),
       notesCatalog: mergeNotesCatalog(
         state.tree,
         [],
@@ -1030,11 +1227,67 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
   async function activateNavEntry(
     entry: NavEntry,
+    runEpoch: number,
   ): Promise<"ok" | "blocked" | "missing"> {
+    if (runEpoch !== navEpoch) {
+      return "blocked";
+    }
     const stateBefore = get();
     const targetPane = stateBefore.focusedPane;
 
+    if (entry.kind === "ai_hub") {
+      const sessionId = entry.sessionId ?? null;
+      set({
+        aiHubOpen: true,
+        pendingAiHubSessionId: sessionId,
+        pendingInNoteChatRestore: null,
+        pendingAnchorHighlight: null,
+      });
+      if (sessionId) {
+        aiHubSessionActivator?.(sessionId);
+      }
+      return "ok";
+    }
+
+    if (entry.kind === "in_note_ai_chat") {
+      const saved = useInNoteAiStore.getState().getSession(entry.chatId);
+      if (!saved) {
+        return "missing";
+      }
+      const paneToUse: "primary" | "split" =
+        saved.pane === "split" && stateBefore.splitTabId
+          ? "split"
+          : targetPane;
+      let opened: OpenNoteTab | null = null;
+      try {
+        opened = await get().openNoteTab(entry.relPath, {
+          pane: paneToUse,
+        });
+      } catch {
+        useInNoteAiStore.getState().removeByNotePath(entry.relPath);
+        return "missing";
+      }
+      if (!opened || runEpoch !== navEpoch) {
+        return "blocked";
+      }
+      navSignalNonce += 1;
+      set({
+        aiHubOpen: false,
+        pendingAnchorHighlight: null,
+        pendingInNoteChatRestore: {
+          chatId: entry.chatId,
+          relPath: normalizeVaultPath(opened.relPath),
+          nonce: navSignalNonce,
+        },
+      });
+      return "ok";
+    }
+
     if (entry.kind === "folder_view") {
+      set({
+        pendingInNoteChatRestore: null,
+        pendingAnchorHighlight: null,
+      });
       get().openFolderView(entry.folderRel, entry.mode);
       return "ok";
     }
@@ -1046,18 +1299,26 @@ export const useVaultStore = create<VaultState>((set, get) => {
         entry.title,
         { pane: targetPane },
       );
+      if (runEpoch !== navEpoch) {
+        return "blocked";
+      }
       const after = get();
       const activeId =
         targetPane === "split" ? after.splitTabId : after.activeTabId;
       const activeTab = after.openTabs.find((t) => t.id === activeId);
       if (
         after.activeFolderView !== null ||
+        after.aiHubOpen ||
         !activeTab ||
         activeTab.id !== opened.id ||
         activeTab.relPath.toLowerCase() !== expectedRel.toLowerCase()
       ) {
         return "blocked";
       }
+      set({
+        pendingInNoteChatRestore: null,
+        pendingAnchorHighlight: null,
+      });
       return "ok";
     }
 
@@ -1065,8 +1326,26 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const opened = await get().openNoteTab(entry.relPath, {
         pane: targetPane,
       });
-      if (!opened) {
+      if (!opened || runEpoch !== navEpoch) {
         return "blocked";
+      }
+      if (entry.anchorBlockId) {
+        navSignalNonce += 1;
+        set({
+          aiHubOpen: false,
+          pendingInNoteChatRestore: null,
+          pendingAnchorHighlight: {
+            relPath: normalizeVaultPath(opened.relPath),
+            blockId: entry.anchorBlockId,
+            snippet: entry.anchorSnippet,
+            nonce: navSignalNonce,
+          },
+        });
+      } else {
+        set({
+          pendingInNoteChatRestore: null,
+          pendingAnchorHighlight: null,
+        });
       }
       return "ok";
     } catch {
@@ -1119,7 +1398,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           continue;
         }
 
-        const outcome = await activateNavEntry(candidate);
+        const outcome = await activateNavEntry(candidate, runEpoch);
         if (runEpoch !== navEpoch) {
           return false;
         }
@@ -1146,21 +1425,31 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
 
         set((s) => {
-          const liveTarget: NavEntry =
-            candidate.kind === "folder_view"
-              ? normalizeNavEntry(candidate)
-              : (() => {
-                  const fgId =
-                    s.focusedPane === "split" && s.splitTabId
-                      ? s.splitTabId
-                      : s.activeTabId;
-                  const fgTab = fgId
-                    ? s.openTabs.find((t) => t.id === fgId)
-                    : undefined;
-                  return fgTab
-                    ? entryForTab(fgTab)
-                    : normalizeNavEntry(candidate);
-                })();
+          const liveTarget: NavEntry = (() => {
+            if (
+              candidate.kind === "folder_view" ||
+              candidate.kind === "ai_hub"
+            ) {
+              return normalizeNavEntry(candidate);
+            }
+            const fgId =
+              s.focusedPane === "split" && s.splitTabId
+                ? s.splitTabId
+                : s.activeTabId;
+            const fgTab = fgId
+              ? s.openTabs.find((t) => t.id === fgId)
+              : undefined;
+            if (
+              candidate.kind === "in_note_ai_chat" ||
+              (candidate.kind === "note" && candidate.anchorBlockId !== undefined)
+            ) {
+              return normalizeNavEntry({
+                ...candidate,
+                relPath: fgTab ? fgTab.relPath : candidate.relPath,
+              });
+            }
+            return fgTab ? entryForTab(fgTab) : normalizeNavEntry(candidate);
+          })();
 
           const curSource = isBack ? s.navBackStack : s.navForwardStack;
           const poppedSource =
@@ -1287,6 +1576,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         return false;
       }
       clearAllTimers();
+      useInNoteAiStore.getState().clearAll();
       set({
         ...createInitialDataState(),
         recentVaults: get().recentVaults,
@@ -1557,6 +1847,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         splitTabId: targetPane === "split" ? nextTab.id : state.splitTabId,
         focusedPane: targetPane,
         activeFolderView: null,
+        aiHubOpen: false,
       }));
       recordNavEntry(entryForTab(nextTab));
     },
@@ -1602,7 +1893,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const nextFocused = nextSplit ? state.focusedPane : "primary";
         let nextNavCurrent = state.navCurrent;
         let nextNavBackStack = state.navBackStack;
-        if (!state.activeFolderView) {
+        if (!state.activeFolderView && !state.aiHubOpen) {
           const nextForegroundId =
             nextFocused === "split" && nextSplit ? nextSplit : nextActive;
           const nextForegroundTab = nextForegroundId
@@ -2240,6 +2531,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
 
       await apiDeleteVaultEntry(norm);
+      useInNoteAiStore.getState().removeByNotePath(norm);
       for (const tab of affected) {
         deletedTabIds.add(tab.id);
       }
@@ -2453,15 +2745,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
               }
             }
             movedNoteMap.set(finalFrom.toLowerCase(), finalTo);
-            const remapMovedNavEntry = (entry: NavEntry): NavEntry => {
-              if (entry.kind !== "note") {
-                return entry;
-              }
-              const mapped = movedNoteMap.get(
-                normalizeVaultPath(entry.relPath).toLowerCase(),
-              );
-              return mapped ? { kind: "note", relPath: mapped } : entry;
-            };
+            const remapPath = (relPath: string): string =>
+              movedNoteMap.get(normalizeVaultPath(relPath).toLowerCase()) ??
+              relPath;
+            const remapMovedNavEntry = (entry: NavEntry): NavEntry =>
+              remapNavEntryPath(entry, remapPath);
             const nextNavCurrent = state.navCurrent
               ? remapMovedNavEntry(state.navCurrent)
               : null;
@@ -2478,6 +2766,22 @@ export const useVaultStore = create<VaultState>((set, get) => {
                 nextNavCurrent,
               ),
               navCurrent: nextNavCurrent,
+              pendingInNoteChatRestore: state.pendingInNoteChatRestore
+                ? {
+                    ...state.pendingInNoteChatRestore,
+                    relPath: normalizeVaultPath(
+                      remapPath(state.pendingInNoteChatRestore.relPath),
+                    ),
+                  }
+                : null,
+              pendingAnchorHighlight: state.pendingAnchorHighlight
+                ? {
+                    ...state.pendingAnchorHighlight,
+                    relPath: normalizeVaultPath(
+                      remapPath(state.pendingAnchorHighlight.relPath),
+                    ),
+                  }
+                : null,
               notesCatalog: mergeNotesCatalog(
                 state.tree,
                 [],
@@ -2486,6 +2790,16 @@ export const useVaultStore = create<VaultState>((set, get) => {
               ),
             };
           });
+          useInNoteAiStore
+            .getState()
+            .renameNotePath(receipt.from_rel, receipt.to_rel);
+          for (const p of plan.affected_files) {
+            if (p.previous_rel_path) {
+              useInNoteAiStore
+                .getState()
+                .renameNotePath(p.previous_rel_path, p.rel_path);
+            }
+          }
         } finally {
           finishMoveFlight(moveFlight);
         }
@@ -2911,68 +3225,55 @@ export const useVaultStore = create<VaultState>((set, get) => {
                   }
                 : state.activeFolderView;
 
-            const remapSubtreeNavEntry = (entry: NavEntry): NavEntry => {
-              if (entry.kind === "note") {
-                const normRel = normalizeVaultPath(entry.relPath);
-                const moved = movedByFromLower.get(normRel.toLowerCase());
-                if (moved) {
-                  return { kind: "note", relPath: moved.toRel };
-                }
-                if (oldDirPrefix && newDirPrefix) {
-                  const remapped = remapPathPrefix(
-                    normRel,
-                    oldDirPrefix,
-                    newDirPrefix,
-                  );
-                  if (remapped !== normRel) {
-                    return { kind: "note", relPath: remapped };
-                  }
-                }
-                return entry;
-              }
-              if (entry.kind === "virtual_note") {
-                const normDir = normalizeVaultPath(entry.childDirRel).replace(
-                  /\.md$/i,
-                  "",
-                );
-                const movedVirtual = movedByFromLower.get(
-                  `${normDir.toLowerCase()}.md`,
-                );
-                if (movedVirtual) {
-                  return { kind: "note", relPath: movedVirtual.toRel };
-                }
-                if (oldDirPrefix && newDirPrefix) {
-                  const remappedDir = remapPathPrefix(
-                    normDir,
-                    oldDirPrefix,
-                    newDirPrefix,
-                  );
-                  if (remappedDir !== normDir) {
-                    const isRootDir =
-                      normDir.toLowerCase() === oldDirPrefix.toLowerCase();
-                    return {
-                      kind: "virtual_note",
-                      childDirRel: remappedDir,
-                      title:
-                        isRootDir && trimmedTitle ? trimmedTitle : entry.title,
-                    };
-                  }
-                }
-                return entry;
+            const remapSubtreePath = (relPath: string): string => {
+              const normRel = normalizeVaultPath(relPath);
+              const moved = movedByFromLower.get(normRel.toLowerCase());
+              if (moved) {
+                return moved.toRel;
               }
               if (oldDirPrefix && newDirPrefix) {
-                const normFolder = normalizeVaultPath(entry.folderRel);
-                const remappedFolder = remapPathPrefix(
-                  normFolder,
-                  oldDirPrefix,
-                  newDirPrefix,
-                );
-                if (remappedFolder !== normFolder) {
-                  return { ...entry, folderRel: remappedFolder };
-                }
+                return remapPathPrefix(normRel, oldDirPrefix, newDirPrefix);
               }
-              return entry;
+              return normRel;
             };
+
+            const remapSubtreeNavEntry = (entry: NavEntry): NavEntry =>
+              remapNavEntryPath(entry, remapSubtreePath, {
+                remapVirtual: (vEntry) => {
+                  const normDir = normalizeVaultPath(vEntry.childDirRel).replace(
+                    /\.md$/i,
+                    "",
+                  );
+                  const movedVirtual = movedByFromLower.get(
+                    `${normDir.toLowerCase()}.md`,
+                  );
+                  if (movedVirtual) {
+                    return { kind: "note", relPath: movedVirtual.toRel };
+                  }
+                  if (oldDirPrefix && newDirPrefix) {
+                    const remappedDir = remapPathPrefix(
+                      normDir,
+                      oldDirPrefix,
+                      newDirPrefix,
+                    );
+                    if (remappedDir !== normDir) {
+                      const isRootDir =
+                        normDir.toLowerCase() === oldDirPrefix.toLowerCase();
+                      return {
+                        kind: "virtual_note",
+                        childDirRel: remappedDir,
+                        title:
+                          isRootDir && trimmedTitle ? trimmedTitle : vEntry.title,
+                      };
+                    }
+                  }
+                  return vEntry;
+                },
+                remapFolder: (folderRel) =>
+                  oldDirPrefix && newDirPrefix
+                    ? remapPathPrefix(folderRel, oldDirPrefix, newDirPrefix)
+                    : folderRel,
+              });
 
             const nextNavCurrent = state.navCurrent
               ? remapSubtreeNavEntry(state.navCurrent)
@@ -2992,6 +3293,22 @@ export const useVaultStore = create<VaultState>((set, get) => {
                 nextNavCurrent,
               ),
               navCurrent: nextNavCurrent,
+              pendingInNoteChatRestore: state.pendingInNoteChatRestore
+                ? {
+                    ...state.pendingInNoteChatRestore,
+                    relPath: remapSubtreePath(
+                      state.pendingInNoteChatRestore.relPath,
+                    ),
+                  }
+                : null,
+              pendingAnchorHighlight: state.pendingAnchorHighlight
+                ? {
+                    ...state.pendingAnchorHighlight,
+                    relPath: remapSubtreePath(
+                      state.pendingAnchorHighlight.relPath,
+                    ),
+                  }
+                : null,
               lastFsSyncAt: Date.now(),
               notesCatalog: mergeNotesCatalog(
                 state.tree,
@@ -3001,6 +3318,18 @@ export const useVaultStore = create<VaultState>((set, get) => {
               ),
             };
           });
+          for (const [fromLower, moved] of movedByFromLower.entries()) {
+            useInNoteAiStore.getState().renameNotePath(fromLower, moved.toRel);
+          }
+          if (
+            oldDirPrefix &&
+            newDirPrefix &&
+            oldDirPrefix.toLowerCase() !== newDirPrefix.toLowerCase()
+          ) {
+            useInNoteAiStore
+              .getState()
+              .renameNotePath(oldDirPrefix, newDirPrefix);
+          }
           resolvedToRel = toNoteRel ?? newDirPrefix;
         } finally {
           finishMoveFlight(moveFlight);
@@ -3296,6 +3625,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
         deleteErr = err;
       } finally {
         if (deletedNote || deletedDir) {
+          if (deletedNote && noteNorm) {
+            useInNoteAiStore.getState().removeByNotePath(noteNorm);
+          }
+          if (deletedDir && dirNorm) {
+            useInNoteAiStore.getState().removeByNotePath(dirNorm);
+          }
           const isDeletedPath = (path: string): boolean => {
             const lower = normalizeVaultPath(path).toLowerCase();
             if (deletedNote && noteLower && lower === noteLower) {
@@ -3412,9 +3747,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
         },
         activeFolderView:
           mode === "documents" ? null : { folderRel: normFolder, mode },
+        aiHubOpen: mode === "documents" ? state.aiHubOpen : false,
       }));
       if (mode === "documents") {
-        recordActiveTabFallback();
+        if (!get().aiHubOpen) {
+          recordActiveTabFallback();
+        }
       } else {
         recordNavEntry({ kind: "folder_view", folderRel: normFolder, mode });
       }
@@ -3457,6 +3795,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           resolvedMode === "documents"
             ? null
             : { folderRel: normFolder, mode: resolvedMode },
+        aiHubOpen: false,
       }));
       if (resolvedMode === "documents") {
         recordActiveTabFallback();
@@ -3472,6 +3811,136 @@ export const useVaultStore = create<VaultState>((set, get) => {
     closeFolderView: () => {
       set({ activeFolderView: null });
       recordActiveTabFallback();
+    },
+
+    openAiHub: (sessionId?: string | null) => {
+      const current = get();
+      if (current.navCurrent?.kind === "ai_hub") {
+        if (sessionId === undefined && current.aiHubOpen) {
+          return;
+        }
+        const resolvedSessionId =
+          sessionId !== undefined
+            ? (sessionId ?? null)
+            : (current.navCurrent.sessionId ?? null);
+        set({
+          aiHubOpen: true,
+          navCurrent: { kind: "ai_hub", sessionId: resolvedSessionId },
+          pendingAiHubSessionId: resolvedSessionId,
+          pendingInNoteChatRestore: null,
+          pendingAnchorHighlight: null,
+          ...(sessionId !== undefined ? { navForwardStack: [] } : {}),
+        });
+        if (resolvedSessionId) {
+          aiHubSessionActivator?.(resolvedSessionId);
+        }
+        return;
+      }
+
+      const nextEntry: NavEntry = {
+        kind: "ai_hub",
+        sessionId: sessionId ?? null,
+      };
+      set((state) => ({
+        aiHubOpen: true,
+        navBackStack: state.navCurrent
+          ? collapseNavStack([...state.navBackStack, state.navCurrent], nextEntry)
+          : state.navBackStack,
+        navForwardStack: [],
+        navCurrent: nextEntry,
+        pendingAiHubSessionId: sessionId ?? null,
+        pendingInNoteChatRestore: null,
+        pendingAnchorHighlight: null,
+      }));
+      if (sessionId) {
+        aiHubSessionActivator?.(sessionId);
+      }
+    },
+
+    closeAiHub: () => {
+      if (!get().aiHubOpen) {
+        return;
+      }
+      set({ aiHubOpen: false });
+      const state = get();
+      if (state.activeFolderView && state.activeFolderView.mode !== "documents") {
+        recordNavEntry({
+          kind: "folder_view",
+          folderRel: state.activeFolderView.folderRel,
+          mode: state.activeFolderView.mode,
+        });
+      } else {
+        recordActiveTabFallback();
+      }
+    },
+
+    clearPendingAiHubSessionId: () => {
+      set({ pendingAiHubSessionId: null });
+    },
+
+    jumpToNoteAnchorFromDiscuss: (params) => {
+      const normRel = normalizeVaultPath(params.relPath);
+      if (!normRel || !params.chatId.trim() || !params.anchorBlockId.trim()) {
+        return;
+      }
+      const chatEntry: NavEntry = {
+        kind: "in_note_ai_chat",
+        relPath: normRel,
+        chatId: params.chatId,
+      };
+      const anchorEntry: NavEntry = normalizeNavEntry({
+        kind: "note",
+        relPath: normRel,
+        anchorBlockId: params.anchorBlockId,
+        anchorSnippet: params.anchorSnippet,
+      });
+
+      navSignalNonce += 1;
+      const nonce = navSignalNonce;
+
+      set((state) => {
+        const cur = state.navCurrent;
+        const shouldPushCurBeforeChat =
+          cur !== null &&
+          !navEntryEquals(cur, chatEntry) &&
+          !(
+            cur.kind === "note" &&
+            normalizeVaultPath(cur.relPath).toLowerCase() ===
+              normRel.toLowerCase()
+          );
+        const baseBack = shouldPushCurBeforeChat
+          ? [...state.navBackStack, cur]
+          : state.navBackStack;
+        const hasTab = state.openTabs.some((t) => t.id === params.tabId);
+
+        return {
+          aiHubOpen: false,
+          activeFolderView: null,
+          ...(hasTab
+            ? params.pane === "split"
+              ? { splitTabId: params.tabId, focusedPane: "split" as const }
+              : { activeTabId: params.tabId, focusedPane: "primary" as const }
+            : {}),
+          navBackStack: collapseNavStack([...baseBack, chatEntry], anchorEntry),
+          navForwardStack: [],
+          navCurrent: anchorEntry,
+          pendingInNoteChatRestore: null,
+          pendingAnchorHighlight: {
+            relPath: normRel,
+            blockId: params.anchorBlockId,
+            snippet: params.anchorSnippet,
+            nonce,
+          },
+        };
+      });
+    },
+
+    clearPendingInNoteChatRestore: () => {
+      set({ pendingInNoteChatRestore: null });
+    },
+
+    clearPendingAnchorHighlight: () => {
+      set({ pendingAnchorHighlight: null });
     },
 
     inspectAffectedOpenTabs: (paths: string[]) => {
@@ -3608,14 +4077,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
             // Fall through to normal path check if destination cannot be read
           }
         }
-        const remapAiMoved = (entry: NavEntry): NavEntry => {
-          if (entry.kind !== "note") {
-            return entry;
-          }
-          return normalizeVaultPath(entry.relPath).toLowerCase() === fromLower
-            ? { kind: "note", relPath: toClean }
-            : entry;
-        };
+        const remapAiPath = (relPath: string): string =>
+          normalizeVaultPath(relPath).toLowerCase() === fromLower
+            ? toClean
+            : relPath;
+        const remapAiMoved = (entry: NavEntry): NavEntry =>
+          remapNavEntryPath(entry, remapAiPath);
         set((state) => {
           const nextCurrent = state.navCurrent
             ? remapAiMoved(state.navCurrent)
@@ -3630,8 +4097,27 @@ export const useVaultStore = create<VaultState>((set, get) => {
               nextCurrent,
             ),
             navCurrent: nextCurrent,
+            pendingInNoteChatRestore: state.pendingInNoteChatRestore
+              ? {
+                  ...state.pendingInNoteChatRestore,
+                  relPath: normalizeVaultPath(
+                    remapAiPath(state.pendingInNoteChatRestore.relPath),
+                  ),
+                }
+              : null,
+            pendingAnchorHighlight: state.pendingAnchorHighlight
+              ? {
+                  ...state.pendingAnchorHighlight,
+                  relPath: normalizeVaultPath(
+                    remapAiPath(state.pendingAnchorHighlight.relPath),
+                  ),
+                }
+              : null,
           };
         });
+        useInNoteAiStore
+          .getState()
+          .renameNotePath(movedFromTo.fromRel, movedFromTo.toRel);
       }
 
       // 2. Close clean deleted tabs or flag dirty deleted tabs
@@ -3639,24 +4125,38 @@ export const useVaultStore = create<VaultState>((set, get) => {
         deletedPaths.map((p) => normalizeVaultPath(p).toLowerCase()).filter(Boolean),
       );
       if (deletedLowerSet.size > 0) {
+        for (const delPath of deletedPaths) {
+          useInNoteAiStore.getState().removeByNotePath(delPath);
+        }
+        const isAiDeletedPath = (path: string): boolean =>
+          deletedLowerSet.has(normalizeVaultPath(path).toLowerCase());
         set((state) => {
-          const isAiDeleted = (entry: NavEntry): boolean =>
-            entry.kind === "note" &&
-            deletedLowerSet.has(normalizeVaultPath(entry.relPath).toLowerCase());
           const nextCurrent =
-            state.navCurrent && isAiDeleted(state.navCurrent)
+            state.navCurrent && isNavEntryDeleted(state.navCurrent, isAiDeletedPath)
               ? null
               : state.navCurrent;
           return {
-            navBackStack: collapseNavStack(
-              state.navBackStack.filter((e) => !isAiDeleted(e)),
+            navBackStack: pruneNavEntriesForDeletedPath(
+              state.navBackStack,
+              isAiDeletedPath,
               nextCurrent,
             ),
-            navForwardStack: collapseNavStack(
-              state.navForwardStack.filter((e) => !isAiDeleted(e)),
+            navForwardStack: pruneNavEntriesForDeletedPath(
+              state.navForwardStack,
+              isAiDeletedPath,
               nextCurrent,
             ),
             navCurrent: nextCurrent,
+            pendingInNoteChatRestore:
+              state.pendingInNoteChatRestore &&
+              isAiDeletedPath(state.pendingInNoteChatRestore.relPath)
+                ? null
+                : state.pendingInNoteChatRestore,
+            pendingAnchorHighlight:
+              state.pendingAnchorHighlight &&
+              isAiDeletedPath(state.pendingAnchorHighlight.relPath)
+                ? null
+                : state.pendingAnchorHighlight,
           };
         });
       }
@@ -3743,6 +4243,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     resetStore: () => {
       clearAllTimers();
       tabSequence = 0;
+      useInNoteAiStore.getState().clearAll();
       set(createInitialDataState());
     },
   };

@@ -7,6 +7,14 @@ import {
   type PendingApprovalRequest,
   runAgentTurn,
 } from "../lib/ai/agentLoop";
+import {
+  ALWAYS_CONFIRM_TOOL_NAMES,
+  APP_TOOL_DEFINITIONS,
+  type AppToolHost,
+  executeAppTool,
+  isAppToolName,
+  type PendingPostTurnAction,
+} from "../lib/ai/appTools";
 import type {
   AgentChatMessage,
   ChatContextAttachment,
@@ -39,8 +47,13 @@ import {
   searchNotes,
   setGlobalSetting,
 } from "../lib/tauri";
+import { useEditorStore } from "./editorStore";
 import { mapMcpToolsToToolDefinitions, useMcpStore } from "./mcpStore";
-import { normalizeVaultPath, useVaultStore } from "./vaultStore";
+import {
+  normalizeVaultPath,
+  registerAiHubSessionActivator,
+  useVaultStore,
+} from "./vaultStore";
 
 const ACTIVE_PROVIDER_SETTING_KEY = "ai.active_provider_id";
 
@@ -59,12 +72,60 @@ export interface SendAgentPromptOptions {
   text: string;
   attachments?: ChatContextAttachment[];
   includeCurrentNote?: boolean;
+  appToolHost?: AppToolHost;
   externalTools?: ToolDefinition[];
   executeExternalTool?: (
     name: string,
     args: Record<string, unknown>,
   ) => Promise<ExternalToolExecutionOutput>;
   onReadMcpResource?: (resource: McpResourceItem) => Promise<string>;
+}
+
+function createDefaultAppToolHost(
+  onQueue: (action: PendingPostTurnAction) => void,
+): AppToolHost {
+  return {
+    getWorkspaceState: () => {
+      const vs = useVaultStore.getState();
+      const es = useEditorStore.getState();
+      return {
+        vaultPath: vs.vaultPath,
+        openTabs: vs.openTabs.map((t) => ({
+          id: t.id,
+          relPath: t.relPath,
+          title: t.title,
+          isDirty: t.isDirty,
+        })),
+        activeTabId: vs.activeTabId,
+        splitTabId: vs.splitTabId,
+        favorites: vs.favorites,
+        notesCatalog: vs.notesCatalog,
+        tree: vs.tree,
+        activeFolderView: vs.activeFolderView,
+        aiHubOpen: vs.aiHubOpen,
+        canNavigateBack: vs.navBackStack.length > 0,
+        canNavigateForward: vs.navForwardStack.length > 0,
+        ui: {
+          theme: es.theme,
+          tabsEnabled: es.tabsEnabled,
+          sidebarOpen: es.sidebarOpen,
+          rightDrawerOpen: es.rightDrawerOpen,
+          rightDrawerTab: es.rightDrawerTab,
+          versionRetentionLimit: es.versionRetentionLimit,
+        },
+      };
+    },
+    toggleFavorite: (relPath) => useVaultStore.getState().toggleFavorite(relPath),
+    setTheme: (theme) => useEditorStore.getState().setTheme(theme),
+    setTabsEnabled: (enabled) => useEditorStore.getState().setTabsEnabled(enabled),
+    setSidebarOpen: (open) => useEditorStore.getState().setSidebarOpen(open),
+    setRightDrawerOpen: (open) =>
+      useEditorStore.getState().setRightDrawerOpen(open),
+    setRightDrawerTab: (tab) => useEditorStore.getState().setRightDrawerTab(tab),
+    setVersionRetentionLimit: (limit) =>
+      useEditorStore.getState().setVersionRetentionLimit(limit),
+    queuePostTurnAction: onQueue,
+  };
 }
 
 let activeAbortController: AbortController | null = null;
@@ -344,6 +405,7 @@ export interface AiState {
   activeRunSessionId: string | null;
   pendingApproval: PendingToolApprovalState | null;
   activeTurnNotice: string | null;
+  pendingPostTurnAction: PendingPostTurnAction | null;
 
   loadProviders: () => Promise<void>;
   saveProvider: (input: SaveLlmProviderInput) => Promise<LlmProviderConfig>;
@@ -370,6 +432,7 @@ export interface AiState {
     toolCallId: string,
     snapshotId: string,
   ) => Promise<void>;
+  clearPendingPostTurnAction: () => void;
   clearChatError: () => void;
 
   resetStore: () => void;
@@ -387,6 +450,7 @@ const initialChatState = {
   activeRunSessionId: null as string | null,
   pendingApproval: null as PendingToolApprovalState | null,
   activeTurnNotice: null as string | null,
+  pendingPostTurnAction: null as PendingPostTurnAction | null,
 };
 
 export const useAiStore = create<AiState>((set, get) => ({
@@ -746,6 +810,26 @@ export const useAiStore = create<AiState>((set, get) => ({
       !controller.signal.aborted;
 
     let sessionId = get().activeSessionId;
+    let queuedPostTurnAction: PendingPostTurnAction | null = null;
+    let completedPostTurnAction: PendingPostTurnAction | null = null;
+
+    const effectiveAppToolHost: AppToolHost = options.appToolHost
+      ? {
+          ...options.appToolHost,
+          queuePostTurnAction: (action) => {
+            if (!isRunCurrent()) {
+              return;
+            }
+            queuedPostTurnAction = action;
+            options.appToolHost?.queuePostTurnAction?.(action);
+          },
+        }
+      : createDefaultAppToolHost((action) => {
+          if (!isRunCurrent()) {
+            return;
+          }
+          queuedPostTurnAction = action;
+        });
 
     set({
       chatError: null,
@@ -753,6 +837,7 @@ export const useAiStore = create<AiState>((set, get) => ({
       agentStatus: "streaming",
       activeRunSessionId: sessionId,
       pendingApproval: null,
+      pendingPostTurnAction: null,
     });
 
     try {
@@ -854,15 +939,50 @@ export const useAiStore = create<AiState>((set, get) => ({
         useMcpStore.getState().activeCapabilities.tools,
       );
       const effectiveExternalTools = (() => {
-        if (!options.externalTools || options.externalTools.length === 0) {
-          return storeMcpTools;
+        const merged: ToolDefinition[] = [];
+        const seen = new Set<string>();
+        for (const tool of options.externalTools ?? []) {
+          if (!seen.has(tool.name)) {
+            seen.add(tool.name);
+            merged.push(tool);
+          }
         }
-        const seen = new Set(options.externalTools.map((t) => t.name));
-        return [
-          ...options.externalTools,
-          ...storeMcpTools.filter((t) => !seen.has(t.name)),
-        ];
+        for (const tool of APP_TOOL_DEFINITIONS) {
+          if (!seen.has(tool.name)) {
+            seen.add(tool.name);
+            merged.push(tool);
+          }
+        }
+        for (const tool of storeMcpTools) {
+          if (!seen.has(tool.name)) {
+            seen.add(tool.name);
+            merged.push(tool);
+          }
+        }
+        return merged;
       })();
+
+      const effectiveExecuteExternalTool = async (
+        name: string,
+        args: Record<string, unknown>,
+      ): Promise<ExternalToolExecutionOutput> => {
+        if (isAppToolName(name)) {
+          if (!isRunCurrent()) {
+            return {
+              isError: true,
+              summary: "Cancelled because AI turn is no longer active.",
+              content: JSON.stringify({
+                error: "Cancelled because AI turn is no longer active.",
+              }),
+            };
+          }
+          return executeAppTool(name, args, effectiveAppToolHost);
+        }
+        if (options.executeExternalTool) {
+          return options.executeExternalTool(name, args);
+        }
+        return useMcpStore.getState().executeMcpTool(name, args);
+      };
 
       const outcome = await runAgentTurn({
         sessionId,
@@ -870,8 +990,14 @@ export const useAiStore = create<AiState>((set, get) => ({
         history: llmHistory,
         signal: controller.signal,
         externalTools: effectiveExternalTools,
-        executeExternalTool: options.executeExternalTool,
+        executeExternalTool: effectiveExecuteExternalTool,
         onApprovalPolicyChanged: (toolName, policy) => {
+          if (
+            policy === "always_allow" &&
+            ALWAYS_CONFIRM_TOOL_NAMES.has(toolName)
+          ) {
+            return;
+          }
           useMcpStore.getState().syncToolPolicyLocal(toolName, policy);
         },
         onStatusChange: (status) => {
@@ -1057,6 +1183,13 @@ export const useAiStore = create<AiState>((set, get) => ({
         if (outcome.status === "error" && outcome.error) {
           set({ chatError: outcome.error });
         }
+        if (
+          outcome.status === "completed" &&
+          !controller.signal.aborted &&
+          queuedPostTurnAction !== null
+        ) {
+          completedPostTurnAction = queuedPostTurnAction;
+        }
       }
     } catch (err) {
       if (
@@ -1083,6 +1216,9 @@ export const useAiStore = create<AiState>((set, get) => ({
           agentStatus: "idle",
           activeRunSessionId: null,
           pendingApproval: null,
+          ...(completedPostTurnAction
+            ? { pendingPostTurnAction: completedPostTurnAction }
+            : {}),
         });
       }
     }
@@ -1108,10 +1244,20 @@ export const useAiStore = create<AiState>((set, get) => ({
   resolvePendingApproval: (
     decision: Exclude<ApprovalDecision, { action: "abort" }>,
   ) => {
+    const pending = get().pendingApproval;
+    const requiresAlwaysConfirm = Boolean(
+      pending &&
+        (pending.requireAlwaysConfirm ||
+          ALWAYS_CONFIRM_TOOL_NAMES.has(pending.toolName)),
+    );
+    const effectiveDecision: Exclude<ApprovalDecision, { action: "abort" }> =
+      decision.action === "always_allow" && requiresAlwaysConfirm
+        ? { action: "approve" }
+        : decision;
     const resolver = pendingApprovalResolver;
     pendingApprovalResolver = null;
     set({ pendingApproval: null });
-    resolver?.(decision);
+    resolver?.(effectiveDecision);
   },
 
   undoToolSnapshot: async (
@@ -1219,6 +1365,8 @@ export const useAiStore = create<AiState>((set, get) => ({
     }
   },
 
+  clearPendingPostTurnAction: () => set({ pendingPostTurnAction: null }),
+
   clearChatError: () => set({ chatError: null }),
 
   resetStore: () => {
@@ -1245,3 +1393,14 @@ export const useAiStore = create<AiState>((set, get) => ({
     });
   },
 }));
+
+registerAiHubSessionActivator((sessionId) => {
+  const state = useAiStore.getState();
+  if (
+    state.agentStatus === "idle" &&
+    state.activeSessionId !== sessionId &&
+    state.sessions.some((s) => s.id === sessionId)
+  ) {
+    void state.selectSession(sessionId);
+  }
+});

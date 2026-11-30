@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { ExternalToolExecutionOutput } from "../lib/ai/agentLoop";
+import { ALWAYS_CONFIRM_TOOL_NAMES } from "../lib/ai/appTools";
 import type {
   ApprovalPolicy,
   McpPromptItem,
@@ -216,12 +217,22 @@ function mergeServersWithVaultOverrides(
   });
 }
 
+function sanitizeToolPolicy(
+  toolId: string,
+  policy: ApprovalPolicy,
+): ApprovalPolicy {
+  if (policy === "always_allow" && ALWAYS_CONFIRM_TOOL_NAMES.has(toolId)) {
+    return "ask";
+  }
+  return policy;
+}
+
 function policyListToMap(
   records: { tool_id: string; policy: ApprovalPolicy }[],
 ): Record<string, ApprovalPolicy> {
   const map: Record<string, ApprovalPolicy> = {};
   for (const rec of records) {
-    map[rec.tool_id] = rec.policy;
+    map[rec.tool_id] = sanitizeToolPolicy(rec.tool_id, rec.policy);
   }
   return map;
 }
@@ -769,9 +780,10 @@ export const useMcpStore = create<McpState>((set, get) => {
   setToolPolicy: async (toolId: string, policy: ApprovalPolicy) => {
     const myVaultGen = vaultSyncGeneration;
     const myResetGen = storeResetGeneration;
+    const effectivePolicy = sanitizeToolPolicy(toolId, policy);
     set({ error: null });
     try {
-      await setToolApprovalPolicy(toolId, policy);
+      await setToolApprovalPolicy(toolId, effectivePolicy);
       if (
         storeResetGeneration !== myResetGen ||
         vaultSyncGeneration !== myVaultGen
@@ -781,7 +793,7 @@ export const useMcpStore = create<McpState>((set, get) => {
       set((state) => ({
         toolPolicies: {
           ...state.toolPolicies,
-          [toolId]: policy,
+          [toolId]: effectivePolicy,
         },
       }));
     } catch (err) {
@@ -794,10 +806,11 @@ export const useMcpStore = create<McpState>((set, get) => {
   },
 
   syncToolPolicyLocal: (toolId: string, policy: ApprovalPolicy) => {
+    const effectivePolicy = sanitizeToolPolicy(toolId, policy);
     set((state) => ({
       toolPolicies: {
         ...state.toolPolicies,
-        [toolId]: policy,
+        [toolId]: effectivePolicy,
       },
     }));
   },

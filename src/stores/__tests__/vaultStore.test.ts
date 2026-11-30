@@ -1,11 +1,17 @@
 import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../lib/tauri";
+import { useAiStore } from "../aiStore";
 import { useEditorStore } from "../editorStore";
+import { useInNoteAiStore } from "../inNoteAiStore";
+import { useMcpStore } from "../mcpStore";
 import { type VaultState, useVaultStore } from "../vaultStore";
 
 function resetVaultStore() {
   useVaultStore.getState().resetStore?.();
+  useAiStore.getState().resetStore();
+  useMcpStore.getState().resetStore();
+  useInNoteAiStore.getState().clearAll();
   useEditorStore.setState({ tabsEnabled: false });
   useEditorStore.getState().clearToast();
 }
@@ -2722,5 +2728,954 @@ describe("vaultStore auto-save and conflict protection", () => {
     expect(useVaultStore.getState().navForwardStack).toEqual([
       { kind: "note", relPath: "B.md" },
     ]);
+  });
+
+  it("test_ai_hub_integrates_with_back_forward_nav_stack", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-aihub-nav",
+      app_data_dir: "D:/appdata/vh-aihub-nav",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      { rel_path: "NoteA.md", name: "NoteA.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "NoteB.md", name: "NoteB.md", is_dir: false, mtime_ms: 1000, children: [] },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: `---\ntitle: ${relPath.replace(/\.md$/, "")}\n---\n\nBody\n`,
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+    vi.spyOn(tauriApi, "chatListMessages").mockResolvedValue([]);
+
+    useAiStore.setState({
+      activeVaultKey: "vh-aihub-nav",
+      sessions: [
+        {
+          id: "sess-1",
+          title: "Session 1",
+          provider_id: null,
+          created_at: 1000,
+          updated_at: 1000,
+        },
+        {
+          id: "sess-2",
+          title: "Session 2",
+          provider_id: null,
+          created_at: 1000,
+          updated_at: 1000,
+        },
+      ],
+      activeSessionId: "sess-2",
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("NoteA.md");
+    });
+
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "NoteA.md",
+    });
+
+    act(() => {
+      useVaultStore.getState().openAiHub("sess-1");
+    });
+
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-1",
+    });
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "note", relPath: "NoteA.md" },
+    ]);
+
+    // Calling openAiHub while already on ai_hub does not push a duplicate ai_hub entry
+    act(() => {
+      useVaultStore.getState().openAiHub("sess-1");
+    });
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "note", relPath: "NoteA.md" },
+    ]);
+
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("NoteB.md");
+    });
+
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "NoteB.md",
+    });
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "note", relPath: "NoteA.md" },
+      { kind: "ai_hub", sessionId: "sess-1" },
+    ]);
+
+    // Back 1 -> AI Hub ("sess-1")
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateBack()).toBe(true);
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-1",
+    });
+    expect(useAiStore.getState().activeSessionId).toBe("sess-1");
+
+    // Back 2 -> NoteA.md
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateBack()).toBe(true);
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "NoteA.md",
+    });
+
+    // Forward 1 -> AI Hub ("sess-1")
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateForward()).toBe(true);
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-1",
+    });
+
+    // Forward 2 -> NoteB.md
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateForward()).toBe(true);
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "NoteB.md",
+    });
+  });
+
+  it("test_in_note_ai_anchor_jump_back_restores_chat_and_forward_rehighlights_anchor", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-in-note-nav",
+      app_data_dir: "D:/appdata/vh-in-note-nav",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      { rel_path: "NoteA.md", name: "NoteA.md", is_dir: false, mtime_ms: 1000, children: [] },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: "---\ntitle: NoteA\n---\n\nBody\n",
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("NoteA.md");
+    });
+
+    const tabId = useVaultStore.getState().activeTabId!;
+    useInNoteAiStore.getState().saveSession({
+      chatId: "chat-1",
+      relPath: "NoteA.md",
+      tabId,
+      pane: "primary",
+      messages: [
+        { id: "m1", role: "user", text: "Find issues", createdAt: 1000 },
+        {
+          id: "m2",
+          role: "assistant",
+          text: "Issue at [[#P4|Logic flaw]]",
+          createdAt: 1001,
+        },
+      ],
+      lastAnchorBlockId: "P4",
+      updatedAt: 1001,
+    });
+
+    act(() => {
+      useVaultStore.getState().jumpToNoteAnchorFromDiscuss({
+        relPath: "NoteA.md",
+        tabId,
+        pane: "primary",
+        chatId: "chat-1",
+        anchorBlockId: "P4",
+        anchorSnippet: "Logic flaw",
+      });
+    });
+
+    expect(useVaultStore.getState().pendingAnchorHighlight).toMatchObject({
+      relPath: "NoteA.md",
+      blockId: "P4",
+      snippet: "Logic flaw",
+    });
+    const firstHighlightNonce =
+      useVaultStore.getState().pendingAnchorHighlight!.nonce;
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "in_note_ai_chat", relPath: "NoteA.md", chatId: "chat-1" },
+    ]);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "NoteA.md",
+      anchorBlockId: "P4",
+      anchorSnippet: "Logic flaw",
+    });
+
+    // Clear highlight signal like WorkspaceLayout would do after scrolling/flashing
+    act(() => {
+      useVaultStore.getState().clearPendingAnchorHighlight();
+    });
+    expect(useVaultStore.getState().pendingAnchorHighlight).toBeNull();
+
+    // Back -> restores in-note AI chat
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateBack()).toBe(true);
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().pendingInNoteChatRestore).toMatchObject({
+      chatId: "chat-1",
+      relPath: "NoteA.md",
+    });
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "in_note_ai_chat",
+      relPath: "NoteA.md",
+      chatId: "chat-1",
+    });
+    expect(useVaultStore.getState().navForwardStack).toEqual([
+      {
+        kind: "note",
+        relPath: "NoteA.md",
+        anchorBlockId: "P4",
+        anchorSnippet: "Logic flaw",
+      },
+    ]);
+
+    act(() => {
+      useVaultStore.getState().clearPendingInNoteChatRestore();
+    });
+    expect(useVaultStore.getState().pendingInNoteChatRestore).toBeNull();
+
+    // Forward -> re-highlights P4 with a fresh nonce
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateForward()).toBe(true);
+    });
+    expect(useVaultStore.getState().pendingAnchorHighlight).toMatchObject({
+      relPath: "NoteA.md",
+      blockId: "P4",
+      snippet: "Logic flaw",
+    });
+    expect(useVaultStore.getState().pendingAnchorHighlight!.nonce).toBeGreaterThan(
+      firstHighlightNonce,
+    );
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "in_note_ai_chat", relPath: "NoteA.md", chatId: "chat-1" },
+    ]);
+  });
+
+  it("test_rename_and_delete_sync_in_note_ai_chat_entries_and_store", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-sync-in-note",
+      app_data_dir: "D:/appdata/vh-sync-in-note",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      { rel_path: "Home.md", name: "Home.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "NoteA.md", name: "NoteA.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "Other.md", name: "Other.md", is_dir: false, mtime_ms: 1000, children: [] },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "setGlobalSetting").mockResolvedValue();
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: `---\ntitle: ${relPath.replace(/\.md$/, "")}\n---\n\nBody\n`,
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+    vi.spyOn(tauriApi, "planMoveNote").mockResolvedValue({
+      from_rel: "NoteA.md",
+      to_rel: "Renamed.md",
+      is_case_only_rename: false,
+      affected_files: [
+        {
+          rel_path: "Renamed.md",
+          previous_rel_path: "NoteA.md",
+          kind: "moved",
+          original_hash: "h-NoteA.md",
+          original_content: "---\ntitle: NoteA\n---\n\nBody\n",
+          updated_content: "---\ntitle: Renamed\n---\n\nBody\n",
+          unified_diff: "",
+        },
+      ],
+    });
+    vi.spyOn(tauriApi, "applyMoveNote").mockResolvedValue({
+      from_rel: "NoteA.md",
+      to_rel: "Renamed.md",
+      updated_files: [{ rel_path: "Renamed.md", hash: "h-renamed", mtime_ms: 2000 }],
+    });
+    vi.spyOn(tauriApi, "deleteVaultEntry").mockResolvedValue();
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Home.md");
+      await useVaultStore.getState().openNoteTab("NoteA.md");
+    });
+
+    const tabAId = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "NoteA.md")!.id;
+    useInNoteAiStore.getState().saveSession({
+      chatId: "chat-rename-1",
+      relPath: "NoteA.md",
+      tabId: tabAId,
+      pane: "primary",
+      messages: [
+        { id: "m1", role: "user", text: "Review", createdAt: 1000 },
+      ],
+      lastAnchorBlockId: "P2",
+      updatedAt: 1000,
+    });
+
+    act(() => {
+      useVaultStore.getState().jumpToNoteAnchorFromDiscuss({
+        relPath: "NoteA.md",
+        tabId: tabAId,
+        pane: "primary",
+        chatId: "chat-rename-1",
+        anchorBlockId: "P2",
+        anchorSnippet: "Snippet",
+      });
+    });
+
+    // Rename NoteA.md -> Renamed.md updates navBackStack, navCurrent, and inNoteAiStore
+    await act(async () => {
+      const moved = await useVaultStore
+        .getState()
+        .renameOrMoveEntry("NoteA.md", "Renamed.md");
+      expect(moved.moved).toBe(true);
+    });
+
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "note", relPath: "Home.md" },
+      { kind: "in_note_ai_chat", relPath: "Renamed.md", chatId: "chat-rename-1" },
+    ]);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "Renamed.md",
+      anchorBlockId: "P2",
+      anchorSnippet: "Snippet",
+    });
+    expect(useInNoteAiStore.getState().getSession("chat-rename-1")?.relPath).toBe(
+      "Renamed.md",
+    );
+
+    // Navigate to Other.md so Home.md and Renamed's chat sit in navBackStack, then delete Renamed.md
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("Other.md");
+      await useVaultStore.getState().deleteEntry("Renamed.md");
+    });
+
+    expect(useInNoteAiStore.getState().getSession("chat-rename-1")).toBeUndefined();
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "note", relPath: "Home.md" },
+    ]);
+
+    // Navigate back skips pruned entry cleanly and lands on Home.md
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateBack()).toBe(true);
+    });
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "Home.md",
+    });
+
+    // Also verify if an in_note_ai_chat entry remains in navBackStack after session eviction, Back skips it cleanly
+    useVaultStore.setState({
+      navBackStack: [
+        { kind: "note", relPath: "Home.md" },
+        { kind: "in_note_ai_chat", relPath: "Other.md", chatId: "evicted-chat" },
+      ],
+      navCurrent: { kind: "note", relPath: "Other.md" },
+    });
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateBack()).toBe(true);
+    });
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "Home.md",
+    });
+  });
+
+  it("test_ai_store_defers_post_turn_navigation_until_turn_completes_and_blocks_delete_always_allow", async () => {
+    const editToolDef: tauriApi.VaultToolDefinition = {
+      name: "edit_note",
+      description: "Edit note",
+      parameters: {
+        type: "object",
+        properties: {
+          rel_path: { type: "string" },
+          old_text: { type: "string" },
+          new_text: { type: "string" },
+        },
+        required: ["rel_path"],
+      },
+      mutating: true,
+      default_policy: "ask",
+    };
+    const deleteToolDef: tauriApi.VaultToolDefinition = {
+      name: "delete_note",
+      description: "Delete note",
+      parameters: {
+        type: "object",
+        properties: { rel_path: { type: "string" } },
+        required: ["rel_path"],
+      },
+      mutating: true,
+      default_policy: "ask",
+    };
+
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([
+      editToolDef,
+      deleteToolDef,
+    ]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockImplementation(async (id) => {
+      if (id === "delete_note") {
+        // Simulate stale always_allow in SQLite — must still force ask!
+        return "always_allow";
+      }
+      return "ask";
+    });
+    const setPolicySpy = vi
+      .spyOn(tauriApi, "setToolApprovalPolicy")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-post-turn",
+      title: "Post Turn",
+      provider_id: "prov-1",
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sid, role, contentJson, id) => ({
+        id: id ?? `msg-${Date.now()}-${Math.random()}`,
+        session_id: sid,
+        seq: 1,
+        role,
+        content_json: contentJson,
+        created_at: Date.now(),
+      }),
+    );
+    vi.spyOn(tauriApi, "executeVaultTool").mockImplementation(
+      async (name, _args, previewOnly) => ({
+        tool_name: name,
+        mutating: true,
+        preview_only: Boolean(previewOnly),
+        applied: !previewOnly,
+        summary: `${previewOnly ? "Preview" : "Applied"} ${name}`,
+        data: { rel_path: "Target.md" },
+        diffs: [],
+        snapshot_id: previewOnly ? null : `snap-${name}`,
+        affected_paths: ["Target.md"],
+      }),
+    );
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      vaultHash: "vh-ai-post-turn",
+      notesCatalog: [
+        { relPath: "Target.md", title: "Target", fileStem: "Target" },
+      ],
+    });
+    useAiStore.setState({
+      activeVaultKey: "vh-ai-post-turn",
+      providers: [
+        {
+          id: "prov-1",
+          name: "OpenAI",
+          kind: "openai_compatible",
+          base_url: "https://api.openai.com/v1",
+          model_id: "gpt-4o",
+          context_window: 128000,
+          temperature: 0.2,
+          has_api_key: true,
+          is_default: true,
+          created_at: 1000,
+          updated_at: 1000,
+        },
+      ],
+      activeProviderId: "prov-1",
+      activeSessionId: "sess-post-turn",
+    });
+
+    // Part 1: app_open_note + edit_note in same turn keeps pendingPostTurnAction === null while awaiting_approval
+    let step = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      step += 1;
+      if (step === 1) {
+        queueMicrotask(() => {
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-open",
+            name: "app_open_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-open",
+            args_delta: '{"rel_path":"Target.md"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-open" });
+
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-edit",
+            name: "edit_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-edit",
+            args_delta: '{"rel_path":"Target.md","old_text":"a","new_text":"b"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-edit" });
+
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "s-post-1";
+      }
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Edited and opening Target.md." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "s-post-2";
+    });
+
+    const promptPromise = useAiStore.getState().sendPrompt({
+      text: "Edit Target.md and open it",
+    });
+
+    await vi.waitFor(() => {
+      expect(useAiStore.getState().agentStatus).toBe("awaiting_approval");
+    });
+
+    // Must remain null while waiting on edit_note approval!
+    expect(useAiStore.getState().pendingApproval?.toolName).toBe("edit_note");
+    expect(useAiStore.getState().pendingPostTurnAction).toBeNull();
+
+    act(() => {
+      useAiStore.getState().resolvePendingApproval({ action: "approve" });
+    });
+
+    await promptPromise;
+
+    expect(useAiStore.getState().agentStatus).toBe("idle");
+    expect(useAiStore.getState().pendingPostTurnAction).toEqual({
+      kind: "open_note",
+      relPath: "Target.md",
+      title: "Target",
+      pane: "primary",
+    });
+
+    act(() => {
+      useAiStore.getState().clearPendingPostTurnAction();
+    });
+    expect(useAiStore.getState().pendingPostTurnAction).toBeNull();
+
+    // Part 2: delete_note ALWAYS prompts even if stored policy was always_allow,
+    // and resolvePendingApproval({ action: "always_allow" }) NEVER persists always_allow.
+    let delStep = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      delStep += 1;
+      if (delStep === 1) {
+        queueMicrotask(() => {
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-del",
+            name: "delete_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-del",
+            args_delta: '{"rel_path":"Target.md"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-del" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "s-del-1";
+      }
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Deleted Target.md." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "s-del-2";
+    });
+
+    const deletePromise = useAiStore.getState().sendPrompt({
+      text: "Delete Target.md",
+    });
+
+    await vi.waitFor(() => {
+      expect(useAiStore.getState().agentStatus).toBe("awaiting_approval");
+    });
+    expect(useAiStore.getState().pendingApproval?.toolName).toBe("delete_note");
+    expect(useAiStore.getState().pendingApproval?.requireAlwaysConfirm).toBe(true);
+
+    act(() => {
+      useAiStore.getState().resolvePendingApproval({ action: "always_allow" });
+    });
+
+    await deletePromise;
+    expect(setPolicySpy).not.toHaveBeenCalledWith("delete_note", "always_allow");
+    expect(useMcpStore.getState().toolPolicies.delete_note).not.toBe(
+      "always_allow",
+    );
+
+    // Part 3: Abort mid-turn discards queued post-turn navigation action
+    let abortStep = 0;
+    vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      abortStep += 1;
+      if (abortStep === 1) {
+        queueMicrotask(() => {
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-open-abort",
+            name: "app_open_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-open-abort",
+            args_delta: '{"rel_path":"Target.md"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-open-abort" });
+
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-edit-abort",
+            name: "edit_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-edit-abort",
+            args_delta: '{"rel_path":"Target.md","old_text":"a","new_text":"b"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-edit-abort" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "s-abort-1";
+      }
+      return "s-abort-2";
+    });
+
+    const abortPromptPromise = useAiStore.getState().sendPrompt({
+      text: "Open and edit then abort",
+    });
+
+    await vi.waitFor(() => {
+      expect(useAiStore.getState().agentStatus).toBe("awaiting_approval");
+    });
+
+    act(() => {
+      useAiStore.getState().stopAgentTurn();
+    });
+
+    await abortPromptPromise;
+    expect(useAiStore.getState().pendingPostTurnAction).toBeNull();
+  });
+
+  it("covers aiHubOpen exit transitions, single-page conflicts, closeVault cleanup, and last-navigation-wins", async () => {
+    useEditorStore.setState({ tabsEnabled: false });
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-aihub-edge",
+      app_data_dir: "D:/appdata/vh-aihub-edge",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      {
+        rel_path: "Docs",
+        name: "Docs",
+        is_dir: true,
+        mtime_ms: 1000,
+        children: [
+          {
+            rel_path: "Docs/Guide.md",
+            name: "Guide.md",
+            is_dir: false,
+            mtime_ms: 1000,
+            children: [],
+          },
+        ],
+      },
+      {
+        rel_path: "Alpha.md",
+        name: "Alpha.md",
+        is_dir: false,
+        mtime_ms: 1000,
+        children: [],
+      },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "setGlobalSetting").mockResolvedValue();
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: `---\ntitle: ${relPath.replace(/\.md$/, "")}\n---\n\nBody\n`,
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+    vi.spyOn(tauriApi, "createNoteFile").mockResolvedValue({
+      rel_path: "Fresh.md",
+      content: "---\ntitle: Fresh\n---\n\n",
+      hash: "h-fresh",
+      mtime_ms: 1500,
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Alpha.md");
+    });
+
+    // 1. openVirtualParentTab closes aiHubOpen and keeps ai_hub in navBackStack
+    act(() => {
+      useVaultStore.getState().openAiHub("sess-a");
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    await act(async () => {
+      await useVaultStore.getState().openVirtualParentTab("Docs", "Docs");
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().navBackStack.at(-1)).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-a",
+    });
+
+    // 2. createNote closes aiHubOpen and keeps ai_hub in navBackStack
+    act(() => {
+      useVaultStore.getState().openAiHub("sess-b");
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    await act(async () => {
+      await useVaultStore.getState().createNote("", "Fresh");
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().navBackStack.at(-1)).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-b",
+    });
+
+    // 3. setFolderViewMode("documents") preserves aiHubOpen; non-documents closes aiHubOpen
+    act(() => {
+      useVaultStore.getState().openAiHub("sess-c");
+      useVaultStore.getState().setFolderViewMode("Docs", "documents");
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+
+    act(() => {
+      useVaultStore.getState().setFolderViewMode("Docs", "table");
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().activeFolderView).toEqual({
+      folderRel: "Docs",
+      mode: "table",
+    });
+    expect(useVaultStore.getState().navBackStack.at(-1)).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-c",
+    });
+
+    // 4. closeAiHub closes AI Hub and returns to active tab/folder view
+    act(() => {
+      useVaultStore.getState().openAiHub("sess-d");
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    act(() => {
+      useVaultStore.getState().closeAiHub();
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "folder_view",
+      folderRel: "Docs",
+      mode: "table",
+    });
+
+    // 5. Single-page conflict on openTab prevents leaving AI Hub
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("Alpha.md");
+    });
+    const alphaId = useVaultStore.getState().activeTabId!;
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === alphaId
+            ? {
+                ...t,
+                isDirty: true,
+                conflict: {
+                  diskContent: "disk",
+                  diskHash: "hd",
+                  diskMtimeMs: 2000,
+                  detectedAt: 2000,
+                },
+              }
+            : t,
+        ),
+      }));
+      useVaultStore.getState().openAiHub("sess-conflict");
+    });
+    await act(async () => {
+      const opened = await useVaultStore.getState().openNoteTab("Docs/Guide.md");
+      expect(opened).toBeNull();
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(useEditorStore.getState().statusToast?.kind).toBe("warning");
+
+    // Clear conflict and verify closeVault clears aiHubOpen, pending signals, and inNoteAiStore
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === alphaId ? { ...t, isDirty: false, conflict: null } : t,
+        ),
+      }));
+      useInNoteAiStore.getState().saveSession({
+        chatId: "chat-before-close",
+        relPath: "Alpha.md",
+        tabId: alphaId,
+        pane: "primary",
+        messages: [],
+        updatedAt: 1000,
+      });
+    });
+    await act(async () => {
+      expect(await useVaultStore.getState().closeVault({ force: true })).toBe(
+        true,
+      );
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(useVaultStore.getState().pendingAnchorHighlight).toBeNull();
+    expect(useVaultStore.getState().pendingInNoteChatRestore).toBeNull();
+    expect(useInNoteAiStore.getState().sessionsById).toEqual({});
+
+    // 6. mcpStore.setToolPolicy blocks persisting always_allow for delete_note
+    const setPolicySpy = vi
+      .spyOn(tauriApi, "setToolApprovalPolicy")
+      .mockResolvedValue();
+    await act(async () => {
+      await useMcpStore.getState().setToolPolicy("delete_note", "always_allow");
+    });
+    expect(setPolicySpy).toHaveBeenCalledWith("delete_note", "ask");
+    expect(useMcpStore.getState().toolPolicies.delete_note).toBe("ask");
+
+    // 7. Last navigation action wins in aiStore & vault switch discards queued action
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("ask");
+    vi.spyOn(tauriApi, "chatListSessions").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-last-wins",
+      title: "Last Wins",
+      provider_id: "prov-1",
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sid, role, json, id) => ({
+        id: id ?? `msg-${Date.now()}-${Math.random()}`,
+        session_id: sid,
+        seq: 1,
+        role,
+        content_json: json,
+        created_at: Date.now(),
+      }),
+    );
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      vaultHash: "vh-last-wins",
+      notesCatalog: [{ relPath: "Alpha.md", title: "Alpha", fileStem: "Alpha" }],
+      tree: [
+        {
+          rel_path: "Docs",
+          name: "Docs",
+          is_dir: true,
+          mtime_ms: 1000,
+          children: [],
+        },
+      ],
+    });
+    useAiStore.setState({
+      activeVaultKey: "vh-last-wins",
+      providers: [
+        {
+          id: "prov-1",
+          name: "OpenAI",
+          kind: "openai_compatible",
+          base_url: "https://api.openai.com/v1",
+          model_id: "gpt-4o",
+          context_window: 128000,
+          temperature: 0.2,
+          has_api_key: true,
+          is_default: true,
+          created_at: 1000,
+          updated_at: 1000,
+        },
+      ],
+      activeProviderId: "prov-1",
+      activeSessionId: "sess-last-wins",
+    });
+
+    let turnIdx = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      turnIdx += 1;
+      if (turnIdx === 1) {
+        queueMicrotask(() => {
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-1",
+            name: "app_open_note",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-1",
+            args_delta: '{"rel_path":"Alpha.md"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-1" });
+
+          onEvent({
+            type: "tool_call_start",
+            id: "tc-2",
+            name: "app_open_folder_view",
+          });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "tc-2",
+            args_delta: '{"folder_rel":"Docs","mode":"kanban"}',
+          });
+          onEvent({ type: "tool_call_end", id: "tc-2" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "s-lw-1";
+      }
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Done." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "s-lw-2";
+    });
+
+    await useAiStore.getState().sendPrompt({ text: "Open note then folder" });
+    expect(useAiStore.getState().pendingPostTurnAction).toEqual({
+      kind: "open_folder_view",
+      folderRel: "Docs",
+      mode: "kanban",
+    });
+
+    // Vault switch clears pendingPostTurnAction
+    await useAiStore.getState().syncVaultContext("vh-other");
+    expect(useAiStore.getState().pendingPostTurnAction).toBeNull();
   });
 });
