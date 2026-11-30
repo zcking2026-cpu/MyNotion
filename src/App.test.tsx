@@ -107,17 +107,31 @@ describe("App shell", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
 
-    // 2. Left Sidebar AI Workspace "Add Model" button opens AI Models ("llm") tab
+    // 2. Left Sidebar AI Workspace "Configure Model" pill opens AI Models ("llm") tab and "0 MCP" opens MCP Servers ("mcp") tab
     fireEvent.click(screen.getByRole("button", { name: /^AI$/i }));
-    const addModelBtn = await screen.findByRole("button", {
-      name: "Add Model",
+    const configureModelBtn = await screen.findByRole("button", {
+      name: "Configure Model",
     });
+    expect(screen.queryByRole("button", { name: "Add Model" })).toBeNull();
     await act(async () => {
-      fireEvent.click(addModelBtn);
+      fireEvent.click(configureModelBtn);
     });
     await waitFor(() => {
       expect(
         screen.getByRole("tab", { name: "AI Models" }).getAttribute("aria-selected"),
+      ).toBe("true");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
+
+    const mcpPillBtn = screen.getByRole("button", {
+      name: "Active MCP servers: 0",
+    });
+    await act(async () => {
+      fireEvent.click(mcpPillBtn);
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("tab", { name: "MCP Servers" }).getAttribute("aria-selected"),
       ).toBe("true");
     });
   });

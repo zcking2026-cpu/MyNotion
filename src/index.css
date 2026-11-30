@@ -19,6 +19,7 @@
   --mn-accent-fg: #ffffff;
   --mn-glass: rgba(255, 255, 255, 0.86);
   --mn-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --mn-shadow-md: 0 4px 16px rgba(0, 0, 0, 0.07), 0 1px 3px rgba(0, 0, 0, 0.04);
   --mn-shadow-lg: 0 12px 36px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.06);
 }
 
@@ -39,6 +40,7 @@
   --mn-accent-fg: #ffffff;
   --mn-glass: rgba(34, 34, 37, 0.86);
   --mn-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --mn-shadow-md: 0 6px 22px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.06);
   --mn-shadow-lg: 0 16px 44px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 

@@ -1010,18 +1010,37 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     expect(compactNav.textContent).toContain("Architecture");
     expect(compactNav.textContent).toContain("Storage & Sync");
 
-    // 3. When aiHubOpen is true, TabBar displays "AI Workspace" breadcrumb cleanly
+    // 3. When aiHubOpen is true, TabBar displays quiet "AI" breadcrumb and hides Split / Outline buttons
+    expect(
+      screen.getByRole("button", { name: "Toggle Split View" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Toggle Outline and Backlinks" }),
+    ).toBeTruthy();
     act(() => {
       useVaultStore.getState().openAiHub();
     });
     rerender(<TabBar />);
+    const aiBreadcrumbs = screen.getByRole("navigation", {
+      name: "Page breadcrumbs",
+    });
+    expect(aiBreadcrumbs.textContent?.trim()).toBe("AI");
     expect(
-      screen.getByRole("navigation", { name: "Page breadcrumbs" }).textContent,
-    ).toContain("AI Workspace");
+      screen.queryByRole("button", { name: "Toggle Split View" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Toggle Outline and Backlinks" }),
+    ).toBeNull();
     act(() => {
       useVaultStore.getState().closeAiHub();
     });
     rerender(<TabBar />);
+    expect(
+      screen.getByRole("button", { name: "Toggle Split View" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Toggle Outline and Backlinks" }),
+    ).toBeTruthy();
 
     // Clicking parent ancestor breadcrumb opens Architecture.md
     await act(async () => {

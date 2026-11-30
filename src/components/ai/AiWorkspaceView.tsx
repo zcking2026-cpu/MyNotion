@@ -1,20 +1,21 @@
 import {
   AlertCircle,
+  ArrowUp,
   AtSign,
   Check,
+  ChevronDown,
+  Cpu,
   Files,
   FileText,
   Folder,
   FolderTree,
+  History,
   ListTodo,
   Loader2,
-  PanelLeftClose,
-  PanelLeftOpen,
   Pencil,
   Plug,
   Plus,
   Search,
-  Send,
   Settings,
   Sparkles,
   Square,
@@ -67,6 +68,7 @@ import { ToolApprovalCard } from "./ToolApprovalCard";
 export interface AiWorkspaceViewProps {
   onOpenNoteCitation?: (relPath: string) => void;
   onOpenSettings?: () => void;
+  onOpenMcpSettings?: () => void;
   appToolHost?: AppToolHost;
   externalTools?: ToolDefinition[];
   executeExternalTool?: (
@@ -82,28 +84,23 @@ export interface AiWorkspaceViewProps {
   ) => Promise<string | void> | string | void;
 }
 
-interface StarterCard {
+interface StarterPill {
   id: string;
   title: string;
-  description: string;
   prompt: string;
   icon: "search" | "organize" | "tasks" | "cleanup";
 }
 
-const STARTER_CARDS: StarterCard[] = [
+const STARTER_PILLS: StarterPill[] = [
   {
     id: "search-summarize",
     title: "Search & Summarize",
-    description:
-      "Search across your Vault notes and synthesize a structured summary with clickable citations.",
     prompt: "Search and summarize all notes in this Vault about ",
     icon: "search",
   },
   {
     id: "organize-tag",
     title: "Organize & Tag",
-    description:
-      "Group loose root notes into topic folders and keep frontmatter tags consistent.",
     prompt:
       "Inspect loose notes in the Vault root, suggest topic folders, and organize them with clean tags.",
     icon: "organize",
@@ -111,8 +108,6 @@ const STARTER_CARDS: StarterCard[] = [
   {
     id: "extract-tasks",
     title: "Extract Open Tasks",
-    description:
-      "Collect unfinished tasks across your Vault and prioritize next steps by note.",
     prompt:
       "Extract all open tasks across the Vault and organize them by priority and note.",
     icon: "tasks",
@@ -120,16 +115,14 @@ const STARTER_CARDS: StarterCard[] = [
   {
     id: "cleanup-dedupe",
     title: "Clean Up & Deduplicate",
-    description:
-      "Identify duplicate, outdated, or blank notes and review every deletion before applying.",
     prompt:
       "Scan the Vault for duplicate or empty notes and list cleanup suggestions before proposing any deletes.",
     icon: "cleanup",
   },
 ];
 
-function renderStarterIcon(kind: StarterCard["icon"]) {
-  const cls = "h-4 w-4 text-[var(--mn-accent)]";
+function renderStarterIcon(kind: StarterPill["icon"]) {
+  const cls = "h-[13.5px] w-[13.5px] shrink-0 text-[var(--mn-accent)]";
   switch (kind) {
     case "search":
       return <Search className={cls} strokeWidth={1.6} />;
@@ -445,6 +438,7 @@ function detectTriggerQuery(
 export function AiWorkspaceView({
   onOpenNoteCitation,
   onOpenSettings,
+  onOpenMcpSettings,
   appToolHost,
   externalTools = [],
   executeExternalTool,
@@ -497,9 +491,8 @@ export function AiWorkspaceView({
   const syncMcpVaultContext = useMcpStore((s) => s.syncVaultContext);
   const hydrateMcpPrompt = useMcpStore((s) => s.hydrateMcpPrompt);
 
-  const [railOpen, setRailOpen] = useState<boolean>(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 900 : true,
-  );
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [sessionSearch, setSessionSearch] = useState("");
   const [draft, setDraft] = useState("");
   const [includeCurrentNote, setIncludeCurrentNote] = useState(true);
@@ -523,6 +516,10 @@ export function AiWorkspaceView({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const historyContainerRef = useRef<HTMLDivElement | null>(null);
+  const historyTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const modelMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const promptHydrationGenRef = useRef(0);
   const isComposingRef = useRef(false);
 
@@ -548,17 +545,57 @@ export function AiWorkspaceView({
   }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined") {
+    if (!historyOpen && !modelMenuOpen) {
       return;
     }
-    const onResize = () => {
-      if (window.innerWidth < 900) {
-        setRailOpen(false);
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        historyOpen &&
+        historyContainerRef.current &&
+        target &&
+        !historyContainerRef.current.contains(target)
+      ) {
+        setHistoryOpen(false);
+        setRenamingSessionId(null);
+      }
+      if (
+        modelMenuOpen &&
+        modelMenuContainerRef.current &&
+        target &&
+        !modelMenuContainerRef.current.contains(target)
+      ) {
+        setModelMenuOpen(false);
       }
     };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") {
+        return;
+      }
+      if (renamingSessionId) {
+        e.preventDefault();
+        setRenamingSessionId(null);
+        return;
+      }
+      if (historyOpen) {
+        e.preventDefault();
+        setHistoryOpen(false);
+        historyTriggerRef.current?.focus();
+        return;
+      }
+      if (modelMenuOpen) {
+        e.preventDefault();
+        setModelMenuOpen(false);
+        modelTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [historyOpen, modelMenuOpen, renamingSessionId]);
 
   useEffect(() => {
     if (providers.length === 0) {
@@ -571,6 +608,10 @@ export function AiWorkspaceView({
     setIsHydratingPrompt(false);
     setPendingPromptState(null);
     setPromptModalError(null);
+    setHistoryOpen(false);
+    setModelMenuOpen(false);
+    setRenamingSessionId(null);
+    setSessionSearch("");
     if (vaultKey && useAiStore.getState().activeVaultKey !== vaultKey) {
       void syncVaultContext(vaultKey);
     }
@@ -731,12 +772,16 @@ export function AiWorkspaceView({
   );
 
   const handleCreateSession = async () => {
+    setHistoryOpen(false);
+    setModelMenuOpen(false);
+    setRenamingSessionId(null);
     if (agentStatus !== "idle") {
       return;
     }
     try {
       const created = await createSession();
       syncNavHubSession(created.id);
+      setTimeout(() => textareaRef.current?.focus(), 0);
     } catch (err) {
       reportWorkspaceError(err);
     }
@@ -746,6 +791,8 @@ export function AiWorkspaceView({
     if (agentStatus !== "idle") {
       return;
     }
+    setHistoryOpen(false);
+    setRenamingSessionId(null);
     try {
       await selectSession(sessionId);
       const aiState = useAiStore.getState();
@@ -945,328 +992,353 @@ export function AiWorkspaceView({
     providers.find((p) => p.is_default)?.id ??
     providers[0]?.id ??
     "";
+  const activeProvider = useMemo(
+    () =>
+      providers.find((p) => p.id === effectiveProviderId) ??
+      providers[0] ??
+      null,
+    [effectiveProviderId, providers],
+  );
+  const isEmptyState = currentMessages.length === 0;
+  const columnWidthClass = isEmptyState ? "max-w-[680px]" : "max-w-[740px]";
 
   return (
     <div
       data-testid="ai-workspace-view"
-      className="flex h-full min-h-0 w-full bg-[var(--mn-bg)] text-[var(--mn-text)]"
+      className="flex h-full min-h-0 w-full flex-col bg-[var(--mn-bg)] text-[var(--mn-text)]"
     >
-      {/* Left Inner Session Rail (220px, collapsible) */}
-      {railOpen && (
-        <aside
-          aria-label="AI Sessions"
-          className="flex w-[220px] shrink-0 flex-col border-r border-[var(--mn-border)] bg-[var(--mn-sidebar)] text-xs"
-        >
-          {/* Rail Header */}
-          <div className="flex items-center justify-between gap-1.5 border-b border-[var(--mn-border)] px-3 py-2.5">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <Sparkles
-                className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
-                strokeWidth={1.6}
-              />
-              <span className="truncate text-[12.5px] font-semibold tracking-[-0.015em]">
-                AI Workspace
-              </span>
-            </div>
+      {/* Minimal Quiet Canvas Top Bar */}
+      <div className="relative z-20 flex h-11 shrink-0 items-center justify-between gap-2 px-4">
+        {/* Left: On-Demand History Popover & New Chat */}
+        <div className="flex items-center gap-1">
+          <div ref={historyContainerRef} className="relative">
             <button
+              ref={historyTriggerRef}
               type="button"
-              onClick={() => setRailOpen(false)}
-              aria-label="Collapse session rail"
-              title="Collapse sessions"
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              aria-expanded={historyOpen}
+              aria-haspopup="dialog"
+              title="Chat History"
+              onClick={() => {
+                setModelMenuOpen(false);
+                setManualContextOpen(false);
+                setHistoryOpen((prev) => {
+                  const next = !prev;
+                  if (!next) {
+                    setRenamingSessionId(null);
+                  }
+                  return next;
+                });
+              }}
+              className={`group inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium transition-colors ${
+                historyOpen
+                  ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+                  : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              }`}
             >
-              <PanelLeftClose className="h-3.5 w-3.5" strokeWidth={1.6} />
-            </button>
-          </div>
-
-          {/* New Chat & Search */}
-          <div className="space-y-1.5 border-b border-[var(--mn-border)] p-2.5">
-            <button
-              type="button"
-              onClick={() => void handleCreateSession()}
-              disabled={!vaultKey || isBusy}
-              aria-label="New Chat"
-              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-45"
-            >
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
-              <span>New Chat</span>
-            </button>
-
-            <div className="relative flex items-center">
-              <Search
-                className="pointer-events-none absolute left-2 h-3 w-3 text-[var(--mn-muted)]"
-                strokeWidth={1.6}
-              />
-              <input
-                type="text"
-                value={sessionSearch}
-                onChange={(e) => setSessionSearch(e.target.value)}
-                aria-label="Search chat sessions"
-                placeholder="Search chats..."
-                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] py-1 pr-6 pl-6 text-[11px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
-              />
-              {sessionSearch && (
-                <button
-                  type="button"
-                  onClick={() => setSessionSearch("")}
-                  aria-label="Clear session search"
-                  className="absolute right-1.5 rounded p-0.5 text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
+              <History className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+              <span>History</span>
+              {sessions.length > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="text-[10.5px] text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100"
                 >
-                  <X className="h-2.5 w-2.5" strokeWidth={1.6} />
-                </button>
+                  {sessions.length}
+                </span>
               )}
-            </div>
-          </div>
-
-          {/* Persisted Sessions List */}
-          <div
-            aria-label="Session history"
-            className="min-h-0 flex-1 overflow-y-auto p-2"
-          >
-            {sessions.length === 0 ? (
-              <p className="px-2 py-4 text-center text-[11px] text-[var(--mn-muted)]">
-                No saved chats in this Vault yet.
-              </p>
-            ) : filteredSessions.length === 0 ? (
-              <p className="px-2 py-4 text-center text-[11px] text-[var(--mn-muted)]">
-                No matching chats.
-              </p>
-            ) : (
-              <ul className="space-y-0.5">
-                {filteredSessions.map((sess) => {
-                  const isActive = sess.id === activeSessionId;
-                  const isRenaming = renamingSessionId === sess.id;
-                  return (
-                    <li
-                      key={sess.id}
-                      className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 transition-colors ${
-                        isActive
-                          ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
-                          : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-                      }`}
-                    >
-                      {isRenaming ? (
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            if (isBusy) {
-                              return;
-                            }
-                            const nextTitle = renameDraft.trim();
-                            setRenamingSessionId(null);
-                            if (nextTitle) {
-                              void handleRenameSession(sess.id, nextTitle);
-                            }
-                          }}
-                          className="flex min-w-0 flex-1 items-center gap-1"
-                        >
-                          <input
-                            type="text"
-                            value={renameDraft}
-                            onChange={(e) => setRenameDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Escape") {
-                                e.preventDefault();
-                                setRenamingSessionId(null);
-                              }
-                            }}
-                            aria-label="Rename chat session"
-                            className="min-w-0 flex-1 rounded-md border border-[var(--mn-accent)] bg-[var(--mn-surface)] px-1.5 py-0.5 text-[11px] text-[var(--mn-text)] focus:outline-none"
-                            autoFocus
-                          />
-                          <button
-                            type="submit"
-                            disabled={isBusy}
-                            aria-label="Save session title"
-                            className="rounded p-0.5 text-[var(--mn-accent)] hover:bg-[var(--mn-accent-soft)] disabled:opacity-45"
-                          >
-                            <Check className="h-3 w-3" strokeWidth={1.8} />
-                          </button>
-                        </form>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleSelectSession(sess.id)}
-                            className="min-w-0 flex-1 truncate text-left text-[11.5px] disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {sess.title}
-                          </button>
-                          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => {
-                                setRenamingSessionId(sess.id);
-                                setRenameDraft(sess.title);
-                              }}
-                              aria-label={`Rename ${sess.title}`}
-                              className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-surface)] hover:text-[var(--mn-text)] disabled:cursor-not-allowed disabled:opacity-45"
-                            >
-                              <Pencil className="h-3 w-3" strokeWidth={1.6} />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleDeleteSession(sess.id)}
-                              aria-label={`Delete ${sess.title}`}
-                              className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[#d70015]/10 hover:text-[#d70015] disabled:cursor-not-allowed disabled:opacity-45 dark:hover:bg-[#ff453a]/15 dark:hover:text-[#ff453a]"
-                            >
-                              <Trash2 className="h-3 w-3" strokeWidth={1.6} />
-                            </button>
-                          </div>
-                        </>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-
-          {/* Rail Footer: Model Switcher, MCP Count & Settings */}
-          <div className="space-y-2 border-t border-[var(--mn-border)] p-2.5">
-            {providers.length > 0 ? (
-              <select
-                aria-label="AI model profile"
-                value={effectiveProviderId}
-                disabled={isBusy}
-                onChange={(e) => void setActiveProviderId(e.target.value)}
-                className="w-full truncate rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] text-[var(--mn-text)] transition-colors focus:border-[var(--mn-accent)] focus:outline-none disabled:opacity-60"
-              >
-                {providers.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} · {p.model_id}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <button
-                type="button"
-                onClick={() => onOpenSettings?.()}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-              >
-                <Settings className="h-3 w-3" strokeWidth={1.6} />
-                <span>Add Model</span>
-              </button>
-            )}
-
-            <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-[var(--mn-muted)]">
-              <span
-                aria-label={`Active MCP servers: ${connectedMcpCount}`}
-                className="inline-flex items-center gap-1"
-              >
-                <Plug
-                  className={`h-3 w-3 ${
-                    connectedMcpCount > 0
-                      ? "text-[var(--mn-accent)]"
-                      : "text-[var(--mn-muted)]"
-                  }`}
-                  strokeWidth={1.6}
-                />
-                <span>{connectedMcpCount} MCP</span>
-              </span>
-              <button
-                type="button"
-                onClick={() => onOpenSettings?.()}
-                aria-label="Open AI Settings"
-                title="AI & MCP Settings"
-                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-              >
-                <Settings className="h-3 w-3" strokeWidth={1.6} />
-                <span>Settings</span>
-              </button>
-            </div>
-          </div>
-        </aside>
-      )}
-
-      {/* Center Editorial Conversation Stage */}
-      <div className="flex min-w-0 flex-1 flex-col bg-[var(--mn-bg)]">
-        {/* Compact Expand Rail Bar when rail is collapsed */}
-        {!railOpen && (
-          <div className="flex shrink-0 items-center justify-between border-b border-[var(--mn-border)] px-4 py-1.5">
-            <button
-              type="button"
-              onClick={() => setRailOpen(true)}
-              aria-label="Expand session rail"
-              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-            >
-              <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.6} />
-              <span>Sessions</span>
             </button>
-            <button
-              type="button"
-              onClick={() => void handleCreateSession()}
-              disabled={!vaultKey || isBusy}
-              aria-label="New Chat"
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-45"
-            >
-              <Plus className="h-3 w-3" strokeWidth={1.6} />
-              <span>New Chat</span>
-            </button>
-          </div>
-        )}
 
-        {/* Message Feed */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
-          <div className="mx-auto flex w-full max-w-[820px] flex-col space-y-5">
-            {currentMessages.length === 0 ? (
-              <div className="flex flex-col items-center py-10 text-center">
-                <div className="mb-3 inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--mn-border)] bg-[var(--mn-elevated)] text-[var(--mn-accent)]">
-                  <Sparkles className="h-5 w-5" strokeWidth={1.6} />
-                </div>
-                <h1 className="text-[20px] font-semibold tracking-[-0.025em] text-[var(--mn-text)]">
-                  AI Workspace
-                </h1>
-                <p className="mt-1.5 max-w-md text-[13px] leading-relaxed text-[var(--mn-muted)]">
-                  Search, organize, edit, and control your Vault in one spacious
-                  workspace. Review diffs and deletions before anything is applied.
-                </p>
-
-                {providers.length === 0 && (
-                  <div className="mt-5 flex items-center gap-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-elevated)]/70 px-4 py-2.5 text-xs">
-                    <span className="text-[var(--mn-text-secondary)]">
-                      Connect an LLM provider to start prompting your Vault.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onOpenSettings?.()}
-                      className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
-                    >
-                      Configure Model
-                    </button>
+            {historyOpen && (
+              <div
+                role="dialog"
+                aria-label="Chat History"
+                className="mn-animate-pop absolute top-full left-0 z-40 mt-1.5 flex max-h-[420px] w-72 flex-col overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+              >
+                <div className="border-b border-[var(--mn-border)] p-2.5">
+                  <div className="relative flex items-center">
+                    <Search
+                      className="pointer-events-none absolute left-2.5 h-3 w-3 text-[var(--mn-muted)]"
+                      strokeWidth={1.6}
+                    />
+                    <input
+                      type="text"
+                      value={sessionSearch}
+                      onChange={(e) => setSessionSearch(e.target.value)}
+                      aria-label="Search chat sessions"
+                      placeholder="Search chats..."
+                      className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)]/80 py-1 pr-6 pl-7 text-[11.5px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
+                    />
+                    {sessionSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setSessionSearch("")}
+                        aria-label="Clear session search"
+                        className="absolute right-1.5 rounded p-0.5 text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
+                      >
+                        <X className="h-2.5 w-2.5" strokeWidth={1.6} />
+                      </button>
+                    )}
                   </div>
-                )}
+                </div>
 
-                <div className="mt-7 grid w-full grid-cols-1 gap-3 text-left sm:grid-cols-2">
-                  {STARTER_CARDS.map((card) => (
-                    <button
-                      key={card.id}
-                      type="button"
-                      onClick={() => {
-                        setDraft(card.prompt);
-                        setCursorPos(card.prompt.length);
-                        setTimeout(() => textareaRef.current?.focus(), 0);
-                      }}
-                      className="group flex flex-col gap-1.5 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] p-4 text-left shadow-[var(--mn-shadow-sm)] transition-all hover:border-[var(--mn-border-strong)] hover:bg-[var(--mn-elevated)]/55"
-                    >
-                      <div className="flex items-center gap-2">
-                        {renderStarterIcon(card.icon)}
-                        <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--mn-text)]">
-                          {card.title}
-                        </span>
-                      </div>
-                      <p className="text-[12px] leading-relaxed text-[var(--mn-muted)]">
-                        {card.description}
-                      </p>
-                    </button>
-                  ))}
+                <div
+                  aria-label="Session history"
+                  className="min-h-0 flex-1 overflow-y-auto p-1.5"
+                >
+                  {sessions.length === 0 ? (
+                    <p className="px-3 py-6 text-center text-[11.5px] text-[var(--mn-muted)]">
+                      No saved chats in this Vault yet.
+                    </p>
+                  ) : filteredSessions.length === 0 ? (
+                    <p className="px-3 py-6 text-center text-[11.5px] text-[var(--mn-muted)]">
+                      No matching chats.
+                    </p>
+                  ) : (
+                    <ul className="space-y-0.5">
+                      {filteredSessions.map((sess) => {
+                        const isActive = sess.id === activeSessionId;
+                        const isRenaming = renamingSessionId === sess.id;
+                        return (
+                          <li
+                            key={sess.id}
+                            className={`group flex items-center gap-1 rounded-xl px-2.5 py-1.5 transition-colors ${
+                              isActive
+                                ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                                : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                            }`}
+                          >
+                            {isRenaming ? (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  if (isBusy) {
+                                    return;
+                                  }
+                                  const nextTitle = renameDraft.trim();
+                                  setRenamingSessionId(null);
+                                  if (nextTitle) {
+                                    void handleRenameSession(sess.id, nextTitle);
+                                  }
+                                }}
+                                className="flex min-w-0 flex-1 items-center gap-1"
+                              >
+                                <input
+                                  type="text"
+                                  value={renameDraft}
+                                  onChange={(e) =>
+                                    setRenameDraft(e.target.value)
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setRenamingSessionId(null);
+                                    }
+                                  }}
+                                  aria-label="Rename chat session"
+                                  className="min-w-0 flex-1 rounded-md border border-[var(--mn-accent)] bg-[var(--mn-surface)] px-1.5 py-0.5 text-[11.5px] text-[var(--mn-text)] focus:outline-none"
+                                  autoFocus
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={isBusy}
+                                  aria-label="Save session title"
+                                  className="rounded p-0.5 text-[var(--mn-accent)] hover:bg-[var(--mn-accent-soft)] disabled:opacity-45"
+                                >
+                                  <Check className="h-3 w-3" strokeWidth={1.8} />
+                                </button>
+                              </form>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleSelectSession(sess.id)}
+                                  className="min-w-0 flex-1 truncate text-left text-[12px] disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  {sess.title}
+                                </button>
+                                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      setRenamingSessionId(sess.id);
+                                      setRenameDraft(sess.title);
+                                    }}
+                                    aria-label={`Rename ${sess.title}`}
+                                    className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[var(--mn-surface)] hover:text-[var(--mn-text)] disabled:cursor-not-allowed disabled:opacity-45"
+                                  >
+                                    <Pencil className="h-3 w-3" strokeWidth={1.6} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleDeleteSession(sess.id)}
+                                    aria-label={`Delete ${sess.title}`}
+                                    className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[#d70015]/10 hover:text-[#d70015] disabled:cursor-not-allowed disabled:opacity-45 dark:hover:bg-[#ff453a]/15 dark:hover:text-[#ff453a]"
+                                  >
+                                    <Trash2 className="h-3 w-3" strokeWidth={1.6} />
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
                 </div>
               </div>
-            ) : (
-              currentMessages.map((msg) => {
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleCreateSession()}
+            disabled={!vaultKey || isBusy}
+            aria-label="New Chat"
+            title="New Chat"
+            className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[12px] font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:opacity-45"
+          >
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <span>New Chat</span>
+          </button>
+        </div>
+
+        {/* Right: Sleek Model Selector Pill & Quiet MCP Status Pill */}
+        <div className="flex items-center gap-1.5">
+          {providers.length > 0 ? (
+            <div ref={modelMenuContainerRef} className="relative">
+              <button
+                ref={modelTriggerRef}
+                type="button"
+                disabled={isBusy}
+                aria-label="AI model profile"
+                aria-haspopup="menu"
+                aria-expanded={modelMenuOpen}
+                onClick={() => {
+                  setHistoryOpen(false);
+                  setManualContextOpen(false);
+                  setModelMenuOpen((prev) => !prev);
+                }}
+                className={`inline-flex h-7 max-w-[230px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  modelMenuOpen
+                    ? "bg-[var(--mn-active)] text-[var(--mn-text)]"
+                    : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                }`}
+              >
+                <Cpu
+                  className="h-3 w-3 shrink-0 text-[var(--mn-muted)]"
+                  strokeWidth={1.6}
+                />
+                <span className="truncate">
+                  {activeProvider
+                    ? `${activeProvider.name} · ${activeProvider.model_id}`
+                    : "Select Model"}
+                </span>
+                <ChevronDown
+                  className="h-3 w-3 shrink-0 text-[var(--mn-muted)]"
+                  strokeWidth={1.6}
+                />
+              </button>
+
+              {modelMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="AI models"
+                  className="mn-animate-pop absolute top-full right-0 z-40 mt-1.5 w-64 overflow-hidden rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+                >
+                  <div className="max-h-56 space-y-0.5 overflow-y-auto">
+                    {providers.map((p) => {
+                      const selected = p.id === effectiveProviderId;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          disabled={isBusy}
+                          onClick={() => {
+                            setModelMenuOpen(false);
+                            void setActiveProviderId(p.id).catch(
+                              reportWorkspaceError,
+                            );
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                            selected
+                              ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                              : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1 truncate">
+                            {p.name} · {p.model_id}
+                          </span>
+                          {selected && (
+                            <Check
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]"
+                              strokeWidth={1.8}
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="my-1 border-t border-[var(--mn-border)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setModelMenuOpen(false);
+                      onOpenSettings?.();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                  >
+                    <Settings
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]"
+                      strokeWidth={1.6}
+                    />
+                    <span>Manage Models...</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onOpenSettings?.()}
+              className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--mn-accent-soft)] px-2.5 text-[11.5px] font-medium text-[var(--mn-accent)] transition-colors hover:bg-[var(--mn-accent)]/15"
+            >
+              <Sparkles className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+              <span>Configure Model</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => (onOpenMcpSettings ?? onOpenSettings)?.()}
+            aria-label={`Active MCP servers: ${connectedMcpCount}`}
+            title="Manage MCP Servers"
+            className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          >
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                connectedMcpCount > 0
+                  ? "bg-emerald-500"
+                  : "bg-[var(--mn-muted)]/55"
+              }`}
+            />
+            <span>{connectedMcpCount} MCP</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Editorial Single-Canvas Body */}
+      <div className="flex min-h-0 flex-1 flex-col">
+        {!isEmptyState ? (
+          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
+            <div className="mx-auto flex w-full max-w-[740px] flex-col space-y-5">
+              {currentMessages.map((msg) => {
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="flex justify-end">
@@ -1276,7 +1348,10 @@ export function AiWorkspaceView({
                           <div className="mb-1.5 flex flex-wrap gap-1 opacity-90">
                             {msg.currentNotePath && (
                               <span className="inline-flex items-center gap-1 rounded-md bg-black/15 px-1.5 py-0.5 text-[10.5px]">
-                                <FileText className="h-2.5 w-2.5" strokeWidth={1.6} />
+                                <FileText
+                                  className="h-2.5 w-2.5"
+                                  strokeWidth={1.6}
+                                />
                                 <span>{msg.currentNotePath}</span>
                               </span>
                             )}
@@ -1286,11 +1361,20 @@ export function AiWorkspaceView({
                                 className="inline-flex items-center gap-1 rounded-md bg-black/15 px-1.5 py-0.5 text-[10.5px]"
                               >
                                 {att.kind === "folder" ? (
-                                  <Folder className="h-2.5 w-2.5" strokeWidth={1.6} />
+                                  <Folder
+                                    className="h-2.5 w-2.5"
+                                    strokeWidth={1.6}
+                                  />
                                 ) : att.kind === "mcp_resource" ? (
-                                  <Plug className="h-2.5 w-2.5" strokeWidth={1.6} />
+                                  <Plug
+                                    className="h-2.5 w-2.5"
+                                    strokeWidth={1.6}
+                                  />
                                 ) : (
-                                  <FileText className="h-2.5 w-2.5" strokeWidth={1.6} />
+                                  <FileText
+                                    className="h-2.5 w-2.5"
+                                    strokeWidth={1.6}
+                                  />
                                 )}
                                 <span>
                                   @{att.kind === "note" ? att.title : att.name}
@@ -1372,31 +1456,42 @@ export function AiWorkspaceView({
                     )}
                   </div>
                 );
-              })
-            )}
+              })}
 
-            {isBusy && (
-              <div className="flex items-center gap-2 text-xs text-[var(--mn-muted)]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--mn-accent)]" />
-                <span>
-                  {agentStatus === "awaiting_approval"
-                    ? "Waiting for your approval..."
-                    : agentStatus === "executing_tool"
-                      ? "Running tool..."
-                      : "Thinking..."}
-                </span>
-              </div>
-            )}
-            <div ref={messagesEndRef} />
+              {isBusy && (
+                <div className="flex items-center gap-2 text-xs text-[var(--mn-muted)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--mn-accent)]" />
+                  <span>
+                    {agentStatus === "awaiting_approval"
+                      ? "Waiting for your approval..."
+                      : agentStatus === "executing_tool"
+                        ? "Running tool..."
+                        : "Thinking..."}
+                  </span>
+                </div>
+              )}
+              <div ref={messagesEndRef} />
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="min-h-[24px] flex-1" />
+        )}
 
-        {/* Error & Notice Banner */}
+        {/* Spotlight Greeting Heading (Empty State) */}
+        {isEmptyState && (
+          <div className="mx-auto w-full max-w-[680px] shrink-0 px-6">
+            <h1 className="mb-6 text-center text-[24px] font-semibold tracking-[-0.025em] text-[var(--mn-text)]">
+              What can I help you with?
+            </h1>
+          </div>
+        )}
+
+        {/* Calm Inline Error & Notice Banners (No harsh full-width divider walls) */}
         {chatError && (
-          <div className="border-t border-red-500/20 bg-red-500/8 px-6 py-2">
+          <div className={`mx-auto w-full ${columnWidthClass} shrink-0 px-6 pb-2`}>
             <div
               role="alert"
-              className="mx-auto flex w-full max-w-[820px] items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300"
+              className="flex items-center justify-between gap-2 rounded-xl border border-red-500/20 bg-red-500/8 px-3.5 py-2 text-xs text-red-700 dark:text-red-300"
             >
               <div className="flex min-w-0 items-center gap-1.5">
                 <AlertCircle
@@ -1419,19 +1514,25 @@ export function AiWorkspaceView({
         {activeTurnNotice &&
           !chatError &&
           !currentMessages.some((m) => m.notice === activeTurnNotice) && (
-            <div className="border-t border-amber-500/25 bg-amber-500/8 px-6 py-2">
+            <div
+              className={`mx-auto w-full ${columnWidthClass} shrink-0 px-6 pb-2`}
+            >
               <div
                 role="status"
-                className="mx-auto w-full max-w-[820px] text-xs text-amber-800 dark:text-amber-300"
+                className="rounded-xl border border-amber-500/25 bg-amber-500/8 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300"
               >
                 {activeTurnNotice}
               </div>
             </div>
           )}
 
-        {/* Full-Width Composer */}
-        <div className="shrink-0 border-t border-[var(--mn-border)] bg-[var(--mn-bg)] px-6 py-3.5">
-          <div className="relative mx-auto w-full max-w-[820px]">
+        {/* Elevated Centered / Bottom-Docked Composer (always mounted at stable slot) */}
+        <div
+          className={`mx-auto w-full ${columnWidthClass} shrink-0 px-6 ${
+            isEmptyState ? "" : "pt-2 pb-5"
+          }`}
+        >
+          <div className="relative">
             <ContextPicker
               open={contextPickerOpen}
               query={contextQuery}
@@ -1461,82 +1562,7 @@ export function AiWorkspaceView({
               }
             />
 
-            {/* Context Pills Row */}
-            <div className="mb-2 flex flex-wrap items-center gap-1.5">
-              <div
-                className={`inline-flex max-w-[260px] items-center gap-1 rounded-full border text-[11px] font-medium transition-colors ${
-                  includeCurrentNote && activeNoteTab
-                    ? "border-[var(--mn-accent)]/35 bg-[var(--mn-accent-soft)] text-[var(--mn-accent)]"
-                    : "border-[var(--mn-border)] bg-[var(--mn-surface)] text-[var(--mn-muted)]"
-                } ${!activeNoteTab ? "opacity-50" : ""}`}
-              >
-                <button
-                  type="button"
-                  aria-pressed={includeCurrentNote && Boolean(activeNoteTab)}
-                  aria-label="Include Last Active Note"
-                  disabled={!activeNoteTab}
-                  onClick={() => setIncludeCurrentNote((prev) => !prev)}
-                  className="inline-flex min-w-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-left hover:text-[var(--mn-text)] disabled:cursor-not-allowed"
-                >
-                  <FileText className="h-3 w-3 shrink-0" strokeWidth={1.6} />
-                  <span className="truncate">
-                    {activeNoteTab
-                      ? `Last Active Note: ${activeNoteTab.title}`
-                      : "No Active Note"}
-                  </span>
-                </button>
-                {includeCurrentNote && activeNoteTab && (
-                  <button
-                    type="button"
-                    aria-label={`Detach ${activeNoteTab.title}`}
-                    title="Detach note context"
-                    onClick={() => setIncludeCurrentNote(false)}
-                    className="mr-1 rounded-full p-0.5 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-                  >
-                    <X className="h-2.5 w-2.5" strokeWidth={1.6} />
-                  </button>
-                )}
-              </div>
-
-              {attachments.map((att) => (
-                <span
-                  key={att.id}
-                  className="inline-flex max-w-[200px] items-center gap-1 rounded-full border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-0.5 text-[11px] text-[var(--mn-text-secondary)]"
-                >
-                  {att.kind === "folder" ? (
-                    <Folder
-                      className="h-3 w-3 shrink-0 text-[var(--mn-muted)]"
-                      strokeWidth={1.6}
-                    />
-                  ) : att.kind === "mcp_resource" ? (
-                    <Plug
-                      className="h-3 w-3 shrink-0 text-[var(--mn-accent)]"
-                      strokeWidth={1.6}
-                    />
-                  ) : (
-                    <FileText
-                      className="h-3 w-3 shrink-0 text-[var(--mn-muted)]"
-                      strokeWidth={1.6}
-                    />
-                  )}
-                  <span className="truncate">
-                    @{att.kind === "note" ? att.title : att.name}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label={`Remove ${att.kind === "note" ? att.title : att.name}`}
-                    onClick={() =>
-                      setAttachments((prev) => prev.filter((p) => p.id !== att.id))
-                    }
-                    className="rounded-full p-0.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-                  >
-                    <X className="h-2.5 w-2.5" strokeWidth={1.6} />
-                  </button>
-                </span>
-              ))}
-            </div>
-
-            <div className="rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] p-3 shadow-[var(--mn-shadow-sm)] transition-shadow focus-within:border-[var(--mn-accent)] focus-within:ring-2 focus-within:ring-[var(--mn-accent)]/15">
+            <div className="rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-4 pt-3.5 pb-2.5 shadow-[var(--mn-shadow-md)] transition-[border-color,box-shadow] focus-within:border-[var(--mn-accent)]/50 focus-within:ring-2 focus-within:ring-[var(--mn-accent)]/12">
               <textarea
                 ref={textareaRef}
                 rows={2}
@@ -1550,12 +1576,15 @@ export function AiWorkspaceView({
                 onCompositionEnd={(e) => {
                   isComposingRef.current = false;
                   setCursorPos(
-                    e.currentTarget.selectionStart ?? e.currentTarget.value.length,
+                    e.currentTarget.selectionStart ??
+                      e.currentTarget.value.length,
                   );
                 }}
                 onChange={(e) => {
                   setDraft(e.target.value);
-                  setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                  setCursorPos(
+                    e.target.selectionStart ?? e.target.value.length,
+                  );
                   setPickerIndex(0);
                   setDismissedSlashKey(null);
                 }}
@@ -1584,7 +1613,8 @@ export function AiWorkspaceView({
                       e.preventDefault();
                       setPickerIndex(
                         (prev) =>
-                          (prev - 1 + contextItems.length) % contextItems.length,
+                          (prev - 1 + contextItems.length) %
+                          contextItems.length,
                       );
                       return;
                     }
@@ -1623,7 +1653,9 @@ export function AiWorkspaceView({
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
                       const chosen =
-                        promptItems[Math.min(pickerIndex, promptItems.length - 1)];
+                        promptItems[
+                          Math.min(pickerIndex, promptItems.length - 1)
+                        ];
                       if (chosen) {
                         void handleSelectPrompt(chosen);
                       }
@@ -1644,48 +1676,154 @@ export function AiWorkspaceView({
                 className="max-h-[180px] w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:outline-none disabled:opacity-60"
               />
 
-              <div className="mt-2 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => {
-                    setManualContextOpen((prev) => !prev);
-                    setPickerIndex(0);
-                  }}
-                  aria-label="Add context with @"
-                  title="Attach note, folder, or resource (@)"
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:opacity-45"
-                >
-                  <AtSign className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>Context</span>
-                </button>
+              {/* Clean Bottom Bar INSIDE Composer Housing */}
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setHistoryOpen(false);
+                      setModelMenuOpen(false);
+                      setManualContextOpen((prev) => !prev);
+                      setPickerIndex(0);
+                    }}
+                    aria-label="Add context with @"
+                    title="Attach note, folder, or resource (@)"
+                    className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:opacity-45"
+                  >
+                    <AtSign className="h-3 w-3" strokeWidth={1.6} />
+                    <span>Context</span>
+                  </button>
 
-                {isBusy ? (
-                  <button
-                    type="button"
-                    onClick={stopAgentTurn}
-                    aria-label="Stop AI response"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-text)] px-3 py-1 text-[11.5px] font-medium text-[var(--mn-bg)] transition-opacity hover:opacity-85"
+                  <div
+                    className={`inline-flex h-6 max-w-[230px] items-center gap-0.5 rounded-full border text-[11px] font-medium transition-colors ${
+                      includeCurrentNote && activeNoteTab
+                        ? "border-[var(--mn-accent)]/30 bg-[var(--mn-accent-soft)] text-[var(--mn-accent)]"
+                        : "border-[var(--mn-border)] bg-[var(--mn-elevated)]/60 text-[var(--mn-muted)]"
+                    } ${!activeNoteTab ? "opacity-50" : ""}`}
                   >
-                    <Square className="h-3 w-3 fill-current" />
-                    <span>Stop</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!draft.trim()}
-                    onClick={() => void handleSend()}
-                    aria-label="Send message"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3 py-1 text-[11.5px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <Send className="h-3 w-3" strokeWidth={1.6} />
-                    <span>Send</span>
-                  </button>
-                )}
+                    <button
+                      type="button"
+                      aria-pressed={includeCurrentNote && Boolean(activeNoteTab)}
+                      aria-label="Include Last Active Note"
+                      disabled={!activeNoteTab}
+                      onClick={() => setIncludeCurrentNote((prev) => !prev)}
+                      className="inline-flex min-w-0 items-center gap-1 rounded-full px-2 py-0.5 text-left hover:text-[var(--mn-text)] disabled:cursor-not-allowed"
+                    >
+                      <FileText className="h-2.5 w-2.5 shrink-0" strokeWidth={1.6} />
+                      <span className="truncate">
+                        {activeNoteTab
+                          ? `Last Active Note: ${activeNoteTab.title}`
+                          : "No Active Note"}
+                      </span>
+                    </button>
+                    {includeCurrentNote && activeNoteTab && (
+                      <button
+                        type="button"
+                        aria-label={`Detach ${activeNoteTab.title}`}
+                        title="Detach note context"
+                        onClick={() => setIncludeCurrentNote(false)}
+                        className="mr-1 rounded-full p-0.5 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                      >
+                        <X className="h-2.5 w-2.5" strokeWidth={1.6} />
+                      </button>
+                    )}
+                  </div>
+
+                  {attachments.map((att) => (
+                    <span
+                      key={att.id}
+                      className="inline-flex h-6 max-w-[190px] items-center gap-1 rounded-full border border-[var(--mn-border)] bg-[var(--mn-elevated)]/60 px-2 text-[11px] text-[var(--mn-text-secondary)]"
+                    >
+                      {att.kind === "folder" ? (
+                        <Folder
+                          className="h-2.5 w-2.5 shrink-0 text-[var(--mn-muted)]"
+                          strokeWidth={1.6}
+                        />
+                      ) : att.kind === "mcp_resource" ? (
+                        <Plug
+                          className="h-2.5 w-2.5 shrink-0 text-[var(--mn-accent)]"
+                          strokeWidth={1.6}
+                        />
+                      ) : (
+                        <FileText
+                          className="h-2.5 w-2.5 shrink-0 text-[var(--mn-muted)]"
+                          strokeWidth={1.6}
+                        />
+                      )}
+                      <span className="truncate">
+                        @{att.kind === "note" ? att.title : att.name}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${att.kind === "note" ? att.title : att.name}`}
+                        onClick={() =>
+                          setAttachments((prev) =>
+                            prev.filter((p) => p.id !== att.id),
+                          )
+                        }
+                        className="rounded-full p-0.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                      >
+                        <X className="h-2.5 w-2.5" strokeWidth={1.6} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+
+                <div className="shrink-0">
+                  {isBusy ? (
+                    <button
+                      type="button"
+                      onClick={stopAgentTurn}
+                      aria-label="Stop AI response"
+                      className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--mn-text)] px-3 text-[11.5px] font-medium text-[var(--mn-bg)] transition-opacity hover:opacity-85"
+                    >
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                      <span>Stop</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!draft.trim()}
+                      onClick={() => void handleSend()}
+                      aria-label="Send message"
+                      title="Send message (Enter)"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--mn-accent)] text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" strokeWidth={2} />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>
         </div>
+
+        {/* 4 Lightweight Single-Line Prompt Pills below Centered Composer */}
+        {isEmptyState && (
+          <>
+            <div className="mx-auto flex w-full max-w-[680px] shrink-0 flex-wrap items-center justify-center gap-2 px-6 pt-3.5">
+              {STARTER_PILLS.map((pill) => (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => {
+                    setDraft(pill.prompt);
+                    setCursorPos(pill.prompt.length);
+                    setTimeout(() => textareaRef.current?.focus(), 0);
+                  }}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--mn-border)] bg-[var(--mn-surface)]/70 px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--mn-text-secondary)] transition-colors hover:border-[var(--mn-border-strong)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                >
+                  {renderStarterIcon(pill.icon)}
+                  <span>{pill.title}</span>
+                </button>
+              ))}
+            </div>
+            <div className="min-h-[24px] flex-1" />
+            <div className="h-12 shrink-0" />
+          </>
+        )}
       </div>
     </div>
   );

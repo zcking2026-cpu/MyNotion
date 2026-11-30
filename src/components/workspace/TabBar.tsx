@@ -138,7 +138,7 @@ export function TabBar({ onOpenHistory }: TabBarProps) {
       return [
         {
           key: "ai-hub",
-          title: "AI Workspace",
+          title: "AI",
           noteRelPath: null,
           childDirRel: null,
         },
@@ -516,38 +516,42 @@ export function TabBar({ onOpenHistory }: TabBarProps) {
             </button>
           )}
 
-        <button
-          type="button"
-          onClick={() => toggleSplitPane()}
-          disabled={aiHubOpen || openTabs.length === 0}
-          aria-label="Toggle Split View"
-          title="Toggle Split View (Ctrl+\)"
-          className={`inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors disabled:opacity-40 ${
-            splitTabId
-              ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
-              : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-          }`}
-        >
-          <Columns2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-          <span className="hidden lg:inline">Split</span>
-        </button>
+        {!aiHubOpen && (
+          <>
+            <button
+              type="button"
+              onClick={() => toggleSplitPane()}
+              disabled={openTabs.length === 0}
+              aria-label="Toggle Split View"
+              title="Toggle Split View (Ctrl+\)"
+              className={`inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors disabled:opacity-40 ${
+                splitTabId
+                  ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                  : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              }`}
+            >
+              <Columns2 className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span className="hidden lg:inline">Split</span>
+            </button>
 
-        <button
-          type="button"
-          onClick={() => toggleRightDrawer()}
-          aria-label="Toggle Outline and Backlinks"
-          title="Outline & Backlinks"
-          className={`inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors ${
-            rightDrawerOpen
-              ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
-              : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-          }`}
-        >
-          <PanelRight className="h-3.5 w-3.5" strokeWidth={1.6} />
-          <span className="hidden lg:inline">Outline</span>
-        </button>
+            <button
+              type="button"
+              onClick={() => toggleRightDrawer()}
+              aria-label="Toggle Outline and Backlinks"
+              title="Outline & Backlinks"
+              className={`inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] transition-colors ${
+                rightDrawerOpen
+                  ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                  : "text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              }`}
+            >
+              <PanelRight className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span className="hidden lg:inline">Outline</span>
+            </button>
+          </>
+        )}
 
-        <WindowControls showDivider />
+        <WindowControls showDivider={!aiHubOpen} />
       </div>
     </header>
   );

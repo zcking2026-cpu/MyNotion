@@ -308,21 +308,39 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
 
     const workspace = await screen.findByTestId("ai-workspace-view");
     expect(workspace).toBeTruthy();
-    expect(screen.getByRole("main").contains(workspace)).toBe(true);
+    const mainCanvas = screen.getByRole("main");
+    expect(mainCanvas.contains(workspace)).toBe(true);
     expect(useVaultStore.getState().aiHubOpen).toBe(true);
-    expect(
-      screen.getByRole("heading", { name: "AI Workspace" }),
-    ).toBeTruthy();
-    // TabBar shows AI Workspace breadcrumb
-    expect(
-      screen.getByRole("navigation", { name: "Page breadcrumbs" }).textContent,
-    ).toContain("AI Workspace");
 
-    // 3. Empty state renders 4 zero-emoji starter cards
-    expect(screen.getByText("Search & Summarize")).toBeTruthy();
-    expect(screen.getByText("Organize & Tag")).toBeTruthy();
-    expect(screen.getByText("Extract Open Tasks")).toBeTruthy();
-    expect(screen.getByText("Clean Up & Deduplicate")).toBeTruthy();
+    // No permanent 220px left session rail (<aside>) and no duplicate AI Workspace / Settings headers
+    expect(screen.queryByLabelText("AI Sessions")).toBeNull();
+    expect(within(mainCanvas).queryByRole("complementary")).toBeNull();
+    expect(within(workspace).queryByText("AI Workspace")).toBeNull();
+    expect(
+      within(workspace).queryByRole("button", { name: /Settings/i }),
+    ).toBeNull();
+
+    // Centered Spotlight hero heading
+    expect(
+      screen.getByRole("heading", { name: "What can I help you with?" }),
+    ).toBeTruthy();
+
+    // TabBar shows quiet "AI" breadcrumb and hides irrelevant Split & Outline buttons
+    expect(
+      screen.getByRole("navigation", { name: "Page breadcrumbs" }).textContent?.trim(),
+    ).toBe("AI");
+    expect(
+      screen.queryByRole("button", { name: "Toggle Split View" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Toggle Outline and Backlinks" }),
+    ).toBeNull();
+
+    // 3. Empty state renders 4 lightweight single-line prompt pills (zero emojis)
+    expect(screen.getByRole("button", { name: "Search & Summarize" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Organize & Tag" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Extract Open Tasks" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Clean Up & Deduplicate" })).toBeTruthy();
 
     // 4. Verify "Include Last Active Note" pill is active and can be detached/toggled
     const currentNoteToggle = screen.getByRole("button", {
@@ -431,7 +449,7 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     expect(useVaultStore.getState().aiHubOpen).toBe(true);
   });
 
-  it("creates, switches, searches, renames, and deletes persisted sessions in the 220px rail, renders MCP server count, and handles Stop/Vault switch", async () => {
+  it("creates, switches, searches, renames, and deletes persisted sessions in on-demand History popover, switches model via top-bar pill, renders MCP pill, and handles Stop/Vault switch", async () => {
     setupCommonWorkspaceMocks();
     vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([
       TEST_PROVIDER,
@@ -580,26 +598,55 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       expect(screen.getByLabelText("Active MCP servers: 1")).toBeTruthy();
     });
 
+    // No permanent session rail and History popover starts closed
+    expect(screen.queryByLabelText("AI Sessions")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
+    const historyToggle = screen.getByRole("button", { name: /^History/i });
+    expect(historyToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(historyToggle.getAttribute("aria-haspopup")).toBe("dialog");
+
     const input = screen.getByLabelText("Ask AI agent") as HTMLTextAreaElement;
-    // Empty state is hidden while a-1 has messages; create new chat to verify empty state starter cards
+    // Empty state is hidden while a-1 has messages; create new chat to verify empty state Spotlight pills
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "New Chat" }));
     });
+    expect(
+      screen.getByRole("heading", { name: "What can I help you with?" }),
+    ).toBeTruthy();
     expect(screen.getByText("Search & Summarize")).toBeTruthy();
     fireEvent.click(screen.getByText("Organize & Tag"));
     expect(input.value.length).toBeGreaterThan(10);
 
-    // Search sessions in rail
+    // Open on-demand History popover, search, and select a session (auto-closes popover!)
+    fireEvent.click(historyToggle);
+    expect(historyToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("dialog", { name: "Chat History" })).toBeTruthy();
+
     const searchInput = screen.getByLabelText("Search chat sessions");
     fireEvent.change(searchInput, { target: { value: "Second" } });
     expect(screen.queryByRole("button", { name: "Vault A First Chat" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Vault A Second Chat" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Vault A Second Chat" }));
+    });
     await waitFor(() => {
       expect(screen.getByText("Hello from Vault A session 2")).toBeTruthy();
     });
-    fireEvent.change(searchInput, { target: { value: "" } });
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
+    expect(historyToggle.getAttribute("aria-expanded")).toBe("false");
 
-    // Inline rename session a-2
+    // Re-open History popover, test inline rename + Escape on rename keeps popover open, then Escape & outside click close popover
+    fireEvent.click(historyToggle);
+    fireEvent.change(screen.getByLabelText("Search chat sessions"), {
+      target: { value: "" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Vault A Second Chat" }),
+    );
+    const renameInputEsc = screen.getByLabelText("Rename chat session");
+    fireEvent.keyDown(renameInputEsc, { key: "Escape" });
+    expect(screen.queryByLabelText("Rename chat session")).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Chat History" })).toBeTruthy();
+
     fireEvent.click(
       screen.getByRole("button", { name: "Rename Vault A Second Chat" }),
     );
@@ -609,17 +656,36 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       fireEvent.submit(renameInput.closest("form")!);
     });
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Renamed Strategy Chat" })).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Renamed Strategy Chat" }),
+      ).toBeTruthy();
     });
 
-    // Switch model profile
-    const modelSelect = screen.getByLabelText(
-      "AI model profile",
-    ) as HTMLSelectElement;
+    // Escape closes History popover
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
+
+    // Outside mousedown closes History popover
+    fireEvent.click(historyToggle);
+    expect(screen.getByRole("dialog", { name: "Chat History" })).toBeTruthy();
+    fireEvent.mouseDown(input);
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
+
+    // Switch model profile via top-bar borderless pill dropdown
+    const modelPill = screen.getByRole("button", { name: "AI model profile" });
+    fireEvent.click(modelPill);
+    expect(
+      screen.getByRole("menuitem", { name: "Manage Models..." }),
+    ).toBeTruthy();
     await act(async () => {
-      fireEvent.change(modelSelect, { target: { value: "prov-claude" } });
+      fireEvent.click(
+        screen.getByRole("menuitemradio", {
+          name: /Claude · claude-sonnet-4-20250514/i,
+        }),
+      );
     });
     expect(useAiStore.getState().activeProviderId).toBe("prov-claude");
+    expect(screen.queryByRole("menu", { name: "AI models" })).toBeNull();
 
     // Live Stop button during hung stream
     const abortSpy = vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
@@ -648,7 +714,8 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     const stopBtn = await screen.findByRole("button", {
       name: "Stop AI response",
     });
-    // While busy, session switch/rename/delete buttons are disabled
+    // While busy, opening History shows session switch/rename/delete buttons disabled
+    fireEvent.click(historyToggle);
     const switchOtherBtn = screen.getByRole("button", {
       name: "Vault A First Chat",
     }) as HTMLButtonElement;
@@ -660,7 +727,7 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     expect(abortSpy).toHaveBeenCalledWith("live-hung-stream");
     expect(useAiStore.getState().agentStatus).toBe("idle");
 
-    // Switch Vault from Vault A -> Vault B: clears Vault A messages and loads Vault B's sessions
+    // Switch Vault from Vault A -> Vault B: closes popover, clears Vault A messages and loads Vault B's sessions
     activeVault = "B";
     await act(async () => {
       useVaultStore.setState({
@@ -673,8 +740,10 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       expect(screen.getByText("Isolated Vault B history")).toBeTruthy();
     });
     expect(screen.queryByText("Hello from Vault A session 2")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
 
-    // Delete session in Vault B
+    // Delete session in Vault B via History popover
+    fireEvent.click(historyToggle);
     await act(async () => {
       fireEvent.click(
         screen.getByRole("button", { name: "Delete Vault B Research" }),
@@ -1832,10 +1901,14 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     // 1. Missing pendingAiHubSessionId is still cleared once sessions finish loading
     await waitFor(() => {
       expect(useVaultStore.getState().pendingAiHubSessionId).toBeNull();
-      expect(screen.getByRole("button", { name: "Second Chat" })).toBeTruthy();
     });
 
-    // 2. Switching to Second Chat syncs navCurrent.sessionId to "sess-2"
+    // Open on-demand History popover to interact with sessions
+    const historyBtn = screen.getByRole("button", { name: /^History/i });
+    fireEvent.click(historyBtn);
+    expect(screen.getByRole("button", { name: "Second Chat" })).toBeTruthy();
+
+    // 2. Switching to Second Chat syncs navCurrent.sessionId to "sess-2" and auto-closes History popover
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Second Chat" }));
     });
@@ -1844,6 +1917,7 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       kind: "ai_hub",
       sessionId: "sess-2",
     });
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
 
     // Creating a new session also syncs navCurrent.sessionId
     vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValueOnce({
@@ -1861,10 +1935,12 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       sessionId: "sess-3",
     });
 
-    // Switch back to Second Chat, click citation -> press Back -> restores Second Chat!
+    // Switch back to Second Chat via History popover, click citation -> press Back -> restores Second Chat!
+    fireEvent.click(historyBtn);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Second Chat" }));
     });
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
     const citeBtn = await screen.findByRole("button", {
       name: "docs/guide.md",
     });
@@ -1885,7 +1961,8 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       expect(useAiStore.getState().activeSessionId).toBe("sess-2");
     });
 
-    // 3. Inline rename <form onSubmit> is guarded when isBusy
+    // 3. Inline rename <form onSubmit> is guarded when isBusy (inside History popover)
+    fireEvent.click(screen.getByRole("button", { name: /^History/i }));
     fireEvent.click(screen.getByRole("button", { name: "Rename Second Chat" }));
     const renameInput = screen.getByLabelText("Rename chat session");
     fireEvent.change(renameInput, { target: { value: "Should Not Submit" } });
@@ -1924,6 +2001,7 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       );
     });
 
+    fireEvent.click(screen.getByRole("button", { name: /^History/i }));
     vi.spyOn(tauriApi, "chatDeleteSession").mockRejectedValueOnce(
       new Error("Delete failed"),
     );
@@ -1992,9 +2070,12 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     render(<AiWorkspaceView />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Session Two" })).toBeTruthy();
       expect(useAiStore.getState().activeSessionId).toBe("sess-once-1");
     });
+
+    const historyBtn = screen.getByRole("button", { name: /^History/i });
+    fireEvent.click(historyBtn);
+    expect(screen.getByRole("button", { name: "Session Two" })).toBeTruthy();
 
     listMsgsSpy.mockClear();
 
@@ -2003,7 +2084,8 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
 
     expect(listMsgsSpy).toHaveBeenCalledTimes(1);
     expect(listMsgsSpy).toHaveBeenCalledWith("sess-once-2");
-    // navCurrent.sessionId must NOT have mutated before selectSession resolves
+    // History popover auto-closes on click, while navCurrent.sessionId stays at sess-once-1 until selectSession resolves
+    expect(screen.queryByRole("dialog", { name: "Chat History" })).toBeNull();
     expect(useVaultStore.getState().navCurrent).toEqual({
       kind: "ai_hub",
       sessionId: "sess-once-1",
@@ -2034,7 +2116,8 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     // Total IPC calls for clicking Session Two must stay strictly 1
     expect(listMsgsSpy).toHaveBeenCalledTimes(1);
 
-    // When selectSession fails (chatListMessages rejects), navCurrent.sessionId remains "sess-once-2"
+    // Re-open History popover and click Session Broken -> chatListMessages rejects -> navCurrent.sessionId remains "sess-once-2"
+    fireEvent.click(historyBtn);
     listMsgsSpy.mockClear();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Session Broken" }));
@@ -2047,6 +2130,60 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       kind: "ai_hub",
       sessionId: "sess-once-2",
     });
+  });
+
+  it("routes top-bar Model pill (Manage Models / Configure Model) and MCP pill to onOpenSettings / onOpenMcpSettings with fallback", async () => {
+    setupCommonWorkspaceMocks();
+    const onOpenSettings = vi.fn();
+    const onOpenMcpSettings = vi.fn();
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+    });
+
+    let view!: ReturnType<typeof render>;
+    await act(async () => {
+      view = render(
+        <AiWorkspaceView
+          onOpenSettings={onOpenSettings}
+          onOpenMcpSettings={onOpenMcpSettings}
+        />,
+      );
+    });
+    await waitFor(() => {
+      expect(useAiStore.getState().isLoadingSessions).toBe(false);
+    });
+
+    // 1. Model pill dropdown -> Manage Models... calls onOpenSettings
+    fireEvent.click(screen.getByRole("button", { name: "AI model profile" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Manage Models..." }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    // 2. MCP pill calls onOpenMcpSettings when provided
+    fireEvent.click(
+      screen.getByRole("button", { name: "Active MCP servers: 0" }),
+    );
+    expect(onOpenMcpSettings).toHaveBeenCalledTimes(1);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    // 3. When onOpenMcpSettings is omitted, MCP pill falls back to onOpenSettings; when 0 providers exist, Configure Model appears
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    await act(async () => {
+      useAiStore.setState({ providers: [], activeProviderId: null });
+      view.rerender(<AiWorkspaceView onOpenSettings={onOpenSettings} />);
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Configure Model" }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(2);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Active MCP servers: 0" }),
+    );
+    expect(onOpenSettings).toHaveBeenCalledTimes(3);
   });
 
   it("wires custom aiWorkspaceShortcut & inNoteAiShortcut dynamically across WorkspaceLayout, Sidebar, CommandPalette & mounted ProseMirror", async () => {

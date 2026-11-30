@@ -1503,6 +1503,7 @@ export function WorkspaceLayout({
                     })
                   }
                   onOpenSettings={() => handleOpenSettings("llm")}
+                  onOpenMcpSettings={() => handleOpenSettings("mcp")}
                   appToolHost={appToolHost}
                   externalTools={externalTools}
                   executeExternalTool={executeExternalTool}
