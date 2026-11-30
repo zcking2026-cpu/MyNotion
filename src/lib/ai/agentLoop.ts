@@ -6,12 +6,14 @@ import type {
   LlmToolCall,
   LlmToolDefinition,
 } from "../tauri";
+import { ALWAYS_CONFIRM_TOOL_NAMES } from "./appTools";
 import type {
   AgentChatMessage,
   ApprovalPolicy,
   FileDiffPreview,
   ToolDefinition,
   ToolInvocationRecord,
+  ToolSource,
   VaultToolDefinition,
   VaultToolResult,
 } from "./types";
@@ -19,12 +21,18 @@ import type {
 export const MAX_AGENT_TOOL_STEPS = 15;
 
 export const DEFAULT_AGENT_SYSTEM_PROMPT = `You are MyNotion's AI Workspace Assistant.
-You help the user read, search, organize, draft, edit, and connect Markdown notes inside their local Vault (and any connected MCP tools).
+You have unified access to the user's entire local Vault and application workspace via:
+- 11 Vault tools: read/search/extract notes and tasks (auto-executed), create/edit/move/rename/frontmatter-update/create folders (previewed with user approval), and delete_note (moves to OS Trash and always requires explicit per-call confirmation).
+- 7 App Control tools: inspect live workspace state (app_get_workspace_state), open notes or Table/Kanban folder views (app_open_note, app_open_folder_view), star/unstar favorites (app_toggle_favorite), adjust UI preferences (app_set_ui_preferences), open modals (app_open_modal), and navigate history (app_navigate).
+- Any connected MCP server tools.
 
 Guidelines:
-- Prefer reading or searching relevant notes before proposing edits so your changes are grounded in exact text.
-- When referencing notes in your reply, cite them with clickable wikilinks like [[folder/note.md]] or [[note.md]].
+- Inspect workspace state and search or read relevant notes before proposing edits so changes are grounded in exact content.
+- Cite referenced notes with clickable wikilinks such as [[folder/note.md]] or [[note.md]].
+- When organizing notes, plan logically (for example, call create_folder before move_or_rename_note and update frontmatter consistently).
 - Keep edits minimal, accurate, and faithful to the user's Markdown formatting and YAML frontmatter.
+- Explain clearly why a note should be deleted before invoking delete_note; never assume deletion will be auto-approved.
+- Note that navigation and modal actions (app_open_note, app_open_folder_view, app_open_modal, app_navigate) validate immediately and open once the turn completes so tool previews remain visible.
 - If a tool call is rejected or disabled, acknowledge the constraint and continue helpfully without retrying the rejected action unless asked.`;
 
 export type ApprovalDecision =
@@ -36,7 +44,8 @@ export type ApprovalDecision =
 export interface PendingApprovalRequest {
   toolCallId: string;
   toolName: string;
-  source: "vault" | "mcp";
+  source: ToolSource;
+  requireAlwaysConfirm?: boolean;
   args: Record<string, unknown>;
   rawArguments: string;
   summary: string;
@@ -226,6 +235,40 @@ function normalizeExternalOutput(output: ExternalToolExecutionOutput): {
       ? output.summary
       : content.slice(0, 140) || "External tool completed";
   return { content, isError, summary };
+}
+
+function resolveToolMetadata(
+  name: string,
+  vaultToolMap: Map<string, VaultToolDefinition>,
+  externalToolMap: Map<string, ToolDefinition>,
+): {
+  source: ToolSource;
+  mutating: boolean;
+  requireAlwaysConfirm: boolean;
+} {
+  const vaultDef = vaultToolMap.get(name);
+  if (vaultDef) {
+    return {
+      source: "vault",
+      mutating: Boolean(vaultDef.mutating),
+      requireAlwaysConfirm: ALWAYS_CONFIRM_TOOL_NAMES.has(name),
+    };
+  }
+  const extDef = externalToolMap.get(name);
+  if (extDef) {
+    return {
+      source: extDef.source ?? "mcp",
+      mutating: Boolean(extDef.mutating ?? true),
+      requireAlwaysConfirm: Boolean(
+        extDef.requireAlwaysConfirm || ALWAYS_CONFIRM_TOOL_NAMES.has(name),
+      ),
+    };
+  }
+  return {
+    source: "mcp",
+    mutating: true,
+    requireAlwaysConfirm: ALWAYS_CONFIRM_TOOL_NAMES.has(name),
+  };
 }
 
 /**
@@ -734,7 +777,10 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
   const externalToolMap = new Map<string, ToolDefinition>();
   for (const tool of externalTools) {
     if (!vaultToolMap.has(tool.name)) {
-      externalToolMap.set(tool.name, { ...tool, source: "mcp" });
+      externalToolMap.set(tool.name, {
+        ...tool,
+        source: tool.source ?? "mcp",
+      });
     }
   }
 
@@ -795,16 +841,19 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
           assistantMsg.reasoning = reasoning;
           assistantMsg.toolCalls = toolCalls.map((tc) => {
             const parsed = parseJsonArgs(tc.arguments);
-            const isVault = vaultToolMap.has(tc.name);
+            const meta = resolveToolMetadata(
+              tc.name,
+              vaultToolMap,
+              externalToolMap,
+            );
             return {
               id: tc.id,
               name: tc.name,
-              source: isVault ? "vault" : "mcp",
+              source: meta.source,
+              requireAlwaysConfirm: meta.requireAlwaysConfirm,
               args: parsed.ok ? parsed.args : {},
               rawArguments: tc.arguments,
-              mutating: isVault
-                ? Boolean(vaultToolMap.get(tc.name)?.mutating)
-                : true,
+              mutating: meta.mutating,
               status: "running",
             };
           });
@@ -873,16 +922,19 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
         assistantMsg.notice = notice;
         assistantMsg.toolCalls = rawCalls.map((tc) => {
           const parsed = parseJsonArgs(tc.arguments);
-          const isVault = vaultToolMap.has(tc.name);
+          const meta = resolveToolMetadata(
+            tc.name,
+            vaultToolMap,
+            externalToolMap,
+          );
           return {
             id: tc.id,
             name: tc.name,
-            source: isVault ? "vault" : "mcp",
+            source: meta.source,
+            requireAlwaysConfirm: meta.requireAlwaysConfirm,
             args: parsed.ok ? parsed.args : {},
             rawArguments: tc.arguments,
-            mutating: isVault
-              ? Boolean(vaultToolMap.get(tc.name)?.mutating)
-              : true,
+            mutating: meta.mutating,
             status: "error",
             isError: true,
             errorMessage: `Skipped: ${maxToolSteps}-step limit reached.`,
@@ -905,16 +957,19 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
 
       const records: ToolInvocationRecord[] = rawCalls.map((tc) => {
         const parsed = parseJsonArgs(tc.arguments);
-        const vaultDef = vaultToolMap.get(tc.name);
-        const extDef = externalToolMap.get(tc.name);
-        const isVault = Boolean(vaultDef);
+        const meta = resolveToolMetadata(
+          tc.name,
+          vaultToolMap,
+          externalToolMap,
+        );
         return {
           id: tc.id,
           name: tc.name,
-          source: isVault ? "vault" : "mcp",
+          source: meta.source,
+          requireAlwaysConfirm: meta.requireAlwaysConfirm,
           args: parsed.ok ? parsed.args : {},
           rawArguments: tc.arguments,
-          mutating: vaultDef ? vaultDef.mutating : Boolean(extDef?.mutating ?? true),
+          mutating: meta.mutating,
           status: "running",
         };
       });
@@ -980,11 +1035,38 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
           continue;
         }
 
-        let policy: ApprovalPolicy = vaultDef?.default_policy ?? "ask";
-        try {
-          policy = await getPolicyFn(rec.name);
-        } catch {
-          policy = vaultDef?.default_policy ?? "ask";
+        const fallbackPolicy: ApprovalPolicy =
+          vaultDef?.default_policy ?? extDef?.default_policy ?? "ask";
+        let policy: ApprovalPolicy = fallbackPolicy;
+        if (
+          extDef?.source === "app" &&
+          extDef.default_policy === "always_allow"
+        ) {
+          try {
+            const stored = await getPolicyFn(rec.name);
+            policy = stored === "disabled" ? "disabled" : "always_allow";
+          } catch {
+            policy = "always_allow";
+          }
+        } else {
+          try {
+            policy = await getPolicyFn(rec.name);
+          } catch {
+            policy = fallbackPolicy;
+          }
+        }
+
+        const requireAlwaysConfirm = Boolean(
+          extDef?.requireAlwaysConfirm || ALWAYS_CONFIRM_TOOL_NAMES.has(rec.name),
+        );
+        rec.requireAlwaysConfirm = requireAlwaysConfirm;
+
+        if (
+          policy !== "disabled" &&
+          requireAlwaysConfirm &&
+          policy === "always_allow"
+        ) {
+          policy = "ask";
         }
 
         if (policy === "disabled") {
@@ -1137,6 +1219,7 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
             toolCallId: rec.id,
             toolName: rec.name,
             source: rec.source,
+            requireAlwaysConfirm,
             args,
             rawArguments: rawCall.arguments,
             summary: previewSummary,
@@ -1179,7 +1262,7 @@ export async function runAgentTurn(params: AgentTurnParams): Promise<AgentTurnRe
         }
 
         // Approved ("approve" or "always_allow")
-        if (decision.action === "always_allow") {
+        if (decision.action === "always_allow" && !requireAlwaysConfirm) {
           await setPolicyFn(rec.name, "always_allow");
           rec.alwaysAllowed = true;
           onApprovalPolicyChanged?.(rec.name, "always_allow");

@@ -37,6 +37,9 @@ pub enum RevertAction {
         original_rel: String,
         bytes: Vec<u8>,
     },
+    RemoveEmptyDir {
+        rel_path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,7 +151,7 @@ fn apply_single_revert_action<W>(
     db: &VaultDb,
     action: &RevertAction,
     write_tracked: &mut W,
-) -> Result<String, String>
+) -> Result<Option<String>, String>
 where
     W: FnMut(&str, &[u8]) -> Result<WriteReceipt, VaultError>,
 {
@@ -162,7 +165,7 @@ where
             }
             db.remove_note(&norm)
                 .map_err(|e| format!("de-indexing '{norm}': {e}"))?;
-            Ok(norm)
+            Ok(Some(norm))
         }
         RevertAction::RestoreFile { rel_path, bytes } => {
             let receipt = write_tracked(rel_path, bytes)
@@ -172,7 +175,7 @@ where
                 db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
                     .map_err(|e| format!("re-indexing '{}': {e}", receipt.rel_path))?;
             }
-            Ok(receipt.rel_path)
+            Ok(Some(receipt.rel_path))
         }
         RevertAction::RenameAndRestore {
             current_rel,
@@ -218,7 +221,48 @@ where
                 db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
                     .map_err(|e| format!("re-indexing '{}': {e}", receipt.rel_path))?;
             }
-            Ok(receipt.rel_path)
+            Ok(Some(receipt.rel_path))
+        }
+        RevertAction::RemoveEmptyDir { rel_path } => {
+            let (abs, norm) = fs
+                .resolve_safe(rel_path)
+                .map_err(|e| format!("resolving '{rel_path}': {e}"))?;
+            if norm.is_empty() {
+                return Err("cannot remove Vault root directory".to_string());
+            }
+            match std::fs::symlink_metadata(&abs) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        // Never delete regular files or symlinks during empty-folder revert.
+                        return Ok(None);
+                    }
+                    let is_empty = {
+                        let mut entries = std::fs::read_dir(&abs)
+                            .map_err(|e| format!("reading directory '{norm}': {e}"))?;
+                        entries.next().is_none()
+                    };
+                    if !is_empty {
+                        // Directory now contains user files/subfolders; leave intact.
+                        return Ok(None);
+                    }
+                    match std::fs::remove_dir(&abs) {
+                        Ok(()) => Ok(Some(norm)),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(err) => {
+                            if std::fs::read_dir(&abs)
+                                .map(|mut it| it.next().is_some())
+                                .unwrap_or(false)
+                            {
+                                Ok(None)
+                            } else {
+                                Err(format!("removing directory '{norm}': {err}"))
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(format!("inspecting directory '{norm}': {err}")),
+            }
         }
     }
 }
@@ -247,6 +291,17 @@ where
             RevertAction::RestoreFile { rel_path, .. } | RevertAction::RemoveFile { rel_path } => {
                 fs.resolve_safe(rel_path).map(|_| ())
             }
+            RevertAction::RemoveEmptyDir { rel_path } => {
+                fs.resolve_safe(rel_path).and_then(|(_, norm)| {
+                    if norm.is_empty() {
+                        Err(VaultError::InvalidPath(
+                            "cannot remove Vault root directory".to_string(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
             RevertAction::RenameAndRestore {
                 current_rel,
                 original_rel,
@@ -267,11 +322,12 @@ where
 
     for (idx, action) in snapshot.actions.iter().enumerate() {
         match apply_single_revert_action(fs, db, action, &mut write_tracked) {
-            Ok(path) => {
+            Ok(Some(path)) => {
                 if seen.insert(path.clone()) {
                     reverted_paths.push(path);
                 }
             }
+            Ok(None) => {}
             Err(err) => {
                 let remaining_actions = snapshot.actions[idx..].to_vec();
                 let remaining_count = remaining_actions.len();

@@ -645,4 +645,210 @@ describe("agentLoop state machine", () => {
     expect(outcome.status).toBe("aborted");
     expect(persistedToolIds).toEqual(["tc-search-1:applied"]);
   });
+
+  it("test_app_tools_auto_execute_without_approval_unless_disabled", async () => {
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockImplementation(async (toolId) => {
+      if (toolId === "app_set_ui_preferences") {
+        return "disabled";
+      }
+      // Rust DB fallback returns "ask" for unknown client-side tool IDs
+      return "ask";
+    });
+
+    const appTools: ToolDefinition[] = [
+      {
+        name: "app_get_workspace_state",
+        description: "Get workspace state",
+        parameters: { type: "object", properties: {} },
+        mutating: false,
+        default_policy: "always_allow",
+        source: "app",
+      },
+      {
+        name: "app_set_ui_preferences",
+        description: "Set UI prefs",
+        parameters: { type: "object", properties: {} },
+        mutating: false,
+        default_policy: "always_allow",
+        source: "app",
+      },
+    ];
+
+    let step = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      step += 1;
+      if (step === 1) {
+        queueMicrotask(() => {
+          onEvent({ type: "tool_call_start", id: "app-1", name: "app_get_workspace_state" });
+          onEvent({ type: "tool_call_args_delta", id: "app-1", args_delta: "{}" });
+          onEvent({ type: "tool_call_end", id: "app-1" });
+
+          onEvent({ type: "tool_call_start", id: "app-2", name: "app_set_ui_preferences" });
+          onEvent({ type: "tool_call_args_delta", id: "app-2", args_delta: '{"theme":"dark"}' });
+          onEvent({ type: "tool_call_end", id: "app-2" });
+
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "app-s1";
+      }
+      const okMsg = req.messages.find((m) => m.tool_call_id === "app-1");
+      const disabledMsg = req.messages.find((m) => m.tool_call_id === "app-2");
+      expect(okMsg?.is_error).toBe(false);
+      expect(okMsg?.content).toContain("MyVault");
+      expect(disabledMsg?.is_error).toBe(true);
+      expect(disabledMsg?.content.toLowerCase()).toContain("disabled");
+
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Inspected MyVault state." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "app-s2";
+    });
+
+    const executeExternalTool = vi.fn().mockResolvedValue({
+      content: JSON.stringify({ vault_name: "MyVault" }),
+      summary: "Inspected workspace state",
+      isError: false,
+    });
+    const requestApproval = vi.fn();
+    const recordedSources: Array<{ name: string; source: string; mutating: boolean; status: string }> = [];
+
+    const outcome = await runAgentTurn({
+      sessionId: "sess-app-tools",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "Inspect workspace" }],
+      externalTools: appTools,
+      executeExternalTool,
+      requestApproval,
+      onToolResult: (_msg, tc) => {
+        recordedSources.push({
+          name: tc.name,
+          source: tc.source,
+          mutating: tc.mutating,
+          status: tc.status,
+        });
+      },
+    });
+
+    expect(outcome.status).toBe("completed");
+    expect(requestApproval).not.toHaveBeenCalled();
+    expect(executeExternalTool).toHaveBeenCalledTimes(1);
+    expect(executeExternalTool).toHaveBeenCalledWith("app_get_workspace_state", {});
+    expect(recordedSources).toEqual([
+      {
+        name: "app_get_workspace_state",
+        source: "app",
+        mutating: false,
+        status: "applied",
+      },
+      {
+        name: "app_set_ui_preferences",
+        source: "app",
+        mutating: false,
+        status: "disabled",
+      },
+    ]);
+  });
+
+  it("test_delete_note_enforces_always_ask_even_when_stored_policy_is_always_allow", async () => {
+    const deleteToolDef: VaultToolDefinition = {
+      name: "delete_note",
+      description: "Soft-delete a note",
+      parameters: {
+        type: "object",
+        properties: { rel_path: { type: "string" } },
+        required: ["rel_path"],
+      },
+      mutating: true,
+      default_policy: "ask",
+    };
+
+    vi.spyOn(tauriApi, "listVaultToolDefinitions").mockResolvedValue([deleteToolDef]);
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockResolvedValue("always_allow");
+    const setPolicySpy = vi.spyOn(tauriApi, "setToolApprovalPolicy").mockResolvedValue();
+
+    const previewRes: VaultToolResult = {
+      tool_name: "delete_note",
+      mutating: true,
+      preview_only: true,
+      applied: false,
+      summary: "Preview soft-delete 'notes/old.md'",
+      data: { rel_path: "notes/old.md" },
+      diffs: [],
+      snapshot_id: null,
+      affected_paths: ["notes/old.md"],
+    };
+    const appliedRes: VaultToolResult = {
+      ...previewRes,
+      preview_only: false,
+      applied: true,
+      summary: "Moved 'notes/old.md' to system Trash",
+      snapshot_id: "snap-del-1",
+    };
+    const execSpy = vi
+      .spyOn(tauriApi, "executeVaultTool")
+      .mockImplementation(async (_name, _args, previewOnly) =>
+        previewOnly ? previewRes : appliedRes,
+      );
+
+    let turn = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      turn += 1;
+      if (turn === 1) {
+        queueMicrotask(() => {
+          onEvent({ type: "tool_call_start", id: "del-1", name: "delete_note" });
+          onEvent({
+            type: "tool_call_args_delta",
+            id: "del-1",
+            args_delta: '{"rel_path":"notes/old.md"}',
+          });
+          onEvent({ type: "tool_call_end", id: "del-1" });
+          onEvent({ type: "done", stop_reason: "tool_calls" });
+        });
+        return "del-s1";
+      }
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Deleted old.md." });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "del-s2";
+    });
+
+    const requestApproval = vi.fn().mockResolvedValue({ action: "always_allow" });
+    const policyChangedSpy = vi.fn();
+    const persistedRecords: Array<{ alwaysAllowed?: boolean; requireAlwaysConfirm?: boolean }> = [];
+
+    const outcome = await runAgentTurn({
+      sessionId: "sess-del",
+      providerId: "prov-1",
+      history: [{ role: "user", content: "Delete old.md" }],
+      requestApproval,
+      onApprovalPolicyChanged: policyChangedSpy,
+      onToolResult: (_msg, tc) => {
+        persistedRecords.push({
+          alwaysAllowed: tc.alwaysAllowed,
+          requireAlwaysConfirm: tc.requireAlwaysConfirm,
+        });
+      },
+    });
+
+    expect(outcome.status).toBe("completed");
+    expect(requestApproval).toHaveBeenCalledTimes(1);
+    expect(requestApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolName: "delete_note",
+        source: "vault",
+        requireAlwaysConfirm: true,
+      }),
+    );
+    expect(setPolicySpy).not.toHaveBeenCalled();
+    expect(policyChangedSpy).not.toHaveBeenCalled();
+    expect(execSpy).toHaveBeenCalledTimes(2);
+    expect(execSpy.mock.calls[0]?.[2]).toBe(true);
+    expect(execSpy.mock.calls[1]?.[2]).toBe(false);
+    expect(persistedRecords).toEqual([
+      { alwaysAllowed: undefined, requireAlwaysConfirm: true },
+    ]);
+  });
 });

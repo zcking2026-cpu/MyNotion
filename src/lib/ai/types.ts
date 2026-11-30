@@ -78,6 +78,8 @@ export interface ParsedUnifiedDiff {
   deletions: number;
 }
 
+export type ToolSource = "vault" | "app" | "mcp";
+
 export interface ToolDefinition {
   name: string;
   originalName?: string;
@@ -85,7 +87,8 @@ export interface ToolDefinition {
   parameters: Record<string, unknown>;
   mutating?: boolean;
   default_policy?: ApprovalPolicy;
-  source?: "vault" | "mcp";
+  source?: ToolSource;
+  requireAlwaysConfirm?: boolean;
   mcpManaged?: boolean;
   serverId?: string;
   serverName?: string;
@@ -152,7 +155,8 @@ export type ToolInvocationStatus =
 export interface ToolInvocationRecord {
   id: string;
   name: string;
-  source: "vault" | "mcp";
+  source: ToolSource;
+  requireAlwaysConfirm?: boolean;
   args: Record<string, unknown>;
   rawArguments: string;
   mutating: boolean;
@@ -184,5 +188,39 @@ export interface AgentChatMessage {
   includeCurrentNote?: boolean;
   currentNotePath?: string | null;
   notice?: string | null;
+  createdAt: number;
+}
+
+export type InNoteAiMode = "edit" | "discuss";
+
+export type InNoteEditScope = "selection" | "paragraph" | "cursor" | "whole_note";
+
+export type InNoteDiffHunkStatus = "pending" | "accepted" | "rejected";
+
+export interface InNoteDiffHunk {
+  id: string;
+  kind: "inline" | "slice" | "block";
+  pmFrom: number;
+  pmTo: number;
+  deletedText: string;
+  insertedText: string;
+  status: InNoteDiffHunkStatus;
+}
+
+export interface IndexedNoteBlock {
+  id: string;
+  index: number;
+  from: number;
+  to: number;
+  nodeType: string;
+  text: string;
+  snippet: string;
+}
+
+export interface InNoteChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  reasoning?: string;
   createdAt: number;
 }

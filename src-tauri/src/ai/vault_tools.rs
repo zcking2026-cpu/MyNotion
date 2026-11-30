@@ -62,7 +62,7 @@ pub struct VaultToolDefinition {
     pub default_policy: ApprovalPolicy,
 }
 
-/// Return full metadata and JSON schemas for all 10 built-in Vault tools.
+/// Return full metadata and JSON schemas for all 11 built-in Vault tools.
 pub fn list_vault_tool_definitions() -> Vec<VaultToolDefinition> {
     vec![
         VaultToolDefinition {
@@ -250,10 +250,24 @@ pub fn list_vault_tool_definitions() -> Vec<VaultToolDefinition> {
             mutating: true,
             default_policy: ApprovalPolicy::Ask,
         },
+        VaultToolDefinition {
+            name: "create_folder".to_string(),
+            description: "Create a folder (and any missing parent folders) inside the active Vault (cannot target root assets/).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "folder_rel": { "type": "string", "description": "Vault-relative folder path to create (e.g. 'Projects/Q3')." }
+                },
+                "required": ["folder_rel"],
+                "additionalProperties": false
+            }),
+            mutating: true,
+            default_policy: ApprovalPolicy::Ask,
+        },
     ]
 }
 
-/// Return LLM-compatible tool definitions for all 10 built-in Vault tools.
+/// Return LLM-compatible tool definitions for all 11 built-in Vault tools.
 pub fn vault_tool_llm_definitions() -> Vec<LlmToolDefinition> {
     list_vault_tool_definitions()
         .into_iter()
@@ -282,7 +296,7 @@ pub fn default_policy_for_tool(tool_id: &str) -> ApprovalPolicy {
 /// Default per-note version cap used by standalone `execute_vault_tool_with_deps`.
 pub const DEFAULT_MAX_VERSIONS_PER_NOTE: usize = 30;
 
-/// Dispatch any of the 10 built-in Vault AI tools against `VaultFs` and `VaultDb`
+/// Dispatch any of the 11 built-in Vault AI tools against `VaultFs` and `VaultDb`
 /// using the default per-note version retention cap (`30`).
 pub fn execute_vault_tool_with_deps(
     fs: &VaultFs,
@@ -305,7 +319,7 @@ pub fn execute_vault_tool_with_deps(
     )
 }
 
-/// Dispatch any of the 10 built-in Vault AI tools against `VaultFs` and `VaultDb`.
+/// Dispatch any of the 11 built-in Vault AI tools against `VaultFs` and `VaultDb`.
 /// Enforces per-vault `ApprovalPolicy::Disabled`, validates all paths with `VaultFs::resolve_safe`,
 /// supports `preview_only: true` (unified diffs without disk writes) and `preview_only: false`
 /// (pre-write `AiSnapshot` capture + `"pre_ai"` version snapshot + tracked atomic writes + SQLite re-index).
@@ -378,6 +392,7 @@ pub fn execute_vault_tool_with_max_versions(
             max_versions,
         ),
         "delete_note" => run_delete_note(fs, db, snapshots, &obj, preview_only),
+        "create_folder" => run_create_folder(fs, snapshots, &obj, preview_only),
         _ => Err(format!("unknown vault tool '{tool_name}'")),
     }?;
 
@@ -1394,6 +1409,179 @@ fn run_delete_note(
     })
 }
 
+fn validate_folder_rel_path(fs: &VaultFs, folder_rel: &str) -> Result<(PathBuf, String), String> {
+    let (abs, norm) = fs.resolve_safe(folder_rel).map_err(|e| e.to_string())?;
+    if norm.is_empty() {
+        return Err("folder_rel must not be empty".to_string());
+    }
+    if norm.split('/').any(|seg| seg.starts_with('.')) {
+        return Err(format!("hidden path segment is not allowed: '{norm}'"));
+    }
+    if norm
+        .split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("assets"))
+    {
+        return Err("cannot create folders inside Vault-root assets directory".to_string());
+    }
+    for seg in norm.split('/') {
+        if seg.ends_with('.')
+            || seg.ends_with(' ')
+            || seg.chars().any(|ch| {
+                matches!(ch, ':' | '/' | '\\' | '?' | '*' | '<' | '>' | '|' | '"')
+                    || ch.is_control()
+            })
+        {
+            return Err(format!("invalid folder segment '{seg}' in '{norm}'"));
+        }
+    }
+    Ok((abs, norm))
+}
+
+fn run_create_folder(
+    fs: &VaultFs,
+    snapshots: &SnapshotStore,
+    obj: &Map<String, Value>,
+    preview_only: bool,
+) -> Result<VaultToolResult, String> {
+    let raw_folder = get_req_str(obj, "folder_rel")?;
+    let (_, norm) = validate_folder_rel_path(fs, raw_folder)?;
+
+    let mut cur_abs = fs.root().to_path_buf();
+    let mut cur_rel = String::new();
+    let mut missing_segments: Vec<(PathBuf, String)> = Vec::new();
+
+    for seg in norm.split('/') {
+        cur_abs.push(seg);
+        if cur_rel.is_empty() {
+            cur_rel.push_str(seg);
+        } else {
+            cur_rel.push('/');
+            cur_rel.push_str(seg);
+        }
+        if missing_segments.is_empty() {
+            match std::fs::symlink_metadata(&cur_abs) {
+                Ok(sym_meta) => {
+                    let meta = std::fs::metadata(&cur_abs).map_err(|e| e.to_string())?;
+                    if sym_meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(format!(
+                            "cannot create folder '{norm}': '{cur_rel}' already exists and is not a directory"
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    missing_segments.push((cur_abs.clone(), cur_rel.clone()));
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        } else {
+            missing_segments.push((cur_abs.clone(), cur_rel.clone()));
+        }
+    }
+
+    if missing_segments.is_empty() {
+        return Ok(VaultToolResult {
+            tool_name: "create_folder".to_string(),
+            mutating: true,
+            preview_only,
+            applied: false,
+            summary: format!("Folder '{norm}' already exists"),
+            data: json!({
+                "folder_rel": norm,
+                "already_exists": true,
+                "unchanged": true,
+            }),
+            diffs: Vec::new(),
+            snapshot_id: None,
+            affected_paths: vec![norm],
+        });
+    }
+
+    let planned_segments: Vec<String> = missing_segments.iter().map(|(_, rel)| rel.clone()).collect();
+    if preview_only {
+        return Ok(VaultToolResult {
+            tool_name: "create_folder".to_string(),
+            mutating: true,
+            preview_only: true,
+            applied: false,
+            summary: format!("Preview create folder '{norm}'"),
+            data: json!({
+                "folder_rel": norm,
+                "created_segments": planned_segments,
+            }),
+            diffs: Vec::new(),
+            snapshot_id: None,
+            affected_paths: vec![norm],
+        });
+    }
+
+    let mut created_rels: Vec<String> = Vec::with_capacity(missing_segments.len());
+    for (seg_abs, seg_rel) in &missing_segments {
+        match std::fs::create_dir(seg_abs) {
+            Ok(()) => created_rels.push(seg_rel.clone()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::metadata(seg_abs).map_err(|e| e.to_string())?;
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "cannot create folder '{norm}': '{seg_rel}' already exists and is not a directory"
+                    ));
+                }
+            }
+            Err(err) => return Err(format!("creating folder '{seg_rel}': {err}")),
+        }
+    }
+
+    if created_rels.is_empty() {
+        return Ok(VaultToolResult {
+            tool_name: "create_folder".to_string(),
+            mutating: true,
+            preview_only: false,
+            applied: false,
+            summary: format!("Folder '{norm}' already exists"),
+            data: json!({
+                "folder_rel": norm,
+                "already_exists": true,
+                "unchanged": true,
+            }),
+            diffs: Vec::new(),
+            snapshot_id: None,
+            affected_paths: vec![norm],
+        });
+    }
+
+    // Record deepest-first so reverting removes child directories before newly created parents.
+    let actions: Vec<RevertAction> = created_rels
+        .iter()
+        .rev()
+        .cloned()
+        .map(|rel_path| RevertAction::RemoveEmptyDir { rel_path })
+        .collect();
+
+    let snapshot_id = snapshots.record(AiSnapshot {
+        snapshot_id: String::new(),
+        vault_key: canonical_vault_key(fs.root()),
+        tool_name: "create_folder".to_string(),
+        summary: format!("Create folder '{norm}'"),
+        created_at: 0,
+        actions,
+    });
+
+    Ok(VaultToolResult {
+        tool_name: "create_folder".to_string(),
+        mutating: true,
+        preview_only: false,
+        applied: true,
+        summary: format!("Created folder '{norm}'"),
+        data: json!({
+            "folder_rel": norm,
+            "created_segments": created_rels,
+        }),
+        diffs: Vec::new(),
+        snapshot_id: Some(snapshot_id),
+        affected_paths: vec![norm],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1483,7 +1671,7 @@ mod tests {
         db.reindex_all(&fs).unwrap();
 
         let defs = list_vault_tool_definitions();
-        assert_eq!(defs.len(), 10);
+        assert_eq!(defs.len(), 11);
 
         let list_res = execute_vault_tool_with_deps(
             &fs,
@@ -1705,6 +1893,7 @@ mod tests {
             "move_or_rename_note",
             "update_frontmatter",
             "delete_note",
+            "create_folder",
             "mcp__github__create_issue",
             "unknown_tool",
         ] {
@@ -1917,5 +2106,186 @@ mod tests {
                 .content,
             "Brand new v1\n"
         );
+    }
+
+    #[test]
+    fn test_create_folder_tool_creates_and_reverts_empty_dir_and_blocks_assets_or_traversal() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let fs = VaultFs::open(vault_dir).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = SelfWriteTracker::default();
+        let snapshots = SnapshotStore::default();
+
+        let defs = list_vault_tool_definitions();
+        let create_folder_def = defs
+            .iter()
+            .find(|d| d.name == "create_folder")
+            .expect("create_folder definition must be listed");
+        assert!(create_folder_def.mutating);
+        assert_eq!(create_folder_def.default_policy, ApprovalPolicy::Ask);
+
+        // 1. Preview does not create directory on disk
+        let preview = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "create_folder",
+            json!({ "folder_rel": "Projects/Q3" }),
+            true,
+        )
+        .unwrap();
+        assert!(preview.preview_only);
+        assert!(!preview.applied);
+        assert!(preview.snapshot_id.is_none());
+        assert_eq!(preview.affected_paths, vec!["Projects/Q3".to_string()]);
+        assert!(!fs.root().join("Projects").exists());
+
+        // 2. Apply creates nested directories and reverts both empty segments cleanly
+        let applied = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "create_folder",
+            json!({ "folder_rel": "Projects/Q3" }),
+            false,
+        )
+        .unwrap();
+        assert!(!applied.preview_only);
+        assert!(applied.applied);
+        assert_eq!(applied.affected_paths, vec!["Projects/Q3".to_string()]);
+        let snap_id = applied.snapshot_id.expect("snapshot_id expected");
+        assert!(fs.root().join("Projects").join("Q3").is_dir());
+
+        let reverted =
+            crate::ai::revert_ai_snapshot_with_deps(&fs, &db, &tracker, &snapshots, &snap_id)
+                .unwrap();
+        assert_eq!(
+            reverted,
+            vec!["Projects/Q3".to_string(), "Projects".to_string()]
+        );
+        assert!(!fs.root().join("Projects").join("Q3").exists());
+        assert!(!fs.root().join("Projects").exists());
+
+        // 3. Partial existing parent + non-empty revert safety:
+        //    ExistingParent already exists with a file; creating ExistingParent/Sub/Leaf
+        //    and later adding a note inside Leaf keeps all user files intact on revert.
+        std::fs::create_dir_all(fs.root().join("ExistingParent")).unwrap();
+        fs.write_note_atomic("ExistingParent/keep.md", "# Keep\n")
+            .unwrap();
+
+        let nested_applied = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "create_folder",
+            json!({ "folder_rel": "ExistingParent/Sub/Leaf" }),
+            false,
+        )
+        .unwrap();
+        let nested_snap_id = nested_applied.snapshot_id.unwrap();
+        assert!(fs
+            .root()
+            .join("ExistingParent")
+            .join("Sub")
+            .join("Leaf")
+            .is_dir());
+
+        // Add user note inside Leaf before reverting
+        fs.write_note_atomic("ExistingParent/Sub/Leaf/note.md", "# User Note\n")
+            .unwrap();
+        let non_empty_revert = crate::ai::revert_ai_snapshot_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            &nested_snap_id,
+        )
+        .unwrap();
+        assert!(non_empty_revert.is_empty());
+        assert!(fs
+            .root()
+            .join("ExistingParent")
+            .join("Sub")
+            .join("Leaf")
+            .join("note.md")
+            .is_file());
+        assert_eq!(
+            fs.read_note("ExistingParent/keep.md").unwrap().content,
+            "# Keep\n"
+        );
+
+        // Partial nested revert: create A/B when A does not exist, add file in A only,
+        // revert removes empty A/B while leaving A and its user file intact.
+        let partial_applied = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "create_folder",
+            json!({ "folder_rel": "BranchA/EmptyLeaf" }),
+            false,
+        )
+        .unwrap();
+        let partial_snap_id = partial_applied.snapshot_id.unwrap();
+        fs.write_note_atomic("BranchA/user.md", "# User File\n")
+            .unwrap();
+        let partial_reverted = crate::ai::revert_ai_snapshot_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            &partial_snap_id,
+        )
+        .unwrap();
+        assert_eq!(partial_reverted, vec!["BranchA/EmptyLeaf".to_string()]);
+        assert!(!fs.root().join("BranchA").join("EmptyLeaf").exists());
+        assert!(fs.root().join("BranchA").join("user.md").is_file());
+
+        // Creating an already-existing directory is an unchanged noop without snapshot
+        let existing_noop = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "create_folder",
+            json!({ "folder_rel": "ExistingParent/Sub/Leaf" }),
+            false,
+        )
+        .unwrap();
+        assert!(!existing_noop.applied);
+        assert!(existing_noop.snapshot_id.is_none());
+        assert_eq!(existing_noop.data["unchanged"], json!(true));
+
+        // 4. Rejects reserved assets paths (case-insensitive), hidden segments, traversal, and colliding files
+        for bad_path in [
+            "assets",
+            "assets/sub",
+            "ASSETS/Sub",
+            "../outside",
+            ".hidden",
+            "ExistingParent/.hidden",
+            "",
+            "ExistingParent/keep.md",
+            "ExistingParent/keep.md/child",
+        ] {
+            let res = execute_vault_tool_with_deps(
+                &fs,
+                &db,
+                &tracker,
+                &snapshots,
+                "create_folder",
+                json!({ "folder_rel": bad_path }),
+                false,
+            );
+            assert!(
+                res.is_err(),
+                "expected create_folder to reject invalid path '{bad_path}'"
+            );
+        }
     }
 }

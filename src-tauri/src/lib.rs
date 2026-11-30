@@ -597,7 +597,7 @@ pub mod commands {
         Ok(llm_abort_stream_impl(&state.llm_streams, &stream_id))
     }
 
-    /// Return metadata and JSON schemas for all 10 built-in Vault AI tools.
+    /// Return metadata and JSON schemas for all 11 built-in Vault AI tools.
     #[tauri::command]
     pub fn list_vault_tool_definitions() -> Vec<VaultToolDefinition> {
         list_vault_tools_impl()
