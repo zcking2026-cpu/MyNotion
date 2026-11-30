@@ -828,7 +828,7 @@ export function Sidebar({
           type="button"
           onClick={() => openAiHub(useAiStore.getState().activeSessionId)}
           aria-current={aiHubOpen ? "page" : undefined}
-          title="Open AI Workspace (Ctrl+I)"
+          title="Open AI Workspace (Ctrl+I / Ctrl+Shift+I)"
           className={`flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] transition-colors ${
             aiHubOpen
               ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"

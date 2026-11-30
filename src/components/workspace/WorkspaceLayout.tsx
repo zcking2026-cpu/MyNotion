@@ -20,7 +20,7 @@ import {
   registerWindowCloseFlush,
   saveNoteVersion,
 } from "../../lib/tauri";
-import { useAiStore } from "../../stores/aiStore";
+import { buildLiveAppWorkspaceSnapshot, useAiStore } from "../../stores/aiStore";
 import {
   getTabEditor,
   registerTabEditor,
@@ -252,43 +252,55 @@ export function WorkspaceLayout({
     [],
   );
 
-  // Global Ctrl+I / Cmd+I shortcut (capture phase so it works even inside ProseMirror without toggling italic)
+  // Global Ctrl+I (outside editables, bubble phase) and Ctrl+Shift+I (anywhere, capture phase so Tiptap's Mod-I fallback never steals it)
+  const canTriggerGlobalAiShortcut = useCallback(
+    () =>
+      !settingsOpen &&
+      historyTarget === null &&
+      exportTarget === null &&
+      inlineAiSession === null &&
+      !useEditorStore.getState().commandPaletteOpen &&
+      !(
+        typeof document !== "undefined" &&
+        document.querySelector('[role="dialog"]') !== null
+      ),
+    [exportTarget, historyTarget, inlineAiSession, settingsOpen],
+  );
+
+  const toggleAiHubFromShortcut = useCallback(() => {
+    const vs = useVaultStore.getState();
+    if (vs.aiHubOpen) {
+      vs.closeAiHub();
+    } else {
+      vs.openAiHub(useAiStore.getState().activeSessionId);
+    }
+  }, []);
+
   useEffect(() => {
-    const onCaptureAiShortcut = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.altKey || e.shiftKey) {
+    const onCaptureShiftAiShortcut = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || !e.shiftKey) {
         return;
       }
       if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "i") {
         return;
       }
-      if (
-        settingsOpen ||
-        historyTarget !== null ||
-        exportTarget !== null ||
-        inlineAiSession !== null ||
-        useEditorStore.getState().commandPaletteOpen ||
-        (typeof document !== "undefined" &&
-          document.querySelector('[role="dialog"]') !== null)
-      ) {
+      if (!canTriggerGlobalAiShortcut()) {
         return;
       }
       e.preventDefault();
       e.stopPropagation();
-      const vs = useVaultStore.getState();
-      if (vs.aiHubOpen) {
-        vs.closeAiHub();
-      } else {
-        vs.openAiHub(useAiStore.getState().activeSessionId);
-      }
+      toggleAiHubFromShortcut();
     };
-    window.addEventListener("keydown", onCaptureAiShortcut, { capture: true });
+    window.addEventListener("keydown", onCaptureShiftAiShortcut, {
+      capture: true,
+    });
     return () =>
-      window.removeEventListener("keydown", onCaptureAiShortcut, {
+      window.removeEventListener("keydown", onCaptureShiftAiShortcut, {
         capture: true,
       });
-  }, [exportTarget, historyTarget, inlineAiSession, settingsOpen]);
+  }, [canTriggerGlobalAiShortcut, toggleAiHubFromShortcut]);
 
-  // Global keyboard shortcuts: Ctrl+K, Ctrl+S (+ manual version), Ctrl+J fallback, Ctrl+\, Ctrl+,, Alt+Left/Right
+  // Global keyboard shortcuts: bare Ctrl+I (outside editable fields), Ctrl+K, Ctrl+S (+ manual version), Ctrl+J fallback, Ctrl+\, Ctrl+,, Alt+Left/Right
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -321,6 +333,34 @@ export function WorkspaceLayout({
         return;
       }
       const key = e.key.toLowerCase();
+      if (key === "i" && !e.altKey) {
+        if (e.defaultPrevented || !canTriggerGlobalAiShortcut()) {
+          return;
+        }
+        // Preserve native Ctrl+I (Mod-i Italic in ProseMirror, inputs/textareas); require Ctrl+Shift+I inside editable fields.
+        if (!e.shiftKey) {
+          const targetEl =
+            typeof Element !== "undefined" && e.target instanceof Element
+              ? e.target
+              : typeof Node !== "undefined" && e.target instanceof Node
+                ? e.target.parentElement
+                : null;
+          const isInsideEditable = Boolean(
+            targetEl?.closest(
+              '.ProseMirror, input, textarea, [contenteditable="true"], [contenteditable=""]',
+            ) ||
+              (typeof HTMLElement !== "undefined" &&
+                e.target instanceof HTMLElement &&
+                e.target.isContentEditable),
+          );
+          if (isInsideEditable) {
+            return;
+          }
+        }
+        e.preventDefault();
+        toggleAiHubFromShortcut();
+        return;
+      }
       if (key === "k") {
         e.preventDefault();
         toggleCommandPalette();
@@ -415,6 +455,9 @@ export function WorkspaceLayout({
           handleTriggerInlineAi(targetTab, targetPane, trigger);
         }
       } else if (e.key === "\\") {
+        if (useVaultStore.getState().aiHubOpen) {
+          return;
+        }
         e.preventDefault();
         toggleSplitPane();
       } else if (e.key === ",") {
@@ -425,12 +468,14 @@ export function WorkspaceLayout({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    canTriggerGlobalAiShortcut,
     flushSave,
     handleOpenSettings,
     handleTriggerInlineAi,
     navigateBack,
     navigateForward,
     settingsOpen,
+    toggleAiHubFromShortcut,
     toggleCommandPalette,
     toggleSplitPane,
   ]);
@@ -686,36 +731,7 @@ export function WorkspaceLayout({
 
   const appToolHost = useMemo<AppToolHost>(
     () => ({
-      getWorkspaceState: () => {
-        const vs = useVaultStore.getState();
-        const es = useEditorStore.getState();
-        return {
-          vaultPath: vs.vaultPath,
-          openTabs: vs.openTabs.map((t) => ({
-            id: t.id,
-            relPath: t.relPath,
-            title: t.title,
-            isDirty: t.isDirty,
-          })),
-          activeTabId: vs.activeTabId,
-          splitTabId: vs.splitTabId,
-          favorites: vs.favorites,
-          notesCatalog: vs.notesCatalog,
-          tree: vs.tree,
-          activeFolderView: vs.activeFolderView,
-          aiHubOpen: vs.aiHubOpen,
-          canNavigateBack: vs.navBackStack.length > 0,
-          canNavigateForward: vs.navForwardStack.length > 0,
-          ui: {
-            theme: es.theme,
-            tabsEnabled: es.tabsEnabled,
-            sidebarOpen: es.sidebarOpen,
-            rightDrawerOpen: es.rightDrawerOpen,
-            rightDrawerTab: es.rightDrawerTab,
-            versionRetentionLimit: es.versionRetentionLimit,
-          },
-        };
-      },
+      getWorkspaceState: buildLiveAppWorkspaceSnapshot,
       toggleFavorite: (relPath) =>
         useVaultStore.getState().toggleFavorite(relPath),
       setTheme: (theme) => useEditorStore.getState().setTheme(theme),
@@ -759,6 +775,9 @@ export function WorkspaceLayout({
     const action = pendingPostTurnAction;
     clearPendingPostTurnAction();
     const capturedVaultPath = useVaultStore.getState().vaultPath;
+    if (!capturedVaultPath) {
+      return;
+    }
 
     void (async () => {
       if (action.kind === "open_note") {
@@ -792,7 +811,10 @@ export function WorkspaceLayout({
               "info",
             );
         } catch (err) {
-          if (isMountedRef.current) {
+          if (
+            isMountedRef.current &&
+            useVaultStore.getState().vaultPath === capturedVaultPath
+          ) {
             useEditorStore
               .getState()
               .showToast(
@@ -805,6 +827,12 @@ export function WorkspaceLayout({
       }
 
       if (action.kind === "open_folder_view") {
+        if (
+          !isMountedRef.current ||
+          useVaultStore.getState().vaultPath !== capturedVaultPath
+        ) {
+          return;
+        }
         setFolderViewMode(action.folderRel, action.mode);
         const folderLabel = action.folderRel || "Pages";
         const modeLabel = action.mode === "kanban" ? "Board" : "Table";
@@ -818,6 +846,12 @@ export function WorkspaceLayout({
       }
 
       if (action.kind === "open_modal") {
+        if (
+          !isMountedRef.current ||
+          useVaultStore.getState().vaultPath !== capturedVaultPath
+        ) {
+          return;
+        }
         const callbacks = postTurnCallbacksRef.current;
         if (action.modal === "settings") {
           callbacks.handleOpenSettings(action.settingsTab ?? "general");
@@ -825,32 +859,54 @@ export function WorkspaceLayout({
         }
 
         const vs = useVaultStore.getState();
-        const targetRel = action.relPath;
+        const targetRel = action.relPath?.trim() || undefined;
         const matchingTab = targetRel
           ? (vs.openTabs.find(
               (t) =>
                 !t.isVirtual &&
                 t.relPath.toLowerCase() === targetRel.toLowerCase(),
             ) ?? null)
-          : callbacks.activeNoteTab;
+          : callbacks.activeNoteTab && !callbacks.activeNoteTab.isVirtual
+            ? callbacks.activeNoteTab
+            : null;
+        const catalogEntry = targetRel
+          ? (vs.notesCatalog.find(
+              (n) => n.relPath.toLowerCase() === targetRel.toLowerCase(),
+            ) ?? null)
+          : null;
+
+        const modalLabel =
+          action.modal === "version_history" ? "Version History" : "Export";
+
+        if (!matchingTab && !catalogEntry) {
+          useEditorStore
+            .getState()
+            .showToast(
+              targetRel
+                ? `Cannot open ${modalLabel}: '${targetRel}' no longer exists in this Vault.`
+                : `Open a saved note before opening ${modalLabel}.`,
+              "warning",
+            );
+          return;
+        }
+
+        const fallbackNode: PageTreeNode | null = catalogEntry
+          ? {
+              id: catalogEntry.relPath,
+              slug: catalogEntry.relPath,
+              title: catalogEntry.title,
+              noteRelPath: catalogEntry.relPath,
+              childDirRel: catalogEntry.relPath.replace(/\.md$/i, ""),
+              hasCompanionDir: false,
+              children: [],
+            }
+          : null;
 
         if (action.modal === "version_history") {
           if (matchingTab) {
             callbacks.handleOpenHistoryForTab(matchingTab);
-          } else if (targetRel) {
-            const title =
-              vs.notesCatalog.find(
-                (n) => n.relPath.toLowerCase() === targetRel.toLowerCase(),
-              )?.title ?? targetRel;
-            callbacks.handleOpenHistoryForNode({
-              id: targetRel,
-              slug: targetRel,
-              title,
-              noteRelPath: targetRel,
-              childDirRel: targetRel.replace(/\.md$/i, ""),
-              hasCompanionDir: false,
-              children: [],
-            });
+          } else if (fallbackNode) {
+            callbacks.handleOpenHistoryForNode(fallbackNode);
           }
           return;
         }
@@ -858,20 +914,8 @@ export function WorkspaceLayout({
         if (action.modal === "export") {
           if (matchingTab) {
             callbacks.handleOpenExportForTab(matchingTab);
-          } else if (targetRel) {
-            const title =
-              vs.notesCatalog.find(
-                (n) => n.relPath.toLowerCase() === targetRel.toLowerCase(),
-              )?.title ?? targetRel;
-            callbacks.handleOpenExportForNode({
-              id: targetRel,
-              slug: targetRel,
-              title,
-              noteRelPath: targetRel,
-              childDirRel: targetRel.replace(/\.md$/i, ""),
-              hasCompanionDir: false,
-              children: [],
-            });
+          } else if (fallbackNode) {
+            callbacks.handleOpenExportForNode(fallbackNode);
           }
           return;
         }

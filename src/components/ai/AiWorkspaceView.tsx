@@ -21,7 +21,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { ExternalToolExecutionOutput } from "../../lib/ai/agentLoop";
 import type { AppToolHost } from "../../lib/ai/appTools";
 import type {
@@ -32,6 +39,7 @@ import type {
   ToolDefinition,
 } from "../../lib/ai/types";
 import { useAiStore } from "../../stores/aiStore";
+import { useEditorStore } from "../../stores/editorStore";
 import {
   mapMcpPromptsToItems,
   mapMcpResourcesToItems,
@@ -463,6 +471,8 @@ export function AiWorkspaceView({
   const activeProviderId = useAiStore((s) => s.activeProviderId);
   const sessions = useAiStore((s) => s.sessions);
   const activeSessionId = useAiStore((s) => s.activeSessionId);
+  const isLoadingSessions = useAiStore((s) => s.isLoadingSessions);
+  const aiActiveVaultKey = useAiStore((s) => s.activeVaultKey);
   const messagesBySession = useAiStore((s) => s.messagesBySession);
   const agentStatus = useAiStore((s) => s.agentStatus);
   const pendingApproval = useAiStore((s) => s.pendingApproval);
@@ -518,6 +528,23 @@ export function AiWorkspaceView({
 
   const vaultKey = vaultHash ?? vaultPath ?? null;
 
+  const reportWorkspaceError = useCallback((err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    useEditorStore.getState().showToast(message, "error");
+  }, []);
+
+  const syncNavHubSession = useCallback((sessionId: string | null) => {
+    const vs = useVaultStore.getState();
+    if (
+      vs.aiHubOpen &&
+      vs.navCurrent?.kind === "ai_hub" &&
+      (vs.navCurrent.sessionId ?? null) !== (sessionId ?? null)
+    ) {
+      vs.openAiHub(sessionId);
+      vs.clearPendingAiHubSessionId();
+    }
+  }, []);
+
   useEffect(() => {
     if (typeof window === "undefined") {
       return;
@@ -554,19 +581,28 @@ export function AiWorkspaceView({
     if (!pendingAiHubSessionId) {
       return;
     }
+    const vaultSynced =
+      !vaultKey || (aiActiveVaultKey === vaultKey && !isLoadingSessions);
+    if (!vaultSynced) {
+      return;
+    }
     if (sessions.some((s) => s.id === pendingAiHubSessionId)) {
       if (agentStatus === "idle" && activeSessionId !== pendingAiHubSessionId) {
-        void selectSession(pendingAiHubSessionId);
+        void selectSession(pendingAiHubSessionId).catch(reportWorkspaceError);
       }
-      clearPendingAiHubSessionId();
     }
+    clearPendingAiHubSessionId();
   }, [
     activeSessionId,
     agentStatus,
+    aiActiveVaultKey,
     clearPendingAiHubSessionId,
+    isLoadingSessions,
     pendingAiHubSessionId,
+    reportWorkspaceError,
     selectSession,
     sessions,
+    vaultKey,
   ]);
 
   useEffect(() => {
@@ -639,7 +675,8 @@ export function AiWorkspaceView({
   const activeNoteTab = useMemo(() => {
     const targetId =
       focusedPane === "split" && splitTabId ? splitTabId : activeTabId;
-    return openTabs.find((t) => t.id === targetId) ?? null;
+    const targetTab = openTabs.find((t) => t.id === targetId) ?? null;
+    return targetTab && !targetTab.isVirtual ? targetTab : null;
   }, [activeTabId, focusedPane, openTabs, splitTabId]);
 
   const currentMessages = useMemo<AgentChatMessage[]>(() => {
@@ -691,12 +728,83 @@ export function AiWorkspaceView({
     [mergedMcpPrompts, promptQuery],
   );
 
+  const handleCreateSession = async () => {
+    if (agentStatus !== "idle") {
+      return;
+    }
+    try {
+      const created = await createSession();
+      syncNavHubSession(created.id);
+    } catch (err) {
+      reportWorkspaceError(err);
+    }
+  };
+
+  const handleSelectSession = async (sessionId: string) => {
+    if (agentStatus !== "idle") {
+      return;
+    }
+    syncNavHubSession(sessionId);
+    try {
+      await selectSession(sessionId);
+    } catch (err) {
+      reportWorkspaceError(err);
+    }
+  };
+
+  const handleRenameSession = async (sessionId: string, nextTitle: string) => {
+    try {
+      await renameSession(sessionId, nextTitle);
+    } catch (err) {
+      reportWorkspaceError(err);
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    if (agentStatus !== "idle") {
+      return;
+    }
+    try {
+      await deleteSession(sessionId);
+      syncNavHubSession(useAiStore.getState().activeSessionId);
+    } catch (err) {
+      reportWorkspaceError(err);
+    }
+  };
+
   const handleOpenCitation = (relPath: string) => {
+    syncNavHubSession(useAiStore.getState().activeSessionId);
     if (onOpenNoteCitation) {
       onOpenNoteCitation(relPath);
       return;
     }
-    void openNoteTab(relPath);
+    void openNoteTab(relPath).catch(reportWorkspaceError);
+  };
+
+  const dispatchPrompt = async (cleanText: string) => {
+    const chosenAttachments = attachments;
+    const useCurrent = includeCurrentNote && Boolean(activeNoteTab);
+    setDraft("");
+    setAttachments([]);
+    setManualContextOpen(false);
+    setCursorPos(0);
+    try {
+      await sendPrompt({
+        text: cleanText,
+        attachments: chosenAttachments,
+        includeCurrentNote: useCurrent,
+        appToolHost,
+        externalTools: mergedExternalTools,
+        executeExternalTool,
+        onReadMcpResource,
+      });
+      const nextActiveId = useAiStore.getState().activeSessionId;
+      if (nextActiveId) {
+        syncNavHubSession(nextActiveId);
+      }
+    } catch (err) {
+      reportWorkspaceError(err);
+    }
   };
 
   const handleSelectAttachment = (att: ChatContextAttachment) => {
@@ -726,21 +834,7 @@ export function AiWorkspaceView({
     const nextCursor = (trigger?.start ?? 0) + inserted.length;
 
     if (sendImmediately && nextText.trim() && agentStatus === "idle") {
-      const chosenAttachments = attachments;
-      const useCurrent = includeCurrentNote && Boolean(activeNoteTab);
-      setDraft("");
-      setAttachments([]);
-      setManualContextOpen(false);
-      setCursorPos(0);
-      await sendPrompt({
-        text: nextText.trim(),
-        attachments: chosenAttachments,
-        includeCurrentNote: useCurrent,
-        appToolHost,
-        externalTools: mergedExternalTools,
-        executeExternalTool,
-        onReadMcpResource,
-      });
+      await dispatchPrompt(nextText.trim());
       return;
     }
 
@@ -836,22 +930,7 @@ export function AiWorkspaceView({
     if (!clean || agentStatus !== "idle") {
       return;
     }
-    const chosenAttachments = attachments;
-    const useCurrent = includeCurrentNote && Boolean(activeNoteTab);
-    setDraft("");
-    setAttachments([]);
-    setManualContextOpen(false);
-    setCursorPos(0);
-
-    await sendPrompt({
-      text: clean,
-      attachments: chosenAttachments,
-      includeCurrentNote: useCurrent,
-      appToolHost,
-      externalTools: mergedExternalTools,
-      executeExternalTool,
-      onReadMcpResource,
-    });
+    await dispatchPrompt(clean);
   };
 
   const isBusy = agentStatus !== "idle";
@@ -898,7 +977,7 @@ export function AiWorkspaceView({
           <div className="space-y-1.5 border-b border-[var(--mn-border)] p-2.5">
             <button
               type="button"
-              onClick={() => void createSession()}
+              onClick={() => void handleCreateSession()}
               disabled={!vaultKey || isBusy}
               aria-label="New Chat"
               className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-45"
@@ -964,10 +1043,14 @@ export function AiWorkspaceView({
                         <form
                           onSubmit={(e) => {
                             e.preventDefault();
-                            if (renameDraft.trim()) {
-                              void renameSession(sess.id, renameDraft.trim());
+                            if (isBusy) {
+                              return;
                             }
+                            const nextTitle = renameDraft.trim();
                             setRenamingSessionId(null);
+                            if (nextTitle) {
+                              void handleRenameSession(sess.id, nextTitle);
+                            }
                           }}
                           className="flex min-w-0 flex-1 items-center gap-1"
                         >
@@ -999,7 +1082,7 @@ export function AiWorkspaceView({
                           <button
                             type="button"
                             disabled={isBusy}
-                            onClick={() => void selectSession(sess.id)}
+                            onClick={() => void handleSelectSession(sess.id)}
                             className="min-w-0 flex-1 truncate text-left text-[11.5px] disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             {sess.title}
@@ -1020,7 +1103,7 @@ export function AiWorkspaceView({
                             <button
                               type="button"
                               disabled={isBusy}
-                              onClick={() => void deleteSession(sess.id)}
+                              onClick={() => void handleDeleteSession(sess.id)}
                               aria-label={`Delete ${sess.title}`}
                               className="rounded p-0.5 text-[var(--mn-muted)] hover:bg-[#d70015]/10 hover:text-[#d70015] disabled:cursor-not-allowed disabled:opacity-45 dark:hover:bg-[#ff453a]/15 dark:hover:text-[#ff453a]"
                             >
@@ -1109,7 +1192,7 @@ export function AiWorkspaceView({
             </button>
             <button
               type="button"
-              onClick={() => void createSession()}
+              onClick={() => void handleCreateSession()}
               disabled={!vaultKey || isBusy}
               aria-label="New Chat"
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-45"

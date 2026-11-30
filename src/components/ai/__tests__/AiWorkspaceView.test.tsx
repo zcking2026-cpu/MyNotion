@@ -14,9 +14,13 @@ import type {
   VaultToolDefinition,
   VaultToolResult,
 } from "../../../lib/ai/types";
+import { executeAppTool } from "../../../lib/ai/appTools";
 import * as tauriApi from "../../../lib/tauri";
-import { useAiStore } from "../../../stores/aiStore";
-import { useEditorStore } from "../../../stores/editorStore";
+import {
+  buildLiveAppWorkspaceSnapshot,
+  useAiStore,
+} from "../../../stores/aiStore";
+import { getTabEditor, useEditorStore } from "../../../stores/editorStore";
 import { useMcpStore } from "../../../stores/mcpStore";
 import { useVaultStore } from "../../../stores/vaultStore";
 import { WorkspaceLayout } from "../../workspace/WorkspaceLayout";
@@ -1464,5 +1468,470 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     expect(abortSpy).toHaveBeenCalledWith("hung-unmount");
     expect(useAiStore.getState().agentStatus).toBe("idle");
     expect(useAiStore.getState().activeVaultKey).toBeNull();
+  });
+
+  it("preserves Ctrl+I Italic inside ProseMirror & editable inputs while supporting Ctrl+I outside and Ctrl+Shift+I everywhere (and ignores Ctrl+\\ in AI Hub)", async () => {
+    setupCommonWorkspaceMocks();
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      notesCatalog: [
+        {
+          relPath: "notes/alpha.md",
+          title: "Alpha Note",
+          icon: null,
+          fileStem: "alpha",
+        },
+        {
+          relPath: "notes/beta.md",
+          title: "Beta Note",
+          icon: null,
+          fileStem: "beta",
+        },
+      ],
+      openTabs: [
+        {
+          id: "tab-alpha",
+          relPath: "notes/alpha.md",
+          title: "Alpha Note",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "# Alpha Note\n\nhello world\n",
+          savedContent: "# Alpha Note\n\nhello world\n",
+          diskHash: "h-alpha",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-alpha",
+      navCurrent: { kind: "note", relPath: "notes/alpha.md" },
+    });
+
+    const { container } = render(<WorkspaceLayout />);
+
+    const proseMirror = await waitFor(() => {
+      const el = container.querySelector(".ProseMirror") as HTMLElement | null;
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // Wait for Tiptap editor registration and select "hello" to test real Mod-i Italic formatting
+    const editor = await waitFor(() => {
+      const ed = getTabEditor("tab-alpha", "primary");
+      expect(ed).toBeTruthy();
+      return ed!;
+    });
+    const docSize = editor.state.doc.content.size;
+    act(() => {
+      editor.commands.setTextSelection({
+        from: Math.max(1, docSize - 6),
+        to: Math.max(1, docSize - 1),
+      });
+    });
+
+    // 1. Bare Ctrl+I inside .ProseMirror must NOT open AI Workspace and lets ProseMirror handle Italic
+    fireEvent.keyDown(proseMirror, {
+      key: "i",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(editor.isActive("italic")).toBe(true);
+
+    // 2. Bare Ctrl+I inside <input> (e.g., Page title) must also stay untouched
+    const titleInput = screen.getByLabelText("Page title");
+    fireEvent.keyDown(titleInput, {
+      key: "i",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+
+    // 3. Ctrl+Shift+I from inside .ProseMirror DOES open AI Workspace (and does not undo Italic)
+    await act(async () => {
+      fireEvent.keyDown(proseMirror, {
+        key: "I",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    expect(editor.isActive("italic")).toBe(true);
+    expect(await screen.findByTestId("ai-workspace-view")).toBeTruthy();
+
+    // 4. Ctrl+\ Split View shortcut is ignored while AI Hub is active
+    fireEvent.keyDown(window, { key: "\\", ctrlKey: true });
+    expect(useVaultStore.getState().splitTabId).toBeNull();
+
+    // 5. Bare Ctrl+I inside composer <textarea> does NOT leave AI Workspace, but Ctrl+Shift+I toggles it closed
+    const composer = screen.getByLabelText("Ask AI agent");
+    fireEvent.keyDown(composer, {
+      key: "i",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+
+    await act(async () => {
+      fireEvent.keyDown(composer, {
+        key: "I",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+
+    // 6. Bare Ctrl+I outside editable fields opens AI Workspace
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "i", ctrlKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+  });
+
+  it("excludes virtual parent tabs from getWorkspaceState / Include Last Active Note and guards missing/deleted post-turn modals and stale vault errors", async () => {
+    setupCommonWorkspaceMocks();
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      notesCatalog: [
+        {
+          relPath: "notes/real.md",
+          title: "Real Note",
+          icon: null,
+          fileStem: "real",
+        },
+      ],
+      openTabs: [
+        {
+          id: "tab-virtual-projects",
+          relPath: "Projects.md",
+          title: "Projects",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "",
+          savedContent: "",
+          diskHash: "",
+          diskMtimeMs: 0,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+          isVirtual: true,
+        },
+      ],
+      activeTabId: "tab-virtual-projects",
+      aiHubOpen: true,
+      navCurrent: { kind: "ai_hub", sessionId: null },
+    });
+
+    // 1. Live snapshot & app_get_workspace_state filter out virtual parent tabs
+    const snapshot = buildLiveAppWorkspaceSnapshot();
+    expect(snapshot.openTabs).toEqual([]);
+    expect(snapshot.activeTabId).toBeNull();
+
+    const testHost = {
+      getWorkspaceState: buildLiveAppWorkspaceSnapshot,
+      toggleFavorite: async () => {},
+      setTheme: async () => {},
+      setTabsEnabled: async () => {},
+      setSidebarOpen: () => {},
+      setRightDrawerOpen: () => {},
+      setRightDrawerTab: () => {},
+      setVersionRetentionLimit: async () => {},
+      queuePostTurnAction: () => {},
+    };
+
+    const stateRes = await executeAppTool(
+      "app_get_workspace_state",
+      {},
+      testHost,
+    );
+    if (typeof stateRes === "string") {
+      throw new Error("Expected structured tool result");
+    }
+    expect(stateRes.isError).toBe(false);
+    const statePayload = JSON.parse(stateRes.content ?? "{}");
+    expect(statePayload.open_tabs).toEqual([]);
+    expect(statePayload.active_note).toBeNull();
+
+    // app_open_modal without rel_path rejects when active tab is virtual
+    const modalErrRes = await executeAppTool(
+      "app_open_modal",
+      { modal: "export" },
+      testHost,
+    );
+    if (typeof modalErrRes === "string") {
+      throw new Error("Expected structured tool result");
+    }
+    expect(modalErrRes.isError).toBe(true);
+    expect(modalErrRes.summary).toContain("open a note");
+
+    render(<WorkspaceLayout />);
+
+    // 2. Include Last Active Note pill ignores virtual tab -> disabled "No Active Note"
+    const currentNoteToggle = await screen.findByRole("button", {
+      name: "Include Last Active Note",
+    });
+    expect(currentNoteToggle.textContent).toContain("No Active Note");
+    expect((currentNoteToggle as HTMLButtonElement).disabled).toBe(true);
+    expect(currentNoteToggle.getAttribute("aria-pressed")).toBe("false");
+
+    // 3. Post-turn open_modal for deleted/missing path shows warning toast and does NOT open modal
+    act(() => {
+      useAiStore.setState({
+        pendingPostTurnAction: {
+          kind: "open_modal",
+          modal: "export",
+          relPath: "deleted/missing.md",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast?.kind).toBe("warning");
+      expect(useEditorStore.getState().statusToast?.message).toContain(
+        "deleted/missing.md",
+      );
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 4. Post-turn open_modal without relPath when only a virtual tab is open shows warning toast instead of no-oping
+    act(() => {
+      useEditorStore.getState().clearToast();
+      useAiStore.setState({
+        pendingPostTurnAction: {
+          kind: "open_modal",
+          modal: "version_history",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast?.kind).toBe("warning");
+      expect(useEditorStore.getState().statusToast?.message).toContain(
+        "Open a saved note",
+      );
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 5. Vault switch during async open_note rejection prevents stale Vault error toast
+    let rejectRead!: (err: Error) => void;
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRead = reject;
+        }),
+    );
+    act(() => {
+      useEditorStore.getState().clearToast();
+      useAiStore.setState({
+        pendingPostTurnAction: {
+          kind: "open_note",
+          relPath: "deleted/slow.md",
+          title: "Slow",
+        },
+      });
+    });
+    act(() => {
+      useVaultStore.setState({
+        vaultPath: "D:/VaultB",
+        vaultHash: "hash-b",
+      });
+      rejectRead(new Error("VaultA ENOENT"));
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useEditorStore.getState().statusToast).toBeNull();
+  });
+
+  it("clears stale missing pendingAiHubSessionId, syncs navCurrent.sessionId on switch/create for Back navigation, surfaces session errors, and blocks rename submit while busy", async () => {
+    setupCommonWorkspaceMocks();
+    const sess1: tauriApi.ChatSessionRecord = {
+      id: "sess-1",
+      title: "First Chat",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 1000,
+      updated_at: 1000,
+    };
+    const sess2: tauriApi.ChatSessionRecord = {
+      id: "sess-2",
+      title: "Second Chat",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 2000,
+      updated_at: 2000,
+    };
+    vi.spyOn(tauriApi, "chatListSessions").mockResolvedValue([sess1, sess2]);
+    vi.spyOn(tauriApi, "chatListMessages").mockImplementation(async (sid) => {
+      if (sid === "sess-2") {
+        return [
+          {
+            id: "m-2",
+            session_id: "sess-2",
+            seq: 1,
+            role: "assistant",
+            content_json: JSON.stringify({
+              text: "Check [[docs/guide.md]] for details.",
+            }),
+            created_at: 2000,
+          },
+        ];
+      }
+      return [];
+    });
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "docs/guide.md",
+      content: "# Docs Guide\n",
+      hash: "h-guide",
+      mtime_ms: 1000,
+    });
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      notesCatalog: [
+        {
+          relPath: "docs/guide.md",
+          title: "Docs Guide",
+          icon: null,
+          fileStem: "guide",
+        },
+      ],
+      aiHubOpen: true,
+      navCurrent: { kind: "ai_hub", sessionId: "sess-deleted" },
+      pendingAiHubSessionId: "sess-deleted",
+    });
+
+    render(<WorkspaceLayout />);
+
+    // 1. Missing pendingAiHubSessionId is still cleared once sessions finish loading
+    await waitFor(() => {
+      expect(useVaultStore.getState().pendingAiHubSessionId).toBeNull();
+      expect(screen.getByRole("button", { name: "Second Chat" })).toBeTruthy();
+    });
+
+    // 2. Switching to Second Chat syncs navCurrent.sessionId to "sess-2"
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Second Chat" }));
+    });
+    expect(useAiStore.getState().activeSessionId).toBe("sess-2");
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-2",
+    });
+
+    // Creating a new session also syncs navCurrent.sessionId
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValueOnce({
+      id: "sess-3",
+      title: "New Chat 3",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 3000,
+      updated_at: 3000,
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "New Chat" }));
+    });
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "ai_hub",
+      sessionId: "sess-3",
+    });
+
+    // Switch back to Second Chat, click citation -> press Back -> restores Second Chat!
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Second Chat" }));
+    });
+    const citeBtn = await screen.findByRole("button", {
+      name: "docs/guide.md",
+    });
+    await act(async () => {
+      fireEvent.click(citeBtn);
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+
+    // Temporarily change activeSessionId while away so Back restore proves navCurrent.sessionId drove it
+    act(() => {
+      useAiStore.setState({ activeSessionId: "sess-1" });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Go Back" }));
+    });
+    await waitFor(() => {
+      expect(useVaultStore.getState().aiHubOpen).toBe(true);
+      expect(useAiStore.getState().activeSessionId).toBe("sess-2");
+    });
+
+    // 3. Inline rename <form onSubmit> is guarded when isBusy
+    fireEvent.click(screen.getByRole("button", { name: "Rename Second Chat" }));
+    const renameInput = screen.getByLabelText("Rename chat session");
+    fireEvent.change(renameInput, { target: { value: "Should Not Submit" } });
+    const renameSpy = vi
+      .spyOn(tauriApi, "chatRenameSession")
+      .mockRejectedValue(new Error("Rename failed"));
+    act(() => {
+      useAiStore.setState({ agentStatus: "streaming" });
+    });
+    fireEvent.submit(renameInput.closest("form")!);
+    expect(renameSpy).not.toHaveBeenCalled();
+
+    // When idle again, failed rename / create / delete surface error toasts instead of unhandled rejections
+    act(() => {
+      useAiStore.setState({ agentStatus: "idle" });
+    });
+    await act(async () => {
+      fireEvent.submit(renameInput.closest("form")!);
+    });
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast?.kind).toBe("error");
+      expect(useEditorStore.getState().statusToast?.message).toContain(
+        "Rename failed",
+      );
+    });
+
+    vi.spyOn(tauriApi, "chatCreateSession").mockRejectedValueOnce(
+      new Error("Create failed"),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "New Chat" }));
+    });
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast?.message).toContain(
+        "Create failed",
+      );
+    });
+
+    vi.spyOn(tauriApi, "chatDeleteSession").mockRejectedValueOnce(
+      new Error("Delete failed"),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Delete Second Chat" }));
+    });
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast?.message).toContain(
+        "Delete failed",
+      );
+    });
   });
 });

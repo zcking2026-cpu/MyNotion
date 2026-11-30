@@ -11,6 +11,7 @@ import {
   ALWAYS_CONFIRM_TOOL_NAMES,
   APP_TOOL_DEFINITIONS,
   type AppToolHost,
+  type AppWorkspaceStateSnapshot,
   executeAppTool,
   isAppToolName,
   type PendingPostTurnAction,
@@ -81,40 +82,51 @@ export interface SendAgentPromptOptions {
   onReadMcpResource?: (resource: McpResourceItem) => Promise<string>;
 }
 
+export function buildLiveAppWorkspaceSnapshot(): AppWorkspaceStateSnapshot {
+  const vs = useVaultStore.getState();
+  const es = useEditorStore.getState();
+  const realTabs = vs.openTabs.filter((t) => !t.isVirtual);
+  const activeTabId =
+    vs.activeTabId && realTabs.some((t) => t.id === vs.activeTabId)
+      ? vs.activeTabId
+      : null;
+  const splitTabId =
+    vs.splitTabId && realTabs.some((t) => t.id === vs.splitTabId)
+      ? vs.splitTabId
+      : null;
+  return {
+    vaultPath: vs.vaultPath,
+    openTabs: realTabs.map((t) => ({
+      id: t.id,
+      relPath: t.relPath,
+      title: t.title,
+      isDirty: t.isDirty,
+    })),
+    activeTabId,
+    splitTabId,
+    favorites: vs.favorites,
+    notesCatalog: vs.notesCatalog,
+    tree: vs.tree,
+    activeFolderView: vs.activeFolderView,
+    aiHubOpen: vs.aiHubOpen,
+    canNavigateBack: vs.navBackStack.length > 0,
+    canNavigateForward: vs.navForwardStack.length > 0,
+    ui: {
+      theme: es.theme,
+      tabsEnabled: es.tabsEnabled,
+      sidebarOpen: es.sidebarOpen,
+      rightDrawerOpen: es.rightDrawerOpen,
+      rightDrawerTab: es.rightDrawerTab,
+      versionRetentionLimit: es.versionRetentionLimit,
+    },
+  };
+}
+
 function createDefaultAppToolHost(
   onQueue: (action: PendingPostTurnAction) => void,
 ): AppToolHost {
   return {
-    getWorkspaceState: () => {
-      const vs = useVaultStore.getState();
-      const es = useEditorStore.getState();
-      return {
-        vaultPath: vs.vaultPath,
-        openTabs: vs.openTabs.map((t) => ({
-          id: t.id,
-          relPath: t.relPath,
-          title: t.title,
-          isDirty: t.isDirty,
-        })),
-        activeTabId: vs.activeTabId,
-        splitTabId: vs.splitTabId,
-        favorites: vs.favorites,
-        notesCatalog: vs.notesCatalog,
-        tree: vs.tree,
-        activeFolderView: vs.activeFolderView,
-        aiHubOpen: vs.aiHubOpen,
-        canNavigateBack: vs.navBackStack.length > 0,
-        canNavigateForward: vs.navForwardStack.length > 0,
-        ui: {
-          theme: es.theme,
-          tabsEnabled: es.tabsEnabled,
-          sidebarOpen: es.sidebarOpen,
-          rightDrawerOpen: es.rightDrawerOpen,
-          rightDrawerTab: es.rightDrawerTab,
-          versionRetentionLimit: es.versionRetentionLimit,
-        },
-      };
-    },
+    getWorkspaceState: buildLiveAppWorkspaceSnapshot,
     toggleFavorite: (relPath) => useVaultStore.getState().toggleFavorite(relPath),
     setTheme: (theme) => useEditorStore.getState().setTheme(theme),
     setTabsEnabled: (enabled) => useEditorStore.getState().setTabsEnabled(enabled),
@@ -245,7 +257,8 @@ async function resolveContextTextBlocks(
       ? vaultState.splitTabId
       : vaultState.activeTabId;
   const activeTab =
-    vaultState.openTabs.find((t) => t.id === activeTabId) ?? null;
+    vaultState.openTabs.find((t) => t.id === activeTabId && !t.isVirtual) ??
+    null;
 
   const contextSections: string[] = [];
   const attachedPathsSeen = new Set<string>();
