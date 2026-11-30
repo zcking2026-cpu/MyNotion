@@ -754,10 +754,23 @@ export function AiWorkspaceView({
     if (!wasBusy || isBusy) {
       return;
     }
-    if (pendingApproval || historyOpen || Boolean(pendingPromptState)) {
+    if (
+      pendingApproval ||
+      historyOpen ||
+      modelMenuOpen ||
+      Boolean(pendingPromptState)
+    ) {
       return;
     }
     const restoreFocus = () => {
+      if (
+        modelMenuOpen ||
+        useEditorStore.getState().commandPaletteOpen ||
+        (typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"][aria-modal="true"]') !== null)
+      ) {
+        return;
+      }
       const el = textareaRef.current;
       if (!el) {
         return;
@@ -783,7 +796,13 @@ export function AiWorkspaceView({
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [historyOpen, isBusy, pendingApproval, pendingPromptState]);
+  }, [
+    historyOpen,
+    isBusy,
+    modelMenuOpen,
+    pendingApproval,
+    pendingPromptState,
+  ]);
 
   const atTrigger = useMemo(
     () => detectTriggerQuery(draft, cursorPos, "@"),

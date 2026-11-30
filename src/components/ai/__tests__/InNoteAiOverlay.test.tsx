@@ -2154,4 +2154,392 @@ describe("InNoteAiOverlay & diff utils", () => {
 
     expect(streamSpy).toHaveBeenCalledTimes(3);
   });
+
+  it("enforces Vault disabled policy for web_search in In-Note AI and returns a disabled tool error to the LLM", async () => {
+    seedTestProvider("prov-web-disabled");
+
+    vi.spyOn(tauriApi, "getToolApprovalPolicy").mockImplementation(
+      async (toolId) => (toolId === "web_search" ? "disabled" : "always_allow"),
+    );
+    const webSearchSpy = vi.spyOn(tauriApi, "webSearch");
+
+    let step = 0;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        step += 1;
+        queueMicrotask(() => {
+          if (step === 1) {
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-dis-1",
+              name: "web_search",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-dis-1",
+              args_delta: JSON.stringify({ query: "blocked search" }),
+            });
+            onEvent({ type: "tool_call_end", id: "tc-dis-1" });
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          } else {
+            const toolMsg = req.messages.find(
+              (m) => m.role === "tool" && m.tool_call_id === "tc-dis-1",
+            );
+            expect(toolMsg?.is_error).toBe(true);
+            expect(JSON.parse(toolMsg!.content)).toEqual({
+              disabled: true,
+              error: "Tool 'web_search' is disabled in this Vault.",
+            });
+            onEvent({
+              type: "text_delta",
+              text: "当前 Vault 已禁用网络搜索工具。",
+            });
+            onEvent({ type: "done", stop_reason: "stop" });
+          }
+        });
+        return req.stream_id ?? `disabled-web-${step}`;
+      });
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/disabled-web.md"
+        initialRaw={"Vault policy note\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+        notePath="notes/disabled-web.md"
+        onCommitDiff={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(cmdInput, { target: { value: "搜一下最新新闻" } });
+    await act(async () => {
+      fireEvent.keyDown(cmdInput, { key: "Enter" });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("当前 Vault 已禁用网络搜索工具。")).toBeTruthy();
+    });
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(webSearchSpy).not.toHaveBeenCalled();
+  });
+
+  it("handles mixed propose_note_edit + web_search calls cleanly (skipped sibling on valid edit, invalid args error on malformed edit)", async () => {
+    seedTestProvider("prov-mixed");
+
+    const webSearchSpy = vi.spyOn(tauriApi, "webSearch").mockResolvedValue({
+      query: "follow up query",
+      source: "bing_rss",
+      results: [],
+    });
+
+    let step = 0;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        step += 1;
+        queueMicrotask(() => {
+          if (step === 1) {
+            // Valid propose_note_edit + sibling web_search in the same step
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-mix-edit",
+              name: PROPOSE_NOTE_EDIT_TOOL_NAME,
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-mix-edit",
+              args_delta: JSON.stringify({
+                scope: "selection",
+                replacement_markdown: "Updated mixed text",
+                summary: "混合调用修改",
+              }),
+            });
+            onEvent({ type: "tool_call_end", id: "tc-mix-edit" });
+
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-mix-web",
+              name: "web_search",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-mix-web",
+              args_delta: JSON.stringify({ query: "extra search" }),
+            });
+            onEvent({ type: "tool_call_end", id: "tc-mix-web" });
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          } else if (step === 2) {
+            // Follow-up sees preview_ready for edit and skipped for web_search;
+            // now emits malformed propose_note_edit + valid web_search together
+            const editReply = req.messages.find(
+              (m) => m.role === "tool" && m.tool_call_id === "tc-mix-edit",
+            );
+            const webReply = req.messages.find(
+              (m) => m.role === "tool" && m.tool_call_id === "tc-mix-web",
+            );
+            expect(JSON.parse(editReply!.content)).toMatchObject({
+              status: "preview_ready",
+              scope: "selection",
+            });
+            expect(JSON.parse(webReply!.content)).toEqual({
+              status: "skipped",
+              reason: "Skipped because propose_note_edit opened diff preview.",
+            });
+
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-bad-edit",
+              name: PROPOSE_NOTE_EDIT_TOOL_NAME,
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-bad-edit",
+              args_delta: '{"scope":"invalid_scope"}',
+            });
+            onEvent({ type: "tool_call_end", id: "tc-bad-edit" });
+
+            onEvent({
+              type: "tool_call_start",
+              id: "tc-ok-web",
+              name: "web_search",
+            });
+            onEvent({
+              type: "tool_call_args_delta",
+              id: "tc-ok-web",
+              args_delta: JSON.stringify({ query: "follow up query" }),
+            });
+            onEvent({ type: "tool_call_end", id: "tc-ok-web" });
+            onEvent({ type: "done", stop_reason: "tool_calls" });
+          } else {
+            const badEditReply = req.messages.find(
+              (m) => m.role === "tool" && m.tool_call_id === "tc-bad-edit",
+            );
+            expect(badEditReply?.is_error).toBe(true);
+            expect(JSON.parse(badEditReply!.content)).toEqual({
+              error: "Invalid arguments for propose_note_edit.",
+            });
+            onEvent({ type: "text_delta", text: "已处理混合工具调用。" });
+            onEvent({ type: "done", stop_reason: "stop" });
+          }
+        });
+        return req.stream_id ?? `mixed-step-${step}`;
+      });
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/mixed.md"
+        initialRaw={"Original mixed text\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{
+          selectionText: "Original mixed text",
+          range: { from: 1, to: 20 },
+          mode: "selection",
+        }}
+        notePath="notes/mixed.md"
+        onCommitDiff={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "扩写润色" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("混合调用修改")).toBeTruthy();
+    });
+    expect(webSearchSpy).not.toHaveBeenCalled();
+
+    // Follow-up verifies the skipped reply & malformed propose_note_edit sibling handling
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^继续调整$/i }));
+    });
+    const followInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(followInput, { target: { value: "补充核验一下" } });
+    await act(async () => {
+      fireEvent.keyDown(followInput, { key: "Enter" });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("已处理混合工具调用。")).toBeTruthy();
+    });
+    expect(streamSpy).toHaveBeenCalledTimes(3);
+    expect(webSearchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not steal focus after streaming finishes when an external modal dialog is open", async () => {
+    seedTestProvider("prov-modal-focus");
+
+    let finishStream!: () => void;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(
+      async (req, onEvent) => {
+        finishStream = () => {
+          onEvent({ type: "text_delta", text: "后台回复完成。" });
+          onEvent({ type: "done", stop_reason: "stop" });
+        };
+        return req.stream_id ?? "modal-focus-stream";
+      },
+    );
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/modal-focus.md"
+        initialRaw={"Body text\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+        notePath="notes/modal-focus.md"
+        onCommitDiff={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+    fireEvent.change(cmdInput, { target: { value: "分析这段" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送指令" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "停止生成" })).toBeTruthy();
+    });
+
+    // Simulate external modal opening (and document.body as activeElement) while stream completes
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    cmdInput.blur();
+    expect(document.activeElement).not.toBe(cmdInput);
+
+    try {
+      await act(async () => {
+        finishStream();
+        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(screen.getByText("后台回复完成。")).toBeTruthy();
+      expect(document.activeElement).not.toBe(cmdInput);
+    } finally {
+      modal.remove();
+    }
+  });
+
+  it("ignores late rejection from a stopped run so Run 2 activeStreamIdRef stays intact and Stop aborts Run 2", async () => {
+    seedTestProvider("prov-stale-catch");
+
+    const abortSpy = vi.spyOn(tauriApi, "llmAbortStream").mockResolvedValue(true);
+    let rejectRun1!: (err: Error) => void;
+    let runCount = 0;
+
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation((req) => {
+      runCount += 1;
+      if (runCount === 1) {
+        return new Promise<string>((_resolve, reject) => {
+          rejectRun1 = reject;
+        });
+      }
+      return Promise.resolve(req.stream_id ?? "run-2-stream");
+    });
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/stale-catch.md"
+        initialRaw={"Stale catch body\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+        notePath="notes/stale-catch.md"
+        onCommitDiff={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const cmdInput = screen.getByLabelText("笔记 AI 指令") as HTMLInputElement;
+
+    // Start Run 1, then Stop Run 1 before Run 1's llmStreamChat promise settles
+    fireEvent.change(cmdInput, { target: { value: "第一次请求" } });
+    await act(async () => {
+      fireEvent.keyDown(cmdInput, { key: "Enter" });
+    });
+    const stopBtn1 = await screen.findByRole("button", { name: "停止生成" });
+    await act(async () => {
+      fireEvent.click(stopBtn1);
+    });
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+    const run1AbortedId = abortSpy.mock.calls[0]?.[0];
+
+    // Start Run 2
+    fireEvent.change(cmdInput, { target: { value: "第二次请求" } });
+    await act(async () => {
+      fireEvent.keyDown(cmdInput, { key: "Enter" });
+    });
+    const stopBtn2 = await screen.findByRole("button", { name: "停止生成" });
+
+    // Now Run 1's stale promise rejects AFTER Run 2 has started
+    await act(async () => {
+      rejectRun1(new Error("Run 1 transport reset"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Clicking Stop on Run 2 MUST still abort Run 2's stream ID!
+    await act(async () => {
+      fireEvent.click(stopBtn2);
+    });
+    expect(abortSpy).toHaveBeenCalledTimes(2);
+    expect(abortSpy.mock.calls[1]?.[0]).toBeTruthy();
+    expect(abortSpy.mock.calls[1]?.[0]).not.toBe(run1AbortedId);
+  });
 });

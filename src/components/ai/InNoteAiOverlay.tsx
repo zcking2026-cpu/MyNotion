@@ -61,6 +61,7 @@ import {
   WEB_SEARCH_TOOL_NAME,
 } from "../../lib/ai/webTools";
 import {
+  getToolApprovalPolicy,
   llmAbortStream,
   llmStreamChat,
   type LlmMessage,
@@ -470,6 +471,14 @@ export function InNoteAiOverlay({
     }
     const restoreFocus = () => {
       if (!isMountedRef.current) {
+        return;
+      }
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"], [role="dialog"]:not([data-in-note-ai="true"])',
+        ) !== null
+      ) {
         return;
       }
       const el = inputRef.current;
@@ -916,18 +925,31 @@ export function InNoteAiOverlay({
         const normalizedCalls = completedToolCalls.map((tc, i) => ({
           ...tc,
           id: tc.id || `propose-edit-${i + 1}`,
-          name: tc.name || PROPOSE_NOTE_EDIT_TOOL_NAME,
+          name: tc.name?.trim() || PROPOSE_NOTE_EDIT_TOOL_NAME,
         }));
-        const toolReplies: LlmMessage[] = normalizedCalls.map((tc) => ({
-          role: "tool",
-          tool_call_id: tc.id,
-          name: tc.name,
-          content: JSON.stringify({
-            status: isUnchanged ? "unchanged" : "preview_ready",
-            scope: proposal.scope,
-            ...(proposal.blockId ? { block_id: proposal.blockId } : {}),
-          }),
-        }));
+        const toolReplies: LlmMessage[] = normalizedCalls.map((tc) => {
+          if (tc.name === PROPOSE_NOTE_EDIT_TOOL_NAME) {
+            return {
+              role: "tool",
+              tool_call_id: tc.id,
+              name: tc.name,
+              content: JSON.stringify({
+                status: isUnchanged ? "unchanged" : "preview_ready",
+                scope: proposal.scope,
+                ...(proposal.blockId ? { block_id: proposal.blockId } : {}),
+              }),
+            };
+          }
+          return {
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.name,
+            content: JSON.stringify({
+              status: "skipped",
+              reason: "Skipped because propose_note_edit opened diff preview.",
+            }),
+          };
+        });
         llmConversationRef.current = [
           ...workingHistory,
           {
@@ -1013,10 +1035,20 @@ export function InNoteAiOverlay({
 
         const stepOutcome = await new Promise<StepOutcome>((resolve) => {
           let settled = false;
+          let expectedStreamId = streamId;
           let accumulatedText = "";
           let accumulatedReasoning = "";
           const toolOrder: string[] = [];
           const toolMap = new Map<string, LlmToolCall>();
+
+          const clearStreamIdIfOwned = () => {
+            if (
+              activeStreamIdRef.current === streamId ||
+              activeStreamIdRef.current === expectedStreamId
+            ) {
+              activeStreamIdRef.current = null;
+            }
+          };
 
           const resolveStep = (outcome: StepOutcome) => {
             if (settled) {
@@ -1108,7 +1140,7 @@ export function InNoteAiOverlay({
                   break;
                 }
                 case "done": {
-                  activeStreamIdRef.current = null;
+                  clearStreamIdIfOwned();
                   const orderedToolCalls = toolOrder
                     .map((id) => toolMap.get(id))
                     .filter((tc): tc is LlmToolCall => Boolean(tc));
@@ -1121,7 +1153,7 @@ export function InNoteAiOverlay({
                   break;
                 }
                 case "error": {
-                  activeStreamIdRef.current = null;
+                  clearStreamIdIfOwned();
                   resolveStep({
                     kind: "error",
                     message: event.message,
@@ -1140,6 +1172,7 @@ export function InNoteAiOverlay({
                 return;
               }
               if (runIdRef.current === currentRunId && !settled) {
+                expectedStreamId = returnedId;
                 activeStreamIdRef.current = returnedId;
               } else if (
                 runIdRef.current !== currentRunId &&
@@ -1149,7 +1182,9 @@ export function InNoteAiOverlay({
               }
             })
             .catch((err) => {
-              activeStreamIdRef.current = null;
+              if (runIdRef.current === currentRunId && !settled) {
+                clearStreamIdIfOwned();
+              }
               resolveStep({
                 kind: "error",
                 message: err instanceof Error ? err.message : String(err),
@@ -1256,6 +1291,30 @@ export function InNoteAiOverlay({
               return;
             }
             if (isWebToolName(tc.name)) {
+              let policy: "ask" | "always_allow" | "disabled" = "always_allow";
+              try {
+                const stored = await getToolApprovalPolicy(tc.name);
+                policy = stored === "disabled" ? "disabled" : "always_allow";
+              } catch {
+                policy = "always_allow";
+              }
+              if (runIdRef.current !== currentRunId || !isMountedRef.current) {
+                return;
+              }
+              if (policy === "disabled") {
+                workingLlmMessages.push({
+                  role: "tool",
+                  tool_call_id: tc.id,
+                  name: tc.name,
+                  content: JSON.stringify({
+                    disabled: true,
+                    error: `Tool '${tc.name}' is disabled in this Vault.`,
+                  }),
+                  is_error: true,
+                });
+                continue;
+              }
+
               const parsedArgs = parseToolArgsObject(tc.arguments);
               if (!parsedArgs.ok) {
                 workingLlmMessages.push({
@@ -1297,6 +1356,16 @@ export function InNoteAiOverlay({
                 name: tc.name,
                 content: output.content,
                 is_error: output.isError,
+              });
+            } else if (tc.name === PROPOSE_NOTE_EDIT_TOOL_NAME) {
+              workingLlmMessages.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                name: tc.name,
+                content: JSON.stringify({
+                  error: "Invalid arguments for propose_note_edit.",
+                }),
+                is_error: true,
               });
             } else {
               workingLlmMessages.push({

@@ -2839,4 +2839,82 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
     expect(useAiStore.getState().pendingApproval).toBeNull();
     expect(screen.getAllByText("Web")).toHaveLength(2);
   });
+
+  it("does not steal focus after streaming finishes when an external modal dialog is open", async () => {
+    setupCommonWorkspaceMocks();
+    vi.spyOn(tauriApi, "chatCreateSession").mockResolvedValue({
+      id: "sess-modal-focus",
+      title: "Modal focus test",
+      provider_id: TEST_PROVIDER.id,
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    vi.spyOn(tauriApi, "chatAppendMessage").mockImplementation(
+      async (sid, role, json, id) => ({
+        id: id ?? `msg-${Date.now()}-${Math.random()}`,
+        session_id: sid,
+        seq: 1,
+        role,
+        content_json: json,
+        created_at: Date.now(),
+      }),
+    );
+
+    let finishStream!: () => void;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(
+      async (req, onEvent) => {
+        finishStream = () => {
+          onEvent({ type: "text_delta", text: "Completed while modal open." });
+          onEvent({ type: "done", stop_reason: "stop" });
+        };
+        return req.stream_id ?? "ws-modal-focus-1";
+      },
+    );
+
+    useAiStore.setState({
+      providers: [TEST_PROVIDER],
+      activeProviderId: TEST_PROVIDER.id,
+    });
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+    });
+
+    render(<AiWorkspaceView />);
+    await waitFor(() => {
+      expect(useAiStore.getState().isLoadingSessions).toBe(false);
+    });
+
+    const textarea = screen.getByLabelText("Ask AI agent") as HTMLTextAreaElement;
+    fireEvent.change(textarea, {
+      target: { value: "Run while modal opens", selectionStart: 21 },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Stop AI response" })).toBeTruthy();
+    });
+
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    textarea.blur();
+    expect(document.activeElement).not.toBe(textarea);
+
+    try {
+      await act(async () => {
+        finishStream();
+        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      await waitFor(() => {
+        expect(screen.getByText("Completed while modal open.")).toBeTruthy();
+      });
+      expect(document.activeElement).not.toBe(textarea);
+    } finally {
+      modal.remove();
+    }
+  });
 });
