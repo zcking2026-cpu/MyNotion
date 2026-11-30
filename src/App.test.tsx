@@ -25,6 +25,8 @@ describe("App shell", () => {
       rightDrawerTab: "outline",
       commandPaletteOpen: false,
       headingsByTab: {},
+      aiWorkspaceShortcut: "Ctrl+Shift+I",
+      inNoteAiShortcut: "Ctrl+J",
     });
     useEditorStore.getState().clearToast();
   });

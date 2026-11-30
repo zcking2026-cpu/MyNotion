@@ -1,9 +1,18 @@
-import { Moon, Sun } from "lucide-react";
-import { useRef } from "react";
+import { AlertCircle, Keyboard, Moon, RotateCcw, Sun } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  DEFAULT_AI_WORKSPACE_SHORTCUT,
+  DEFAULT_IN_NOTE_AI_SHORTCUT,
+  formatShortcutLabel,
+  shortcutFromKeyboardEvent,
+  validateAiShortcut,
+} from "../../lib/shortcuts";
 import { useEditorStore } from "../../stores/editorStore";
 import { useVaultStore } from "../../stores/vaultStore";
 
 const VERSION_RETENTION_OPTIONS = [10, 30, 50, 100] as const;
+
+type ShortcutTarget = "ai_workspace" | "in_note_ai";
 
 export function GeneralSettings() {
   const theme = useEditorStore((s) => s.theme);
@@ -14,8 +23,137 @@ export function GeneralSettings() {
   const setVersionRetentionLimit = useEditorStore(
     (s) => s.setVersionRetentionLimit,
   );
+  const aiWorkspaceShortcut = useEditorStore((s) => s.aiWorkspaceShortcut);
+  const inNoteAiShortcut = useEditorStore((s) => s.inNoteAiShortcut);
+  const setAiWorkspaceShortcut = useEditorStore(
+    (s) => s.setAiWorkspaceShortcut,
+  );
+  const setInNoteAiShortcut = useEditorStore((s) => s.setInNoteAiShortcut);
+  const resetAiShortcuts = useEditorStore((s) => s.resetAiShortcuts);
 
   const togglingTabsRef = useRef(false);
+  const [recordingTarget, setRecordingTarget] = useState<ShortcutTarget | null>(
+    null,
+  );
+  const [shortcutError, setShortcutError] = useState<{
+    target: ShortcutTarget;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!recordingTarget) {
+      return;
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+
+      if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        setRecordingTarget(null);
+        setShortcutError(null);
+        return;
+      }
+
+      const candidate = shortcutFromKeyboardEvent(e);
+      if (!candidate) {
+        return;
+      }
+
+      const otherShortcut =
+        recordingTarget === "ai_workspace"
+          ? inNoteAiShortcut
+          : aiWorkspaceShortcut;
+      const validation = validateAiShortcut(candidate, otherShortcut);
+      if (!validation.valid || !validation.normalized) {
+        setShortcutError({
+          target: recordingTarget,
+          message: validation.error ?? "Invalid keyboard shortcut.",
+        });
+        return;
+      }
+
+      setShortcutError(null);
+      const target = recordingTarget;
+      setRecordingTarget(null);
+      if (target === "ai_workspace") {
+        void setAiWorkspaceShortcut(validation.normalized);
+      } else {
+        void setInNoteAiShortcut(validation.normalized);
+      }
+    };
+
+    const onWindowBlur = () => {
+      setRecordingTarget(null);
+      setShortcutError(null);
+    };
+
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [
+    aiWorkspaceShortcut,
+    inNoteAiShortcut,
+    recordingTarget,
+    setAiWorkspaceShortcut,
+    setInNoteAiShortcut,
+  ]);
+
+  const shortcutRows = [
+    {
+      target: "ai_workspace" as const,
+      title: "Open AI Workspace",
+      description: "Toggle the full-canvas AI Workspace from anywhere.",
+      value: aiWorkspaceShortcut,
+      otherValue: inNoteAiShortcut,
+      defaultValue: DEFAULT_AI_WORKSPACE_SHORTCUT,
+      setValue: setAiWorkspaceShortcut,
+      buttonLabel: "Open AI Workspace shortcut",
+      resetLabel: "Reset Open AI Workspace shortcut",
+    },
+    {
+      target: "in_note_ai" as const,
+      title: "In-Note AI",
+      description: "Summon the inline AI assistant inside any open note.",
+      value: inNoteAiShortcut,
+      otherValue: aiWorkspaceShortcut,
+      defaultValue: DEFAULT_IN_NOTE_AI_SHORTCUT,
+      setValue: setInNoteAiShortcut,
+      buttonLabel: "In-Note AI shortcut",
+      resetLabel: "Reset In-Note AI shortcut",
+    },
+  ];
+
+  const handleToggleRecording = (target: ShortcutTarget) => {
+    setShortcutError(null);
+    setRecordingTarget((prev) => (prev === target ? null : target));
+  };
+
+  const handleResetRow = (
+    row: (typeof shortcutRows)[number],
+  ) => {
+    setRecordingTarget(null);
+    const validation = validateAiShortcut(row.defaultValue, row.otherValue);
+    if (!validation.valid) {
+      setShortcutError({
+        target: row.target,
+        message:
+          validation.error ??
+          "Default shortcut conflicts with the other AI shortcut.",
+      });
+      return;
+    }
+    setShortcutError(null);
+    void row.setValue(row.defaultValue);
+  };
+
+  const hasCustomShortcuts =
+    aiWorkspaceShortcut !== DEFAULT_AI_WORKSPACE_SHORTCUT ||
+    inNoteAiShortcut !== DEFAULT_IN_NOTE_AI_SHORTCUT;
 
   const handleToggleTabs = async () => {
     if (togglingTabsRef.current) {
@@ -171,6 +309,94 @@ export function GeneralSettings() {
               })}
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Keyboard Shortcuts Section */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Keyboard
+              className="h-3.5 w-3.5 text-[var(--mn-muted)]"
+              strokeWidth={1.6}
+            />
+            <h4 className="text-xs font-semibold tracking-[-0.01em] text-[var(--mn-text)]">
+              Keyboard Shortcuts
+            </h4>
+          </div>
+          {hasCustomShortcuts && (
+            <button
+              type="button"
+              onClick={() => {
+                setRecordingTarget(null);
+                setShortcutError(null);
+                void resetAiShortcuts();
+              }}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            >
+              <RotateCcw className="h-3 w-3" strokeWidth={1.6} />
+              <span>Reset defaults</span>
+            </button>
+          )}
+        </div>
+
+        <div className="divide-y divide-[var(--mn-border)] rounded-xl border border-[var(--mn-border)] bg-[var(--mn-elevated)]/50">
+          {shortcutRows.map((row) => {
+            const isRecording = recordingTarget === row.target;
+            return (
+              <div
+                key={row.target}
+                className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="text-[13px] font-medium text-[var(--mn-text)]">
+                    {row.title}
+                  </div>
+                  <p className="text-xs leading-relaxed text-[var(--mn-muted)]">
+                    {row.description}
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label={row.buttonLabel}
+                    data-shortcut-recording={isRecording ? "true" : "false"}
+                    onClick={() => handleToggleRecording(row.target)}
+                    className={`inline-flex min-w-[110px] items-center justify-center rounded-lg border px-2.5 py-1 font-mono text-xs font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--mn-accent)]/40 focus-visible:outline-none ${
+                      isRecording
+                        ? "border-[var(--mn-accent)] bg-[var(--mn-accent-soft)] text-[var(--mn-accent)] ring-2 ring-[var(--mn-accent)]/20"
+                        : "border-[var(--mn-border-strong)] bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] hover:border-[var(--mn-accent)]/50"
+                    }`}
+                  >
+                    {isRecording
+                      ? "Press shortcut... (Esc to cancel)"
+                      : formatShortcutLabel(row.value)}
+                  </button>
+                  {row.value !== row.defaultValue && (
+                    <button
+                      type="button"
+                      aria-label={row.resetLabel}
+                      onClick={() => handleResetRow(row)}
+                      className="rounded-md px-2 py-1 text-[11px] font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          {shortcutError && (
+            <div
+              role="alert"
+              className="flex items-center gap-1.5 px-4 py-2.5 text-xs text-[#d70015] dark:text-[#ff453a]"
+            >
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+              <span>{shortcutError.message}</span>
+            </div>
+          )}
         </div>
       </div>
     </div>

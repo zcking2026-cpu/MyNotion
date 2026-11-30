@@ -29,6 +29,7 @@ import {
   type PageTreeNode,
 } from "../../lib/pageTree";
 import { pickVaultFolder, toggleMaximizeWindow } from "../../lib/tauri";
+import { formatShortcutLabel } from "../../lib/shortcuts";
 import { useAiStore } from "../../stores/aiStore";
 import { useEditorStore } from "../../stores/editorStore";
 import { noteStemFromPath, useVaultStore } from "../../stores/vaultStore";
@@ -89,6 +90,8 @@ export function Sidebar({
   const setCommandPaletteOpen = useEditorStore((s) => s.setCommandPaletteOpen);
   const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
   const showToast = useEditorStore((s) => s.showToast);
+  const aiWorkspaceShortcut = useEditorStore((s) => s.aiWorkspaceShortcut);
+  const aiShortcutLabel = formatShortcutLabel(aiWorkspaceShortcut);
   const agentStatus = useAiStore((s) => s.agentStatus);
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -828,7 +831,7 @@ export function Sidebar({
           type="button"
           onClick={() => openAiHub(useAiStore.getState().activeSessionId)}
           aria-current={aiHubOpen ? "page" : undefined}
-          title="Open AI Workspace (Ctrl+I / Ctrl+Shift+I)"
+          title={`Open AI Workspace (${aiShortcutLabel})`}
           className={`flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] transition-colors ${
             aiHubOpen
               ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
@@ -855,7 +858,7 @@ export function Sidebar({
             aria-hidden="true"
             className="font-mono text-[10.5px] text-[var(--mn-muted)]"
           >
-            Ctrl I
+            {aiShortcutLabel}
           </span>
         </button>
 

@@ -2,6 +2,11 @@ import type { Editor } from "@tiptap/core";
 import { create } from "zustand";
 import type { TocHeading } from "../components/editor/types";
 import {
+  DEFAULT_AI_WORKSPACE_SHORTCUT,
+  DEFAULT_IN_NOTE_AI_SHORTCUT,
+  validateAiShortcut,
+} from "../lib/shortcuts";
+import {
   getGlobalSetting,
   setGlobalSetting,
   setVersionRetentionLimit as apiSetVersionRetentionLimit,
@@ -11,6 +16,8 @@ export type NotionTheme = "light" | "dark";
 export type RightDrawerTab = "outline" | "backlinks";
 
 export const DEFAULT_VERSION_RETENTION_LIMIT = 30;
+export const AI_WORKSPACE_SHORTCUT_SETTING_KEY = "shortcuts.ai_workspace";
+export const IN_NOTE_AI_SHORTCUT_SETTING_KEY = "shortcuts.in_note_ai";
 
 function clampVersionRetentionLimit(limit: number): number {
   const safe = Number.isFinite(limit) ? limit : DEFAULT_VERSION_RETENTION_LIMIT;
@@ -33,6 +40,8 @@ export interface EditorUiState {
   statusToast: StatusToast | null;
   versionRetentionLimit: number;
   focusTitleTabId: string | null;
+  aiWorkspaceShortcut: string;
+  inNoteAiShortcut: string;
 
   hydrateUiSettings: () => Promise<void>;
   hydrateTheme: () => Promise<void>;
@@ -40,6 +49,9 @@ export interface EditorUiState {
   toggleTheme: () => Promise<void>;
   setTabsEnabled: (enabled: boolean) => Promise<void>;
   setVersionRetentionLimit: (limit: number) => Promise<void>;
+  setAiWorkspaceShortcut: (shortcut: string) => Promise<void>;
+  setInNoteAiShortcut: (shortcut: string) => Promise<void>;
+  resetAiShortcuts: () => Promise<void>;
   setFocusTitleTabId: (id: string | null) => void;
   setSidebarOpen: (open: boolean) => void;
   toggleSidebar: () => void;
@@ -117,13 +129,23 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
   statusToast: null,
   versionRetentionLimit: DEFAULT_VERSION_RETENTION_LIMIT,
   focusTitleTabId: null,
+  aiWorkspaceShortcut: DEFAULT_AI_WORKSPACE_SHORTCUT,
+  inNoteAiShortcut: DEFAULT_IN_NOTE_AI_SHORTCUT,
 
   hydrateUiSettings: async () => {
     try {
-      const [savedTheme, savedTabs, savedVersionLimit] = await Promise.all([
+      const [
+        savedTheme,
+        savedTabs,
+        savedVersionLimit,
+        savedAiWorkspaceShortcut,
+        savedInNoteAiShortcut,
+      ] = await Promise.all([
         getGlobalSetting("ui.theme"),
         getGlobalSetting("ui.tabs_enabled"),
         getGlobalSetting("versions.max_per_note"),
+        getGlobalSetting(AI_WORKSPACE_SHORTCUT_SETTING_KEY),
+        getGlobalSetting(IN_NOTE_AI_SHORTCUT_SETTING_KEY),
       ]);
       const nextTheme: NotionTheme = savedTheme === "dark" ? "dark" : "light";
       const nextTabsEnabled = savedTabs === "true";
@@ -134,17 +156,43 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
       const nextVersionRetentionLimit = Number.isFinite(parsedLimit)
         ? clampVersionRetentionLimit(parsedLimit)
         : DEFAULT_VERSION_RETENTION_LIMIT;
+
+      const wsValidation = savedAiWorkspaceShortcut
+        ? validateAiShortcut(savedAiWorkspaceShortcut)
+        : null;
+      let nextAiWorkspaceShortcut =
+        wsValidation?.valid && wsValidation.normalized
+          ? wsValidation.normalized
+          : DEFAULT_AI_WORKSPACE_SHORTCUT;
+
+      const noteValidation = savedInNoteAiShortcut
+        ? validateAiShortcut(savedInNoteAiShortcut, nextAiWorkspaceShortcut)
+        : null;
+      let nextInNoteAiShortcut =
+        noteValidation?.valid && noteValidation.normalized
+          ? noteValidation.normalized
+          : DEFAULT_IN_NOTE_AI_SHORTCUT;
+
+      if (nextAiWorkspaceShortcut === nextInNoteAiShortcut) {
+        nextAiWorkspaceShortcut = DEFAULT_AI_WORKSPACE_SHORTCUT;
+        nextInNoteAiShortcut = DEFAULT_IN_NOTE_AI_SHORTCUT;
+      }
+
       applyThemeToDocument(nextTheme);
       const state = get();
       if (
         state.theme !== nextTheme ||
         state.tabsEnabled !== nextTabsEnabled ||
-        state.versionRetentionLimit !== nextVersionRetentionLimit
+        state.versionRetentionLimit !== nextVersionRetentionLimit ||
+        state.aiWorkspaceShortcut !== nextAiWorkspaceShortcut ||
+        state.inNoteAiShortcut !== nextInNoteAiShortcut
       ) {
         set({
           theme: nextTheme,
           tabsEnabled: nextTabsEnabled,
           versionRetentionLimit: nextVersionRetentionLimit,
+          aiWorkspaceShortcut: nextAiWorkspaceShortcut,
+          inNoteAiShortcut: nextInNoteAiShortcut,
         });
       }
     } catch {
@@ -192,6 +240,62 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
       ) {
         set({ versionRetentionLimit: clampVersionRetentionLimit(persisted) });
       }
+    } catch {
+      // Ignore persistence error outside Tauri
+    }
+  },
+
+  setAiWorkspaceShortcut: async (shortcut: string) => {
+    const validation = validateAiShortcut(shortcut, get().inNoteAiShortcut);
+    if (!validation.valid || !validation.normalized) {
+      return;
+    }
+    set({ aiWorkspaceShortcut: validation.normalized });
+    try {
+      await setGlobalSetting(
+        AI_WORKSPACE_SHORTCUT_SETTING_KEY,
+        validation.normalized,
+      );
+    } catch {
+      // Ignore persistence error outside Tauri
+    }
+  },
+
+  setInNoteAiShortcut: async (shortcut: string) => {
+    const validation = validateAiShortcut(
+      shortcut,
+      get().aiWorkspaceShortcut,
+    );
+    if (!validation.valid || !validation.normalized) {
+      return;
+    }
+    set({ inNoteAiShortcut: validation.normalized });
+    try {
+      await setGlobalSetting(
+        IN_NOTE_AI_SHORTCUT_SETTING_KEY,
+        validation.normalized,
+      );
+    } catch {
+      // Ignore persistence error outside Tauri
+    }
+  },
+
+  resetAiShortcuts: async () => {
+    set({
+      aiWorkspaceShortcut: DEFAULT_AI_WORKSPACE_SHORTCUT,
+      inNoteAiShortcut: DEFAULT_IN_NOTE_AI_SHORTCUT,
+    });
+    try {
+      await Promise.all([
+        setGlobalSetting(
+          AI_WORKSPACE_SHORTCUT_SETTING_KEY,
+          DEFAULT_AI_WORKSPACE_SHORTCUT,
+        ),
+        setGlobalSetting(
+          IN_NOTE_AI_SHORTCUT_SETTING_KEY,
+          DEFAULT_IN_NOTE_AI_SHORTCUT,
+        ),
+      ]);
     } catch {
       // Ignore persistence error outside Tauri
     }

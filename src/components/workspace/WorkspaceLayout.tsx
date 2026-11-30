@@ -21,6 +21,11 @@ import type {
   ToolDefinition,
 } from "../../lib/ai/types";
 import {
+  DEFAULT_AI_WORKSPACE_SHORTCUT,
+  matchesShortcut,
+  parseShortcut,
+} from "../../lib/shortcuts";
+import {
   isTauriRuntime,
   listenVaultFsEvents,
   registerWindowCloseFlush,
@@ -116,6 +121,23 @@ interface AnchorReturnChipState {
   pane: "primary" | "split";
   blockId: string;
   chatId: string | null;
+}
+
+function isInsideEditableTarget(target: EventTarget | null): boolean {
+  const targetEl =
+    typeof Element !== "undefined" && target instanceof Element
+      ? target
+      : typeof Node !== "undefined" && target instanceof Node
+        ? target.parentElement
+        : null;
+  return Boolean(
+    targetEl?.closest(
+      '.ProseMirror, input, textarea, [contenteditable="true"], [contenteditable=""]',
+    ) ||
+      (typeof HTMLElement !== "undefined" &&
+        target instanceof HTMLElement &&
+        target.isContentEditable),
+  );
 }
 
 function hasBlockingDialogForNav(direction: "back" | "forward"): boolean {
@@ -342,7 +364,7 @@ export function WorkspaceLayout({
     [],
   );
 
-  // Global Ctrl+I (outside editables, bubble phase) and Ctrl+Shift+I (anywhere, capture phase so Tiptap's Mod-I fallback never steals it)
+  // Global AI Workspace shortcut (capture-phase when custom or Shift-modified so it works globally everywhere when no modal is open)
   const canTriggerGlobalAiShortcut = useCallback(
     () =>
       !settingsOpen &&
@@ -367,25 +389,27 @@ export function WorkspaceLayout({
   }, []);
 
   useEffect(() => {
-    const onCaptureShiftAiShortcut = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.altKey || !e.shiftKey) {
+    const onCaptureAiShortcut = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !canTriggerGlobalAiShortcut()) {
         return;
       }
-      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "i") {
-        return;
-      }
-      if (!canTriggerGlobalAiShortcut()) {
+      const wsShortcut = useEditorStore.getState().aiWorkspaceShortcut;
+      const parsedWs = parseShortcut(wsShortcut);
+      const isCustomOrShift =
+        wsShortcut !== DEFAULT_AI_WORKSPACE_SHORTCUT ||
+        Boolean(parsedWs?.shift);
+      if (!isCustomOrShift || !matchesShortcut(e, wsShortcut)) {
         return;
       }
       e.preventDefault();
       e.stopPropagation();
       toggleAiHubFromShortcut();
     };
-    window.addEventListener("keydown", onCaptureShiftAiShortcut, {
+    window.addEventListener("keydown", onCaptureAiShortcut, {
       capture: true,
     });
     return () =>
-      window.removeEventListener("keydown", onCaptureShiftAiShortcut, {
+      window.removeEventListener("keydown", onCaptureAiShortcut, {
         capture: true,
       });
   }, [canTriggerGlobalAiShortcut, toggleAiHubFromShortcut]);
@@ -414,77 +438,14 @@ export function WorkspaceLayout({
         }
       }
 
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod) {
-        return;
-      }
-      const key = e.key.toLowerCase();
-      if (key === "i" && !e.altKey) {
-        if (e.defaultPrevented || !canTriggerGlobalAiShortcut()) {
-          return;
-        }
-        // Preserve native Ctrl+I (Mod-i Italic in ProseMirror, inputs/textareas); require Ctrl+Shift+I inside editable fields.
-        if (!e.shiftKey) {
-          const targetEl =
-            typeof Element !== "undefined" && e.target instanceof Element
-              ? e.target
-              : typeof Node !== "undefined" && e.target instanceof Node
-                ? e.target.parentElement
-                : null;
-          const isInsideEditable = Boolean(
-            targetEl?.closest(
-              '.ProseMirror, input, textarea, [contenteditable="true"], [contenteditable=""]',
-            ) ||
-              (typeof HTMLElement !== "undefined" &&
-                e.target instanceof HTMLElement &&
-                e.target.isContentEditable),
-          );
-          if (isInsideEditable) {
-            return;
-          }
-        }
-        e.preventDefault();
-        toggleAiHubFromShortcut();
-        return;
-      }
-      if (key === "k") {
-        e.preventDefault();
-        toggleCommandPalette();
-      } else if (key === "s") {
-        e.preventDefault();
-        void (async () => {
-          const stateBefore = useVaultStore.getState();
-          const targetId =
-            stateBefore.focusedPane === "split" && stateBefore.splitTabId
-              ? stateBefore.splitTabId
-              : stateBefore.activeTabId;
-          await flushSave();
-          const stateAfter = useVaultStore.getState();
-          const isDbView =
-            Boolean(stateAfter.activeFolderView) &&
-            stateAfter.activeFolderView?.mode !== "documents";
-          const targetTab = targetId
-            ? stateAfter.openTabs.find((t) => t.id === targetId)
-            : undefined;
-          if (
-            !isDbView &&
-            targetTab &&
-            !targetTab.isVirtual &&
-            !targetTab.isDirty &&
-            targetTab.conflict === null &&
-            !targetTab.deletedOnDisk
-          ) {
-            try {
-              await saveNoteVersion(targetTab.relPath, "manual", null);
-            } catch {
-              // Ignore non-fatal version snapshot errors outside Tauri
-            }
-          }
-        })();
-      } else if (key === "j") {
-        if (e.defaultPrevented || !canTriggerGlobalAiShortcut()) {
-          return;
-        }
+      const { aiWorkspaceShortcut, inNoteAiShortcut } =
+        useEditorStore.getState();
+
+      if (
+        !e.defaultPrevented &&
+        matchesShortcut(e, inNoteAiShortcut) &&
+        canTriggerGlobalAiShortcut()
+      ) {
         const state = useVaultStore.getState();
         const isDbView =
           Boolean(state.activeFolderView) &&
@@ -528,7 +489,72 @@ export function WorkspaceLayout({
             }
           }
           handleTriggerInlineAi(targetTab, targetPane, trigger);
+          return;
         }
+      }
+
+      if (
+        !e.defaultPrevented &&
+        aiWorkspaceShortcut === DEFAULT_AI_WORKSPACE_SHORTCUT &&
+        matchesShortcut(e, "Ctrl+I") &&
+        !matchesShortcut(e, inNoteAiShortcut) &&
+        canTriggerGlobalAiShortcut() &&
+        !isInsideEditableTarget(e.target)
+      ) {
+        e.preventDefault();
+        toggleAiHubFromShortcut();
+        return;
+      }
+
+      if (
+        !e.defaultPrevented &&
+        matchesShortcut(e, aiWorkspaceShortcut) &&
+        canTriggerGlobalAiShortcut()
+      ) {
+        e.preventDefault();
+        toggleAiHubFromShortcut();
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        toggleCommandPalette();
+      } else if (key === "s") {
+        e.preventDefault();
+        void (async () => {
+          const stateBefore = useVaultStore.getState();
+          const targetId =
+            stateBefore.focusedPane === "split" && stateBefore.splitTabId
+              ? stateBefore.splitTabId
+              : stateBefore.activeTabId;
+          await flushSave();
+          const stateAfter = useVaultStore.getState();
+          const isDbView =
+            Boolean(stateAfter.activeFolderView) &&
+            stateAfter.activeFolderView?.mode !== "documents";
+          const targetTab = targetId
+            ? stateAfter.openTabs.find((t) => t.id === targetId)
+            : undefined;
+          if (
+            !isDbView &&
+            targetTab &&
+            !targetTab.isVirtual &&
+            !targetTab.isDirty &&
+            targetTab.conflict === null &&
+            !targetTab.deletedOnDisk
+          ) {
+            try {
+              await saveNoteVersion(targetTab.relPath, "manual", null);
+            } catch {
+              // Ignore non-fatal version snapshot errors outside Tauri
+            }
+          }
+        })();
       } else if (e.key === "\\") {
         if (useVaultStore.getState().aiHubOpen) {
           return;

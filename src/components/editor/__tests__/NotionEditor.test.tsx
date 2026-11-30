@@ -47,6 +47,10 @@ beforeAll(() => {
 describe("NotionEditor", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    useEditorStore.setState({
+      aiWorkspaceShortcut: "Ctrl+Shift+I",
+      inNoteAiShortcut: "Ctrl+J",
+    });
   });
 
   it("test_renders_callout_toggle_codeblock_and_emits_no_change_on_initial_mount", async () => {
@@ -2749,5 +2753,65 @@ describe("NotionEditor", () => {
     expect(onAiDiffInvalidated).toHaveBeenCalledTimes(1);
     expect(container.querySelectorAll(".mn-ai-diff-del").length).toBe(0);
     expect(container.querySelectorAll(".mn-ai-diff-add").length).toBe(0);
+  });
+
+  it("test_custom_in_note_ai_shortcut_updates_mounted_editor_and_bubble_menu_immediately", async () => {
+    const onTriggerInlineAi = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    render(
+      <NotionEditor
+        notePath="notes/custom-shortcut.md"
+        initialRaw={"Dynamic shortcut text\n"}
+        onContentChange={vi.fn()}
+        onTriggerInlineAi={onTriggerInlineAi}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // Update shortcut in store while editor is already mounted (no remount)
+    await act(async () => {
+      await useEditorStore.getState().setInNoteAiShortcut("Alt+J");
+    });
+
+    // Old Ctrl+J must no longer trigger In-Note AI
+    await act(async () => {
+      editorInstance!.chain().focus().setTextSelection({ from: 1, to: 8 }).run();
+      fireEvent.keyDown(editorInstance!.view.dom, {
+        key: "j",
+        code: "KeyJ",
+        ctrlKey: true,
+      });
+    });
+    expect(onTriggerInlineAi).not.toHaveBeenCalled();
+
+    // New Alt+J (even with macOS Option+J glyph) triggers In-Note AI immediately
+    await act(async () => {
+      fireEvent.keyDown(editorInstance!.view.dom, {
+        key: "∆",
+        code: "KeyJ",
+        altKey: true,
+      });
+    });
+    expect(onTriggerInlineAi).toHaveBeenCalledTimes(1);
+    expect(onTriggerInlineAi).toHaveBeenCalledWith({
+      selectionText: "Dynamic",
+      range: { from: 1, to: 8 },
+      mode: "selection",
+    });
+
+    // BubbleMenuBar displays dynamic Ask AI (Alt+J) tooltip
+    const askAiBtn = await screen.findByRole(
+      "button",
+      { name: /Ask AI/i },
+      { timeout: 1500 },
+    );
+    expect(askAiBtn.getAttribute("title")).toBe("Ask AI (Alt+J)");
   });
 });

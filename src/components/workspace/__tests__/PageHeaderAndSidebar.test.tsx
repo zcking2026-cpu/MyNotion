@@ -39,6 +39,8 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       commandPaletteOpen: false,
       focusTitleTabId: null,
       versionRetentionLimit: 30,
+      aiWorkspaceShortcut: "Ctrl+Shift+I",
+      inNoteAiShortcut: "Ctrl+J",
     });
     useEditorStore.getState().clearToast();
   });
@@ -350,9 +352,12 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     expect(screen.getAllByText("Architecture")).toHaveLength(1);
     expect(screen.queryByText("🧱")).toBeNull();
 
-    // Left Sidebar quick rows place AI (Ctrl I) right between Search and New Page, with pulsing dot when busy
+    // Left Sidebar quick rows place AI (Ctrl+Shift+I) right between Search and New Page, with pulsing dot when busy
     const sidebarAiBtn = screen.getByRole("button", { name: /^AI$/i });
-    expect(sidebarAiBtn.textContent).toContain("Ctrl I");
+    expect(sidebarAiBtn.textContent).toContain("Ctrl+Shift+I");
+    expect(sidebarAiBtn.getAttribute("title")).toBe(
+      "Open AI Workspace (Ctrl+Shift+I)",
+    );
     const searchBtn = screen.getByRole("button", { name: /Search/i });
     const newPageBtn = screen.getByRole("button", { name: /New Page/i });
     expect(

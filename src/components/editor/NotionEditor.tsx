@@ -1,4 +1,4 @@
-import { Extension, type Editor } from "@tiptap/core";
+import type { Editor } from "@tiptap/core";
 import { EditorState, Selection, TextSelection } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
 import "katex/dist/katex.min.css";
@@ -9,6 +9,7 @@ import {
   parseMarkdownToTiptap,
   serializeTiptapToMarkdown,
 } from "../../lib/markdown";
+import { matchesShortcut } from "../../lib/shortcuts";
 import {
   getFoldState,
   importVaultAssetFromPath,
@@ -21,6 +22,7 @@ import {
   setFoldState,
 } from "../../lib/tauri";
 import { applyInNoteDiffHunksToEditor } from "../../lib/ai/inNoteDiff";
+import { useEditorStore } from "../../stores/editorStore";
 import { InNoteAiOverlay } from "../ai/InNoteAiOverlay";
 import { BubbleMenuBar } from "./BubbleMenuBar";
 import { DragHandleMenu } from "./DragHandleMenu";
@@ -241,6 +243,28 @@ export function NotionEditor({
   const handleInlineAiTriggerRef = useRef(handleInlineAiTrigger);
   handleInlineAiTriggerRef.current = handleInlineAiTrigger;
 
+  const triggerInlineAiFromEditor = useCallback((ed: Editor) => {
+    const { selection } = ed.state;
+    if (selection instanceof TextSelection && !selection.empty) {
+      handleInlineAiTriggerRef.current({
+        selectionText: ed.state.doc.textBetween(
+          selection.from,
+          selection.to,
+          "\n",
+        ),
+        range: { from: selection.from, to: selection.to },
+        mode: "selection",
+      });
+    } else {
+      const pos = selection.from;
+      handleInlineAiTriggerRef.current({
+        selectionText: "",
+        range: { from: pos, to: pos },
+        mode: "slash",
+      });
+    }
+  }, []);
+
   const initialDoc = useMemo(
     () => parseMarkdownToTiptap(initialRaw).doc,
     // Intentionally computed once for initial editor mount; subsequent syncs update view state directly.
@@ -292,93 +316,57 @@ export function NotionEditor({
       },
     });
 
-    const inlineAiShortcutExtension = Extension.create({
-      name: "inlineAiShortcut",
-      addKeyboardShortcuts() {
-        return {
-          "Mod-j": () => {
-            if (!this.editor.isEditable || this.editor.isDestroyed) {
-              return false;
-            }
-            const { selection } = this.editor.state;
-            if (selection instanceof TextSelection && !selection.empty) {
-              handleInlineAiTriggerRef.current({
-                selectionText: this.editor.state.doc.textBetween(
-                  selection.from,
-                  selection.to,
-                  "\n",
-                ),
-                range: { from: selection.from, to: selection.to },
-                mode: "selection",
-              });
-            } else {
-              const pos = selection.from;
-              handleInlineAiTriggerRef.current({
-                selectionText: "",
-                range: { from: pos, to: pos },
-                mode: "slash",
-              });
-            }
-            return true;
-          },
-        };
+    return createNotionExtensions({
+      getNotePath: () => notePathRef.current,
+      getVaultPath: () => vaultPathRef.current ?? null,
+      getNotesCatalog: () => notesCatalogRef.current,
+      onOpenWikilink: (target) => onOpenWikilinkRef.current?.(target),
+      onWikilinkSuggestionChange: (next) => {
+        setWikilinkState(next);
+        setWikilinkIndex(0);
       },
-    });
-
-    return [
-      ...createNotionExtensions({
-        getNotePath: () => notePathRef.current,
-        getVaultPath: () => vaultPathRef.current ?? null,
-        getNotesCatalog: () => notesCatalogRef.current,
-        onOpenWikilink: (target) => onOpenWikilinkRef.current?.(target),
-        onWikilinkSuggestionChange: (next) => {
-          setWikilinkState(next);
-          setWikilinkIndex(0);
-        },
-        onWikilinkSuggestionKeyDown: (event) => {
-          const current = wikilinkStateRef.current;
-          if (!current?.active || current.items.length === 0) {
-            return false;
-          }
-          if (event.key === "ArrowDown") {
-            event.preventDefault();
-            setWikilinkIndex((prev) => (prev + 1) % current.items.length);
-            return true;
-          }
-          if (event.key === "ArrowUp") {
-            event.preventDefault();
-            setWikilinkIndex(
-              (prev) => (prev - 1 + current.items.length) % current.items.length,
-            );
-            return true;
-          }
-          if (event.key === "Enter") {
-            event.preventDefault();
-            const item =
-              current.items[wikilinkIndexRef.current] ?? current.items[0];
-            if (item) {
-              current.selectItem(item);
-            }
-            return true;
-          }
+      onWikilinkSuggestionKeyDown: (event) => {
+        const current = wikilinkStateRef.current;
+        if (!current?.active || current.items.length === 0) {
           return false;
-        },
-        getRenderDatabaseBlock: () => renderDatabaseBlockRef.current,
-        onFoldChange: (collapsedIds) => {
-          userToggledFoldForNoteRef.current = notePathRef.current;
-          void setFoldState(notePathRef.current, collapsedIds);
-        },
-        onHeadingsChange: (headings) => {
-          onHeadingsChangeRef.current?.(headings);
-        },
-        onAiDiffInvalidated: () => {
-          setStandaloneDiffInvalidatedNonce((n) => n + 1);
-          onAiDiffInvalidatedRef.current?.();
-        },
-        slashExtension,
-      }),
-      inlineAiShortcutExtension,
-    ];
+        }
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setWikilinkIndex((prev) => (prev + 1) % current.items.length);
+          return true;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setWikilinkIndex(
+            (prev) => (prev - 1 + current.items.length) % current.items.length,
+          );
+          return true;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          const item =
+            current.items[wikilinkIndexRef.current] ?? current.items[0];
+          if (item) {
+            current.selectItem(item);
+          }
+          return true;
+        }
+        return false;
+      },
+      getRenderDatabaseBlock: () => renderDatabaseBlockRef.current,
+      onFoldChange: (collapsedIds) => {
+        userToggledFoldForNoteRef.current = notePathRef.current;
+        void setFoldState(notePathRef.current, collapsedIds);
+      },
+      onHeadingsChange: (headings) => {
+        onHeadingsChangeRef.current?.(headings);
+      },
+      onAiDiffInvalidated: () => {
+        setStandaloneDiffInvalidatedNonce((n) => n + 1);
+        onAiDiffInvalidatedRef.current?.();
+      },
+      slashExtension,
+    });
   }, []);
 
   const editor = useEditor({
@@ -386,6 +374,31 @@ export function NotionEditor({
     content: initialDoc,
     editable: !readOnly,
     immediatelyRender: true,
+    editorProps: {
+      handleKeyDown: (_view, event) => {
+        const currentEditor = editorInstanceRef.current;
+        if (
+          event.defaultPrevented ||
+          !currentEditor ||
+          currentEditor.isDestroyed ||
+          !currentEditor.isEditable
+        ) {
+          return false;
+        }
+        if (
+          typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+        ) {
+          return false;
+        }
+        if (!matchesShortcut(event, useEditorStore.getState().inNoteAiShortcut)) {
+          return false;
+        }
+        event.preventDefault();
+        triggerInlineAiFromEditor(currentEditor);
+        return true;
+      },
+    },
     onCreate: ({ editor: created }) => {
       editorInstanceRef.current = created;
       onEditorReadyRef.current?.(created);
@@ -732,35 +745,20 @@ export function NotionEditor({
           return;
         }
         if (
+          typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+        ) {
+          return;
+        }
+        if (
           !e.defaultPrevented &&
-          (e.ctrlKey || e.metaKey) &&
-          !e.shiftKey &&
-          !e.altKey &&
-          e.key.toLowerCase() === "j" &&
+          matchesShortcut(e, useEditorStore.getState().inNoteAiShortcut) &&
           editor &&
           !editor.isDestroyed &&
           editor.isEditable
         ) {
           e.preventDefault();
-          const { selection } = editor.state;
-          if (selection instanceof TextSelection && !selection.empty) {
-            handleInlineAiTrigger({
-              selectionText: editor.state.doc.textBetween(
-                selection.from,
-                selection.to,
-                "\n",
-              ),
-              range: { from: selection.from, to: selection.to },
-              mode: "selection",
-            });
-          } else {
-            const pos = selection.from;
-            handleInlineAiTrigger({
-              selectionText: "",
-              range: { from: pos, to: pos },
-              mode: "slash",
-            });
-          }
+          triggerInlineAiFromEditor(editor);
         }
       }}
       className={`mynotion-editor-root relative w-full ${className}`}

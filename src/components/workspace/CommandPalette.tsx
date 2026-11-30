@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { type SearchHit, searchNotes } from "../../lib/tauri";
+import { formatShortcutLabel } from "../../lib/shortcuts";
 import { useAiStore } from "../../stores/aiStore";
 import { useEditorStore } from "../../stores/editorStore";
 import { useVaultStore } from "../../stores/vaultStore";
@@ -66,6 +67,7 @@ export function CommandPalette({
   const toggleSidebar = useEditorStore((s) => s.toggleSidebar);
   const toggleRightDrawer = useEditorStore((s) => s.toggleRightDrawer);
   const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
+  const aiWorkspaceShortcut = useEditorStore((s) => s.aiWorkspaceShortcut);
 
   const notesCatalog = useVaultStore((s) => s.notesCatalog);
   const openNoteTab = useVaultStore((s) => s.openNoteTab);
@@ -104,7 +106,7 @@ export function CommandPalette({
       {
         id: "cmd:ai-workspace",
         label: "Open AI Workspace",
-        shortcut: "Ctrl+I",
+        shortcut: formatShortcutLabel(aiWorkspaceShortcut),
         icon: <Sparkles className="h-4 w-4" strokeWidth={1.6} />,
         run: () => {
           openAiHub(useAiStore.getState().activeSessionId);
@@ -232,6 +234,7 @@ export function CommandPalette({
 
     return list;
   }, [
+    aiWorkspaceShortcut,
     closeVault,
     createNote,
     flushSave,

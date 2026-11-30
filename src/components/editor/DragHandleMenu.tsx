@@ -10,6 +10,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { formatShortcutLabel } from "../../lib/shortcuts";
+import { useEditorStore } from "../../stores/editorStore";
 import { extractHeadingsWithFold, slugifyHeading } from "./extensions/HeadingFold";
 import { getNoteStem } from "./extensions/WikilinkNode";
 import type { InlineAiTrigger } from "./types";
@@ -241,6 +243,7 @@ export function DragHandleMenu({
   containerRef,
   onTriggerInlineAi,
 }: DragHandleMenuProps) {
+  const inNoteAiShortcut = useEditorStore((s) => s.inNoteAiShortcut);
   const [hovered, setHovered] = useState<HoveredBlock | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [showTurnInto, setShowTurnInto] = useState(false);
@@ -860,7 +863,7 @@ export function DragHandleMenu({
           <button
             type="button"
             role="menuitem"
-            title="Ask AI (Ctrl+J)"
+            title={`Ask AI (${formatShortcutLabel(inNoteAiShortcut)})`}
             onClick={handleAskAi}
             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-[var(--mn-accent)] transition-colors hover:bg-[var(--mn-accent-soft)]"
           >

@@ -17,6 +17,8 @@ describe("SettingsModal & GeneralSettings", () => {
       rightDrawerOpen: false,
       commandPaletteOpen: false,
       versionRetentionLimit: 30,
+      aiWorkspaceShortcut: "Ctrl+Shift+I",
+      inNoteAiShortcut: "Ctrl+J",
     });
     useEditorStore.getState().clearToast();
   });
@@ -217,5 +219,101 @@ describe("SettingsModal & GeneralSettings", () => {
     });
     expect(useEditorStore.getState().theme).toBe("light");
     expect(setGlobalSpy).toHaveBeenCalledWith("ui.theme", "light");
+  });
+
+  it("test_ai_keyboard_shortcuts_recorder_validation_escape_cancel_and_reset", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockImplementation(async (key) => {
+      if (key === "shortcuts.ai_workspace") return "Ctrl+Shift+I";
+      if (key === "shortcuts.in_note_ai") return "Ctrl+J";
+      return null;
+    });
+    const setGlobalSpy = vi
+      .spyOn(tauriApi, "setGlobalSetting")
+      .mockResolvedValue();
+    const onClose = vi.fn();
+
+    await act(async () => {
+      await useEditorStore.getState().hydrateUiSettings();
+    });
+
+    render(<SettingsModal open={true} initialTab="general" onClose={onClose} />);
+
+    const wsBtn = screen.getByRole("button", {
+      name: "Open AI Workspace shortcut",
+    });
+    const noteBtn = screen.getByRole("button", {
+      name: "In-Note AI shortcut",
+    });
+    expect(wsBtn.textContent).toContain("Ctrl+Shift+I");
+    expect(noteBtn.textContent).toContain("Ctrl+J");
+    expect(screen.queryByRole("button", { name: /Reset defaults/i })).toBeNull();
+
+    // 1. Click to record, then Escape cancels recording WITHOUT closing SettingsModal
+    fireEvent.click(wsBtn);
+    expect(wsBtn.textContent).toContain("Press shortcut... (Esc to cancel)");
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(wsBtn.textContent).toContain("Ctrl+Shift+I");
+
+    // 2. Recording bare key, reserved Ctrl+C, or duplicate Ctrl+J shows inline error & rejects save
+    fireEvent.click(wsBtn);
+    await act(async () => {
+      fireEvent.keyDown(wsBtn, { key: "a", code: "KeyA" });
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/Ctrl|Alt|F1/i);
+    expect(setGlobalSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.keyDown(wsBtn, { key: "c", code: "KeyC", ctrlKey: true });
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/reserved/i);
+    expect(setGlobalSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.keyDown(wsBtn, { key: "j", code: "KeyJ", ctrlKey: true });
+    });
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(setGlobalSpy).not.toHaveBeenCalled();
+
+    // 3. Valid custom shortcut Alt+A saves immediately and reveals Reset + Reset defaults
+    await act(async () => {
+      fireEvent.keyDown(wsBtn, { key: "a", code: "KeyA", altKey: true });
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(setGlobalSpy).toHaveBeenCalledWith("shortcuts.ai_workspace", "Alt+A");
+    expect(useEditorStore.getState().aiWorkspaceShortcut).toBe("Alt+A");
+    expect(wsBtn.textContent).toContain("Alt+A");
+
+    // 4. Record custom In-Note AI shortcut Alt+J (using macOS Option+J glyph + KeyJ code)
+    fireEvent.click(noteBtn);
+    await act(async () => {
+      fireEvent.keyDown(noteBtn, { key: "∆", code: "KeyJ", altKey: true });
+    });
+    expect(setGlobalSpy).toHaveBeenCalledWith("shortcuts.in_note_ai", "Alt+J");
+    expect(useEditorStore.getState().inNoteAiShortcut).toBe("Alt+J");
+    expect(noteBtn.textContent).toContain("Alt+J");
+
+    // 5. Per-row Reset restores Open AI Workspace only
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Reset Open AI Workspace shortcut" }),
+      );
+    });
+    expect(useEditorStore.getState().aiWorkspaceShortcut).toBe("Ctrl+Shift+I");
+    expect(useEditorStore.getState().inNoteAiShortcut).toBe("Alt+J");
+
+    // 6. Reset defaults restores all shortcuts to default
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Reset defaults/i }));
+    });
+    expect(useEditorStore.getState().aiWorkspaceShortcut).toBe("Ctrl+Shift+I");
+    expect(useEditorStore.getState().inNoteAiShortcut).toBe("Ctrl+J");
+    expect(setGlobalSpy).toHaveBeenCalledWith(
+      "shortcuts.in_note_ai",
+      "Ctrl+J",
+    );
   });
 });

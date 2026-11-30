@@ -142,6 +142,8 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       commandPaletteOpen: false,
       headingsByTab: {},
       focusTitleTabId: null,
+      aiWorkspaceShortcut: "Ctrl+Shift+I",
+      inNoteAiShortcut: "Ctrl+J",
     });
     useEditorStore.getState().clearToast();
   });
@@ -2045,5 +2047,186 @@ describe("AiWorkspaceView, Destructive Delete Card & Full-Canvas AI Hub", () => 
       kind: "ai_hub",
       sessionId: "sess-once-2",
     });
+  });
+
+  it("wires custom aiWorkspaceShortcut & inNoteAiShortcut dynamically across WorkspaceLayout, Sidebar, CommandPalette & mounted ProseMirror", async () => {
+    setupCommonWorkspaceMocks();
+    const setGlobalSpy = vi
+      .spyOn(tauriApi, "setGlobalSetting")
+      .mockResolvedValue();
+
+    useVaultStore.setState({
+      vaultPath: "D:/VaultA",
+      vaultHash: "hash-a",
+      notesCatalog: [
+        {
+          relPath: "notes/alpha.md",
+          title: "Alpha Note",
+          icon: null,
+          fileStem: "alpha",
+        },
+      ],
+      openTabs: [
+        {
+          id: "tab-alpha",
+          relPath: "notes/alpha.md",
+          title: "Alpha Note",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "# Alpha Note\n\nhello world\n",
+          savedContent: "# Alpha Note\n\nhello world\n",
+          diskHash: "h-alpha",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-alpha",
+      navCurrent: { kind: "note", relPath: "notes/alpha.md" },
+    });
+
+    const { container } = render(<WorkspaceLayout />);
+
+    const proseMirror = await waitFor(() => {
+      const el = container.querySelector(".ProseMirror") as HTMLElement | null;
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // 1. Customize AI Workspace -> Alt+A and In-Note AI -> Alt+J
+    await act(async () => {
+      await useEditorStore.getState().setAiWorkspaceShortcut("Alt+A");
+      await useEditorStore.getState().setInNoteAiShortcut("Alt+J");
+    });
+    expect(setGlobalSpy).toHaveBeenCalledWith("shortcuts.ai_workspace", "Alt+A");
+    expect(setGlobalSpy).toHaveBeenCalledWith("shortcuts.in_note_ai", "Alt+J");
+
+    // Sidebar and CommandPalette show Alt+A dynamically
+    const sidebar = screen.getByRole("complementary", { name: "Vault Sidebar" });
+    const sidebarAiBtn = within(sidebar).getByRole("button", { name: /^AI$/i });
+    expect(sidebarAiBtn.textContent).toContain("Alt+A");
+    expect(sidebarAiBtn.getAttribute("title")).toBe("Open AI Workspace (Alt+A)");
+
+    act(() => {
+      useEditorStore.getState().setCommandPaletteOpen(true);
+    });
+    const paletteItem = await screen.findByRole("button", {
+      name: /Open AI Workspace/i,
+    });
+    expect(paletteItem.textContent).toContain("Alt+A");
+    act(() => {
+      useEditorStore.getState().setCommandPaletteOpen(false);
+    });
+
+    // 2. Old Ctrl+Shift+I / bare Ctrl+I no longer open AI Hub; new Alt+A toggles AI Hub even inside ProseMirror
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "I", ctrlKey: true, shiftKey: true });
+      fireEvent.keyDown(window, { key: "i", ctrlKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+
+    await act(async () => {
+      fireEvent.keyDown(proseMirror, {
+        key: "a",
+        code: "KeyA",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "a", code: "KeyA", altKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+
+    // 3. Alt+J triggers In-Note AI from outside ProseMirror (window fallback); old Ctrl+J does not
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+    });
+    expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "j", code: "KeyJ", altKey: true });
+    });
+    expect(
+      await screen.findByRole("dialog", { name: "笔记 AI 助手" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole("dialog", { name: "笔记 AI 助手" }), {
+        key: "Escape",
+      });
+    });
+    expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
+
+    // 4. Setting aiWorkspaceShortcut explicitly to Ctrl+I honors Ctrl+I everywhere (even inside ProseMirror)
+    const activeProseMirror = container.querySelector(
+      ".ProseMirror",
+    ) as HTMLElement;
+    expect(activeProseMirror).toBeTruthy();
+    await act(async () => {
+      await useEditorStore.getState().setAiWorkspaceShortcut("Ctrl+I");
+    });
+    await act(async () => {
+      fireEvent.keyDown(activeProseMirror, {
+        key: "i",
+        code: "KeyI",
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(true);
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "i", code: "KeyI", ctrlKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+
+    // 5. Resetting AI Workspace to default Ctrl+Shift+I while In-Note AI is Ctrl+I lets Ctrl+I trigger In-Note AI cleanly
+    await act(async () => {
+      await useEditorStore.getState().resetAiShortcuts();
+      await useEditorStore.getState().setInNoteAiShortcut("Ctrl+I");
+    });
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "i", code: "KeyI", ctrlKey: true });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(
+      await screen.findByRole("dialog", { name: "笔记 AI 助手" }),
+    ).toBeTruthy();
+
+    // Close In-Note AI overlay, open Settings -> General, and confirm recording never fires global AI shortcuts or closes Settings on Escape
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole("dialog", { name: "笔记 AI 助手" }), {
+        key: "Escape",
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    const recordWsBtn = await screen.findByRole("button", {
+      name: "Open AI Workspace shortcut",
+    });
+    fireEvent.click(recordWsBtn);
+    await act(async () => {
+      fireEvent.keyDown(recordWsBtn, {
+        key: "I",
+        code: "KeyI",
+        ctrlKey: true,
+        shiftKey: true,
+      });
+    });
+    expect(useVaultStore.getState().aiHubOpen).toBe(false);
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeTruthy();
+
+    fireEvent.click(recordWsBtn);
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeTruthy();
   });
 });

@@ -32,6 +32,16 @@ export function SettingsModal({
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) {
+        return;
+      }
+      if (
+        e.key === "Escape" &&
+        typeof document !== "undefined" &&
+        document.querySelector('[data-shortcut-recording="true"]') !== null
+      ) {
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();

@@ -19,6 +19,8 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { TableTextAlign } from "../../lib/markdown/types";
+import { formatShortcutLabel } from "../../lib/shortcuts";
+import { useEditorStore } from "../../stores/editorStore";
 import type { InlineAiTrigger } from "./types";
 
 export interface BubbleMenuBarProps {
@@ -118,6 +120,7 @@ export function BubbleMenuBar({
   notePath,
   onTriggerInlineAi,
 }: BubbleMenuBarProps) {
+  const inNoteAiShortcut = useEditorStore((s) => s.inNoteAiShortcut);
   const [openMenu, setOpenMenu] = useState<
     "turnInto" | "color" | "highlight" | "link" | null
   >(null);
@@ -259,7 +262,7 @@ export function BubbleMenuBar({
       <div className="mynotion-bubble-menu mn-animate-pop relative flex flex-wrap items-center gap-0.5 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] px-1.5 py-1 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
         <button
           type="button"
-          title="Ask AI (Ctrl+J)"
+          title={`Ask AI (${formatShortcutLabel(inNoteAiShortcut)})`}
           onMouseDown={(e) => e.preventDefault()}
           onClick={handleAskAi}
           className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium text-[var(--mn-accent)] transition-colors hover:bg-[var(--mn-accent-soft)]"
