@@ -22,6 +22,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FETCH_BODY_BYTES: usize = 1536 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const MIN_PREFERRED_CONTAINER_CHARS: usize = 200;
+const MAX_SUB_BUFFER_DEPTH: usize = 128;
 
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
@@ -701,6 +702,12 @@ fn validate_url_and_host<'a>(url: &'a Url, ctx: &SsrfCheckContext) -> Result<Hos
         ));
     }
 
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "Blocked URL (SSRF protection): embedded URL credentials are not allowed".to_string(),
+        );
+    }
+
     let port = url.port_or_known_default().unwrap_or(80);
     let host = url
         .host()
@@ -958,7 +965,7 @@ async fn web_fetch_with_ctx(
         };
 
         let status = resp.status();
-        if status.is_redirection() {
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             let loc_val = resp
                 .headers()
                 .get(LOCATION)
@@ -1095,123 +1102,194 @@ fn extract_best_container(doc: &Html, selector: &Selector) -> Option<String> {
     best.map(|(_, text)| text)
 }
 
-fn extract_from_element(el: ElementRef<'_>, skip_chrome: bool) -> String {
-    let mut raw = String::new();
-    walk_element(el, skip_chrome, false, &mut raw);
-    normalize_extracted_lines(&raw)
+enum WalkFrame<'a> {
+    Element(ElementRef<'a>),
+    Text(&'a str),
+    Emit(&'static str),
+    FinishHeading { level: usize, saved_pre_depth: usize },
+    FinishListItem { saved_pre_depth: usize },
+    FinishPre,
 }
 
-fn walk_element(el: ElementRef<'_>, skip_chrome: bool, in_pre: bool, out: &mut String) {
-    let tag = el.value().name();
-
-    if matches!(
-        tag,
-        "script" | "style" | "noscript" | "svg" | "template" | "iframe" | "head"
-    ) {
-        return;
-    }
-
-    if skip_chrome && matches!(tag, "nav" | "footer" | "aside") {
-        return;
-    }
-
-    match tag {
-        "br" => {
-            out.push('\n');
-            return;
-        }
-        "hr" => {
-            out.push_str("\n\n---\n\n");
-            return;
-        }
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-            let level = tag.as_bytes()[1].saturating_sub(b'0') as usize;
-            let mut inner = String::new();
-            walk_children(el, skip_chrome, false, &mut inner);
-            let cleaned = collapse_inline_whitespace(&inner);
-            if !cleaned.is_empty() {
-                out.push_str("\n\n");
-                for _ in 0..level {
-                    out.push('#');
-                }
-                out.push(' ');
-                out.push_str(&cleaned);
-                out.push_str("\n\n");
-            }
-            return;
-        }
-        "li" => {
-            let mut inner = String::new();
-            walk_children(el, skip_chrome, false, &mut inner);
-            let cleaned = normalize_extracted_lines(&inner);
-            if !cleaned.is_empty() {
-                out.push_str("\n- ");
-                out.push_str(&cleaned);
-                out.push('\n');
-            }
-            return;
-        }
-        "pre" => {
-            let mut inner = String::new();
-            walk_children(el, skip_chrome, true, &mut inner);
-            if !inner.trim().is_empty() {
-                out.push_str("\n\n");
-                out.push_str(&inner);
-                out.push_str("\n\n");
-            }
-            return;
-        }
-        "td" | "th" => {
-            if let Some(last_line) = out.rsplit('\n').next() {
-                if !last_line.trim().is_empty() {
-                    out.push_str(" | ");
-                }
-            }
-            walk_children(el, skip_chrome, in_pre, out);
-            return;
-        }
-        _ => {}
-    }
-
-    let is_paragraph_block = matches!(tag, "p" | "blockquote" | "section" | "article");
-    let is_line_block = matches!(
-        tag,
-        "div" | "tr" | "ul" | "ol" | "table" | "header" | "main" | "figure" | "figcaption" | "dt" | "dd"
-    );
-
-    if is_paragraph_block {
-        out.push_str("\n\n");
-    } else if is_line_block {
-        out.push('\n');
-    }
-
-    walk_children(el, skip_chrome, in_pre, out);
-
-    if is_paragraph_block {
-        out.push_str("\n\n");
-    } else if is_line_block {
-        out.push('\n');
-    }
-}
-
-fn walk_children(el: ElementRef<'_>, skip_chrome: bool, in_pre: bool, out: &mut String) {
-    for child in el.children() {
+fn push_children_reversed<'a>(el: ElementRef<'a>, stack: &mut Vec<WalkFrame<'a>>) {
+    for child in el.children().rev() {
         match child.value() {
-            Node::Text(text) => {
-                if in_pre {
-                    out.push_str(text);
-                } else {
-                    push_inline_text(out, text);
-                }
-            }
+            Node::Text(text) => stack.push(WalkFrame::Text(text)),
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    walk_element(child_el, skip_chrome, in_pre, out);
+                    stack.push(WalkFrame::Element(child_el));
                 }
             }
             _ => {}
         }
     }
+}
+
+fn extract_from_element(root: ElementRef<'_>, skip_chrome: bool) -> String {
+    let mut buffers: Vec<String> = vec![String::new()];
+    let mut pre_depth: usize = 0;
+    let mut stack: Vec<WalkFrame<'_>> = vec![WalkFrame::Element(root)];
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            WalkFrame::Text(text) => {
+                let out = buffers.last_mut().expect("at least root buffer");
+                if pre_depth > 0 {
+                    out.push_str(text);
+                } else {
+                    push_inline_text(out, text);
+                }
+            }
+            WalkFrame::Emit(literal) => {
+                buffers
+                    .last_mut()
+                    .expect("at least root buffer")
+                    .push_str(literal);
+            }
+            WalkFrame::FinishHeading {
+                level,
+                saved_pre_depth,
+            } => {
+                pre_depth = saved_pre_depth;
+                let inner = buffers.pop().expect("matching heading buffer");
+                let cleaned = collapse_inline_whitespace(&inner);
+                if !cleaned.is_empty() {
+                    let out = buffers.last_mut().expect("at least root buffer");
+                    out.push_str("\n\n");
+                    for _ in 0..level {
+                        out.push('#');
+                    }
+                    out.push(' ');
+                    out.push_str(&cleaned);
+                    out.push_str("\n\n");
+                }
+            }
+            WalkFrame::FinishListItem { saved_pre_depth } => {
+                pre_depth = saved_pre_depth;
+                let inner = buffers.pop().expect("matching list item buffer");
+                let cleaned = normalize_extracted_lines(&inner);
+                if !cleaned.is_empty() {
+                    let out = buffers.last_mut().expect("at least root buffer");
+                    out.push_str("\n- ");
+                    out.push_str(&cleaned);
+                    out.push('\n');
+                }
+            }
+            WalkFrame::FinishPre => {
+                pre_depth = pre_depth.saturating_sub(1);
+                let inner = buffers.pop().expect("matching pre buffer");
+                if !inner.trim().is_empty() {
+                    let out = buffers.last_mut().expect("at least root buffer");
+                    out.push_str("\n\n");
+                    out.push_str(&inner);
+                    out.push_str("\n\n");
+                }
+            }
+            WalkFrame::Element(el) => {
+                let tag = el.value().name();
+
+                if matches!(
+                    tag,
+                    "script" | "style" | "noscript" | "svg" | "template" | "iframe" | "head"
+                ) {
+                    continue;
+                }
+
+                if skip_chrome && matches!(tag, "nav" | "footer" | "aside") {
+                    continue;
+                }
+
+                match tag {
+                    "br" => {
+                        buffers.last_mut().expect("at least root buffer").push('\n');
+                        continue;
+                    }
+                    "hr" => {
+                        buffers
+                            .last_mut()
+                            .expect("at least root buffer")
+                            .push_str("\n\n---\n\n");
+                        continue;
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                        if buffers.len() < MAX_SUB_BUFFER_DEPTH =>
+                    {
+                        let level = tag.as_bytes()[1].saturating_sub(b'0') as usize;
+                        let saved_pre_depth = pre_depth;
+                        pre_depth = 0;
+                        buffers.push(String::new());
+                        stack.push(WalkFrame::FinishHeading {
+                            level,
+                            saved_pre_depth,
+                        });
+                        push_children_reversed(el, &mut stack);
+                        continue;
+                    }
+                    "li" if buffers.len() < MAX_SUB_BUFFER_DEPTH => {
+                        let saved_pre_depth = pre_depth;
+                        pre_depth = 0;
+                        buffers.push(String::new());
+                        stack.push(WalkFrame::FinishListItem { saved_pre_depth });
+                        push_children_reversed(el, &mut stack);
+                        continue;
+                    }
+                    "pre" if buffers.len() < MAX_SUB_BUFFER_DEPTH => {
+                        pre_depth += 1;
+                        buffers.push(String::new());
+                        stack.push(WalkFrame::FinishPre);
+                        push_children_reversed(el, &mut stack);
+                        continue;
+                    }
+                    "td" | "th" => {
+                        let out = buffers.last_mut().expect("at least root buffer");
+                        if out
+                            .rsplit('\n')
+                            .next()
+                            .is_some_and(|last_line| !last_line.trim().is_empty())
+                        {
+                            out.push_str(" | ");
+                        }
+                        push_children_reversed(el, &mut stack);
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                let is_paragraph_block = matches!(tag, "p" | "blockquote" | "section" | "article");
+                let is_line_block = matches!(
+                    tag,
+                    "div"
+                        | "tr"
+                        | "ul"
+                        | "ol"
+                        | "li"
+                        | "table"
+                        | "header"
+                        | "main"
+                        | "figure"
+                        | "figcaption"
+                        | "dt"
+                        | "dd"
+                );
+
+                if is_paragraph_block {
+                    buffers
+                        .last_mut()
+                        .expect("at least root buffer")
+                        .push_str("\n\n");
+                    stack.push(WalkFrame::Emit("\n\n"));
+                } else if is_line_block {
+                    buffers.last_mut().expect("at least root buffer").push('\n');
+                    stack.push(WalkFrame::Emit("\n"));
+                }
+
+                push_children_reversed(el, &mut stack);
+            }
+        }
+    }
+
+    let raw = buffers.pop().unwrap_or_default();
+    normalize_extracted_lines(&raw)
 }
 
 fn push_inline_text(out: &mut String, text: &str) {
@@ -1487,6 +1565,53 @@ mod tests {
         assert_eq!(chrome_content, "Only navigation text");
     }
 
+    #[test]
+    fn test_extract_readable_html_handles_deeply_nested_dom_without_stack_overflow() {
+        let html = format!(
+            "<html><head><title>Deep</title></head><body>{}<p>ok</p>{}</body></html>",
+            "<div>".repeat(5_000),
+            "</div>".repeat(5_000)
+        );
+        let (title, content) = extract_readable_html(&html);
+        assert_eq!(title.as_deref(), Some("Deep"));
+        assert_eq!(content, "ok");
+    }
+
+    #[test]
+    fn test_parse_rss_items_handles_malformed_xml_and_edge_case_entities() {
+        // Invalid/out-of-range/surrogate/NUL entities are preserved safely without panicking.
+        let edge_entities = r#"<rss><channel>
+          <item/>
+          <items><item><title>Ignored wrapper</title></item></items>
+          <item>
+            <title>Edge &#0; &#xD800; &#xDFFF; &#x110000; &#999999999999; &#; &#x; OK</title>
+            <link>https://example.com/edge</link>
+            <description>Malformed &lt;div attr="unclosed and valid &#65;</description>
+          </item>
+          <item>
+            <title><![CDATA[Unclosed CDATA without terminator
+            <link>https://example.com/never-closed</link>
+          </item>
+        </channel></rss>"#;
+
+        let items = parse_rss_items(edge_entities, 10);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, "https://example.com/edge");
+        assert!(items[0].title.contains("&#0;"));
+        assert!(items[0].title.contains("&#xD800;"));
+        assert!(items[0].title.contains("&#x110000;"));
+        assert!(items[0].title.contains("&#999999999999;"));
+        assert!(items[0].title.contains("OK"));
+        assert!(items[0].snippet.contains("valid A"));
+
+        // Unclosed top-level CDATA, unclosed comments, and truncated tags never panic.
+        assert!(parse_rss_items("<rss><channel><![CDATA[unclosed forever", 5).is_empty());
+        assert!(parse_rss_items("<rss><channel><!-- unclosed comment forever", 5).is_empty());
+        assert!(parse_rss_items("<rss><item><title><!-- unclosed inside item</item>", 5).is_empty());
+        assert!(parse_rss_items("<rss><item attr=\"unclosed><title>X</title>", 5).is_empty());
+        assert!(parse_rss_items("<rss><item><title>No close tag<link>https://a.test", 5).is_empty());
+    }
+
     #[tokio::test]
     async fn test_web_fetch_blocks_ssrf_targets_and_redirect_hops() {
         let blocked_urls = [
@@ -1505,6 +1630,9 @@ mod tests {
             "http://[::ffff:127.0.0.1]/mapped",
             "http://0x7f000001/hex",
             "http://2130706433/int",
+            "http://user:pass@example.com/",
+            "http://user@example.com/private",
+            "http://:secret@example.com/private",
         ];
 
         for target in blocked_urls {
@@ -1541,6 +1669,11 @@ mod tests {
                     &[("Location", "file:///etc/passwd")],
                     b"",
                 ),
+                "/redir-creds" => http_response(
+                    "302 Found",
+                    &[("Location", "http://user:pass@example.com/secret")],
+                    b"",
+                ),
                 _ => http_response("200 OK", &[("Content-Type", "text/plain")], b"ok"),
             }
         })
@@ -1566,6 +1699,15 @@ mod tests {
                 .as_ref()
                 .is_err_and(|err| err.contains("Blocked URL")),
             "expected SSRF block on redirect to file://, got {redir_scheme:?}"
+        );
+
+        let redir_creds =
+            web_fetch_with_ctx(&format!("http://127.0.0.1:{port}/redir-creds"), None, &ctx).await;
+        assert!(
+            redir_creds
+                .as_ref()
+                .is_err_and(|err| err.contains("embedded URL credentials")),
+            "expected SSRF block on redirect to credentialed URL, got {redir_creds:?}"
         );
 
         // Dual-stack DNS answer containing any blocked IP is rejected.
@@ -1746,6 +1888,7 @@ mod tests {
                     b"%PDF-1.7 binary content",
                 ),
                 "/missing" => http_response("404 Not Found", &[("Content-Type", "text/plain")], b"nope"),
+                "/use-proxy" => http_response("305 Use Proxy", &[("Location", "/article")], b""),
                 "/hop0" => http_response("302 Found", &[("Location", "/hop1")], b""),
                 "/hop1" => http_response("302 Found", &[("Location", "/hop2")], b""),
                 "/hop2" => http_response("302 Found", &[("Location", "/hop3")], b""),
@@ -1852,6 +1995,16 @@ mod tests {
         assert_eq!(huge.title.as_deref(), Some("Huge Page"));
         assert!(huge.truncated);
         assert_eq!(huge.content.chars().count(), 24_000);
+
+        // 8. Non-redirect 3xx status (e.g., 305 Use Proxy) is NOT followed as a redirect.
+        let use_proxy =
+            web_fetch_with_ctx(&format!("http://127.0.0.1:{port}/use-proxy"), None, &ctx).await;
+        assert!(
+            use_proxy
+                .as_ref()
+                .is_err_and(|err| err.contains("305")),
+            "expected 305 to not be followed as a redirect, got {use_proxy:?}"
+        );
 
         handle.abort();
     }

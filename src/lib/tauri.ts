@@ -863,6 +863,12 @@ export async function fetchBookmarkMetadata(url: string): Promise<BookmarkMetada
   return invoke<BookmarkMetadata>("fetch_bookmark_metadata", { url });
 }
 
+function sanitizeOptionalUint(value: number | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(0, Math.round(value))
+    : null;
+}
+
 /**
  * Search the public web via Rust's Bing RSS backend (with automatic fallback).
  */
@@ -875,7 +881,7 @@ export async function webSearch(
   }
   return invoke<WebSearchResponse>("web_search", {
     query,
-    limit: limit ?? null,
+    limit: sanitizeOptionalUint(limit),
   });
 }
 
@@ -891,7 +897,7 @@ export async function webFetch(
   }
   return invoke<WebFetchResponse>("web_fetch", {
     url,
-    maxChars: maxChars ?? null,
+    maxChars: sanitizeOptionalUint(maxChars),
   });
 }
 
