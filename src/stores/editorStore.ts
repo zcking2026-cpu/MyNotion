@@ -1,10 +1,21 @@
 import type { Editor } from "@tiptap/core";
 import { create } from "zustand";
 import type { TocHeading } from "../components/editor/types";
-import { getGlobalSetting, setGlobalSetting } from "../lib/tauri";
+import {
+  getGlobalSetting,
+  setGlobalSetting,
+  setVersionRetentionLimit as apiSetVersionRetentionLimit,
+} from "../lib/tauri";
 
 export type NotionTheme = "light" | "dark";
 export type RightDrawerTab = "outline" | "backlinks";
+
+export const DEFAULT_VERSION_RETENTION_LIMIT = 30;
+
+function clampVersionRetentionLimit(limit: number): number {
+  const safe = Number.isFinite(limit) ? limit : DEFAULT_VERSION_RETENTION_LIMIT;
+  return Math.max(5, Math.min(200, Math.round(safe)));
+}
 
 export interface StatusToast {
   message: string;
@@ -21,12 +32,16 @@ export interface EditorUiState {
   commandPaletteOpen: boolean;
   headingsByTab: Record<string, TocHeading[]>;
   statusToast: StatusToast | null;
+  versionRetentionLimit: number;
+  focusTitleTabId: string | null;
 
   hydrateUiSettings: () => Promise<void>;
   hydrateTheme: () => Promise<void>;
   setTheme: (theme: NotionTheme) => Promise<void>;
   toggleTheme: () => Promise<void>;
   setTabsEnabled: (enabled: boolean) => Promise<void>;
+  setVersionRetentionLimit: (limit: number) => Promise<void>;
+  setFocusTitleTabId: (id: string | null) => void;
   setSidebarOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setRightDrawerOpen: (open: boolean) => void;
@@ -104,22 +119,37 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
   commandPaletteOpen: false,
   headingsByTab: {},
   statusToast: null,
+  versionRetentionLimit: DEFAULT_VERSION_RETENTION_LIMIT,
+  focusTitleTabId: null,
 
   hydrateUiSettings: async () => {
     try {
-      const [savedTheme, savedTabs] = await Promise.all([
+      const [savedTheme, savedTabs, savedVersionLimit] = await Promise.all([
         getGlobalSetting("ui.theme"),
         getGlobalSetting("ui.tabs_enabled"),
+        getGlobalSetting("versions.max_per_note"),
       ]);
       const nextTheme: NotionTheme = savedTheme === "dark" ? "dark" : "light";
       const nextTabsEnabled = savedTabs === "true";
+      const parsedLimit =
+        savedVersionLimit !== null
+          ? Number.parseInt(savedVersionLimit, 10)
+          : Number.NaN;
+      const nextVersionRetentionLimit = Number.isFinite(parsedLimit)
+        ? clampVersionRetentionLimit(parsedLimit)
+        : DEFAULT_VERSION_RETENTION_LIMIT;
       applyThemeToDocument(nextTheme);
       const state = get();
       if (
         state.theme !== nextTheme ||
-        state.tabsEnabled !== nextTabsEnabled
+        state.tabsEnabled !== nextTabsEnabled ||
+        state.versionRetentionLimit !== nextVersionRetentionLimit
       ) {
-        set({ theme: nextTheme, tabsEnabled: nextTabsEnabled });
+        set({
+          theme: nextTheme,
+          tabsEnabled: nextTabsEnabled,
+          versionRetentionLimit: nextVersionRetentionLimit,
+        });
       }
     } catch {
       applyThemeToDocument("light");
@@ -153,6 +183,25 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
       // Ignore persistence error outside Tauri
     }
   },
+
+  setVersionRetentionLimit: async (limit: number) => {
+    const clamped = clampVersionRetentionLimit(limit);
+    set({ versionRetentionLimit: clamped });
+    try {
+      const persisted = await apiSetVersionRetentionLimit(clamped);
+      if (
+        typeof persisted === "number" &&
+        Number.isFinite(persisted) &&
+        persisted !== get().versionRetentionLimit
+      ) {
+        set({ versionRetentionLimit: clampVersionRetentionLimit(persisted) });
+      }
+    } catch {
+      // Ignore persistence error outside Tauri
+    }
+  },
+
+  setFocusTitleTabId: (id: string | null) => set({ focusTitleTabId: id }),
 
   setSidebarOpen: (open: boolean) => set({ sidebarOpen: open }),
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),

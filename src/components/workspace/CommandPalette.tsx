@@ -1,8 +1,12 @@
 import {
+  ChevronLeft,
+  ChevronRight,
   Columns2,
+  Download,
   FilePlus,
   FileText,
   FolderOpen,
+  History,
   ListTree,
   Moon,
   PanelLeft,
@@ -12,13 +16,15 @@ import {
   Sun,
   Terminal,
 } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { type SearchHit, searchNotes } from "../../lib/tauri";
 import { useEditorStore } from "../../stores/editorStore";
 import { useVaultStore } from "../../stores/vaultStore";
 
 export interface CommandPaletteProps {
   onOpenSettings?: () => void;
+  onOpenHistory?: () => void;
+  onOpenExport?: () => void;
 }
 
 interface PaletteCommand {
@@ -46,13 +52,18 @@ function renderHighlightedSnippet(rawSnippet: string): ReactNode {
   });
 }
 
-export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
+export function CommandPalette({
+  onOpenSettings,
+  onOpenHistory,
+  onOpenExport,
+}: CommandPaletteProps) {
   const commandPaletteOpen = useEditorStore((s) => s.commandPaletteOpen);
   const setCommandPaletteOpen = useEditorStore((s) => s.setCommandPaletteOpen);
   const theme = useEditorStore((s) => s.theme);
   const toggleTheme = useEditorStore((s) => s.toggleTheme);
   const toggleSidebar = useEditorStore((s) => s.toggleSidebar);
   const toggleRightDrawer = useEditorStore((s) => s.toggleRightDrawer);
+  const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
 
   const notesCatalog = useVaultStore((s) => s.notesCatalog);
   const openNoteTab = useVaultStore((s) => s.openNoteTab);
@@ -60,10 +71,13 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
   const toggleSplitPane = useVaultStore((s) => s.toggleSplitPane);
   const flushSave = useVaultStore((s) => s.flushSave);
   const closeVault = useVaultStore((s) => s.closeVault);
+  const navigateBack = useVaultStore((s) => s.navigateBack);
+  const navigateForward = useVaultStore((s) => s.navigateForward);
 
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const selectedBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!commandPaletteOpen) {
@@ -89,7 +103,10 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
         label: "Create New Note",
         icon: <FilePlus className="h-4 w-4" strokeWidth={1.6} />,
         run: async () => {
-          await createNote("", "Untitled");
+          const created = await createNote("", "Untitled");
+          if (created) {
+            setFocusTitleTabId(created.id);
+          }
         },
       },
       {
@@ -99,6 +116,24 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
         icon: <Save className="h-4 w-4" strokeWidth={1.6} />,
         run: async () => {
           await flushSave();
+        },
+      },
+      {
+        id: "cmd:nav-back",
+        label: "Go Back",
+        shortcut: "Alt+Left",
+        icon: <ChevronLeft className="h-4 w-4" strokeWidth={1.6} />,
+        run: async () => {
+          await navigateBack();
+        },
+      },
+      {
+        id: "cmd:nav-forward",
+        label: "Go Forward",
+        shortcut: "Alt+Right",
+        icon: <ChevronRight className="h-4 w-4" strokeWidth={1.6} />,
+        run: async () => {
+          await navigateForward();
         },
       },
       {
@@ -150,6 +185,28 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
       },
     ];
 
+    if (onOpenHistory) {
+      list.push({
+        id: "cmd:history",
+        label: "Version History",
+        icon: <History className="h-4 w-4" strokeWidth={1.6} />,
+        run: () => {
+          onOpenHistory();
+        },
+      });
+    }
+
+    if (onOpenExport) {
+      list.push({
+        id: "cmd:export",
+        label: "Export Current Note...",
+        icon: <Download className="h-4 w-4" strokeWidth={1.6} />,
+        run: () => {
+          onOpenExport();
+        },
+      });
+    }
+
     if (onOpenSettings) {
       list.push({
         id: "cmd:settings",
@@ -166,7 +223,12 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
     closeVault,
     createNote,
     flushSave,
+    navigateBack,
+    navigateForward,
+    onOpenExport,
+    onOpenHistory,
     onOpenSettings,
+    setFocusTitleTabId,
     theme,
     toggleRightDrawer,
     toggleSidebar,
@@ -235,6 +297,13 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
     setSelectedIndex(0);
   }, [entries.length, query]);
 
+  useEffect(() => {
+    if (!commandPaletteOpen) {
+      return;
+    }
+    selectedBtnRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [commandPaletteOpen, selectedIndex, entries.length]);
+
   if (!commandPaletteOpen) {
     return null;
   }
@@ -262,7 +331,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
       }}
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/25 px-4 pt-20 backdrop-blur-xs"
     >
-      <div className="w-full max-w-xl overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+      <div className="mn-animate-pop w-full max-w-xl overflow-hidden rounded-2xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
         <div className="flex items-center gap-2.5 border-b border-[var(--mn-border)] px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-[var(--mn-muted)]" strokeWidth={1.6} />
           <input
@@ -313,6 +382,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
                 return (
                   <button
                     key={`note:${hit.rel_path}`}
+                    ref={isSelected ? selectedBtnRef : undefined}
                     type="button"
                     onMouseEnter={() => setSelectedIndex(idx)}
                     onClick={() => executeEntry(entry)}
@@ -363,6 +433,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
               return (
                 <button
                   key={cmd.id}
+                  ref={isSelected ? selectedBtnRef : undefined}
                   type="button"
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onClick={() => executeEntry(entry)}

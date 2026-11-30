@@ -75,14 +75,11 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
   const toggleTheme = useEditorStore((s) => s.toggleTheme);
   const setSidebarOpen = useEditorStore((s) => s.setSidebarOpen);
   const setCommandPaletteOpen = useEditorStore((s) => s.setCommandPaletteOpen);
+  const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
   const showToast = useEditorStore((s) => s.showToast);
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
-  const [creatingTarget, setCreatingTarget] = useState<{ dirRel: string } | null>(
-    null,
-  );
-  const [createDraft, setCreateDraft] = useState("");
   const [menuNodeId, setMenuNodeId] = useState<string | null>(null);
   const [renamingNodeId, setRenamingNodeId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -223,33 +220,22 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     );
   };
 
-  const handleCreateSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!creatingTarget) {
-      return;
-    }
-    const trimmed = createDraft.trim();
-    if (!trimmed) {
-      setCreatingTarget(null);
-      setCreateDraft("");
-      return;
-    }
-    if (isReservedAssetsChildDir(creatingTarget.dirRel)) {
+  const handleCreateInstantPage = async (targetDirRel: string) => {
+    setMenuNodeId(null);
+    if (isReservedAssetsChildDir(targetDirRel)) {
       showToast(
         "Cannot create sub-pages inside Vault-root assets directory.",
         "error",
       );
-      setCreatingTarget(null);
-      setCreateDraft("");
       return;
     }
-    const targetDir = creatingTarget.dirRel;
-    setCreatingTarget(null);
-    setCreateDraft("");
     try {
-      const created = await createNote(targetDir, trimmed);
-      if (created && targetDir) {
-        setExpandedDirs((prev) => ({ ...prev, [targetDir]: true }));
+      const created = await createNote(targetDirRel, "Untitled");
+      if (created) {
+        if (targetDirRel) {
+          setExpandedDirs((prev) => ({ ...prev, [targetDirRel]: true }));
+        }
+        setFocusTitleTabId(created.id);
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), "error");
@@ -302,20 +288,6 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     }
   };
 
-  const handleStartAddSubpage = (node: PageTreeNode) => {
-    setMenuNodeId(null);
-    if (isReservedAssetsChildDir(node.childDirRel)) {
-      showToast(
-        "Cannot create sub-pages inside Vault-root assets directory.",
-        "error",
-      );
-      return;
-    }
-    setExpandedDirs((prev) => ({ ...prev, [node.childDirRel]: true }));
-    setCreatingTarget({ dirRel: node.childDirRel });
-    setCreateDraft("");
-  };
-
   const handleOpenPage = (node: PageTreeNode) => {
     if (node.noteRelPath !== null) {
       void openNoteTab(node.noteRelPath);
@@ -349,7 +321,6 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     const isFav =
       node.noteRelPath !== null && favorites.includes(node.noteRelPath);
     const isMenuOpen = menuNodeId === node.id;
-    const isCreatingChild = creatingTarget?.dirRel === node.childDirRel;
     const descendantCount = countDescendantPages(node);
 
     return (
@@ -460,11 +431,12 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                 aria-expanded={expanded}
                 className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--mn-muted)] transition-opacity hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
               >
-                {expanded ? (
-                  <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
-                ) : (
-                  <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
-                )}
+                <ChevronRight
+                  className={`h-3 w-3 transition-transform duration-150 ${
+                    expanded ? "rotate-90" : ""
+                  }`}
+                  strokeWidth={1.75}
+                />
               </button>
             ) : (
               <span className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -497,7 +469,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
                 aria-label={`Add sub-page to ${node.title}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleStartAddSubpage(node);
+                  void handleCreateInstantPage(node.childDirRel);
                 }}
                 className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--mn-muted)] hover:bg-[var(--mn-active)] hover:text-[var(--mn-text)]"
               >
@@ -527,7 +499,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
             ref={activeMenuRef}
             role="menu"
             aria-label={`Actions for ${node.title}`}
-            className="absolute top-7 right-1.5 z-40 w-44 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 text-[12px] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+            className="mn-animate-pop absolute top-7 right-1.5 z-40 w-44 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 text-[12px] text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
           >
             <button
               type="button"
@@ -657,30 +629,6 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
           </div>
         )}
 
-        {isCreatingChild && (
-          <form
-            onSubmit={(e) => void handleCreateSubmit(e)}
-            style={{ paddingLeft: `${(depth + 1) * 14 + 22}px` }}
-            className="py-0.5 pr-1.5"
-          >
-            <input
-              type="text"
-              value={createDraft}
-              onChange={(e) => setCreateDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  setCreatingTarget(null);
-                  setCreateDraft("");
-                }
-              }}
-              placeholder="Sub-page title..."
-              aria-label={`New sub-page in ${node.title}`}
-              className="h-[27px] w-full rounded-md border border-[var(--mn-accent)] bg-[var(--mn-bg)] px-2 text-[12.5px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/60 focus:outline-none"
-              autoFocus
-            />
-          </form>
-        )}
-
         {expanded && hasChildren && (
           <div className="space-y-0.5">
             {node.children.map((child) => renderPageNode(child, depth + 1))}
@@ -735,7 +683,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
         </button>
 
         {switcherOpen && (
-          <div className="absolute top-10 left-2 right-2 z-40 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+          <div className="mn-animate-pop absolute top-10 left-2 right-2 z-40 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
             <div className="mb-1 truncate px-2 py-1 text-[11px] text-[var(--mn-muted)]">
               {vaultPath}
             </div>
@@ -830,35 +778,12 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
 
         <button
           type="button"
-          onClick={() => {
-            setCreatingTarget({ dirRel: "" });
-            setCreateDraft("");
-          }}
+          onClick={() => void handleCreateInstantPage("")}
           className="flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
           <span>New Page</span>
           <Plus className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
         </button>
-
-        {creatingTarget?.dirRel === "" && (
-          <form onSubmit={(e) => void handleCreateSubmit(e)} className="pt-1">
-            <input
-              type="text"
-              value={createDraft}
-              onChange={(e) => setCreateDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  setCreatingTarget(null);
-                  setCreateDraft("");
-                }
-              }}
-              placeholder="Page title..."
-              aria-label="New page title"
-              className="h-[28px] w-full rounded-[7px] border border-[var(--mn-accent)] bg-[var(--mn-bg)] px-2 text-[12.5px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/60 focus:outline-none"
-              autoFocus
-            />
-          </form>
-        )}
       </div>
 
       {/* Favorites & Nested Page Tree */}

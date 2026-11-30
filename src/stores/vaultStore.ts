@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { NoteSummary } from "../components/editor/types";
 import { parseFrontmatter, patchFrontmatter } from "../lib/markdown";
 import {
+  buildPageTree,
   isDescendantPath,
   isReservedAssetsChildDir,
   type PageTreeNode,
@@ -25,6 +26,7 @@ import {
   planMoveNote,
   readNoteFile,
   type RecentVault,
+  saveNoteVersion,
   searchNotes,
   setGlobalSetting,
   type VaultInfo,
@@ -35,8 +37,15 @@ import {
 } from "../lib/tauri";
 
 export const AUTOSAVE_DEBOUNCE_MS = 800;
+export const MAX_NAV_HISTORY = 100;
+const UNTITLED_STEM_RE = /^Untitled(?:-\d+)?$/i;
 
 export type FolderViewMode = "documents" | "table" | "kanban";
+
+export type NavEntry =
+  | { kind: "note"; relPath: string }
+  | { kind: "virtual_note"; childDirRel: string; title: string }
+  | { kind: "folder_view"; folderRel: string; mode: "table" | "kanban" };
 
 export interface TabConflict {
   diskContent: string;
@@ -108,6 +117,9 @@ export interface VaultState {
   focusedPane: "primary" | "split";
   activeFolderView: { folderRel: string; mode: FolderViewMode } | null;
   folderViewModes: Record<string, FolderViewMode>;
+  navBackStack: NavEntry[];
+  navForwardStack: NavEntry[];
+  navCurrent: NavEntry | null;
   isLoadingVault: boolean;
   vaultError: string | null;
   lastFsSyncAt: number;
@@ -133,10 +145,13 @@ export interface VaultState {
   closeTab: (tabIdOrPath: string) => Promise<boolean>;
   collapseTabsToActive: () => Promise<{ keptBlockedCount: number }>;
   toggleSplitPane: (tabIdOrPath?: string) => void;
+  navigateBack: () => Promise<boolean>;
+  navigateForward: () => Promise<boolean>;
 
   markTabDirty: (tabIdOrPath: string, nextContent: string) => void;
   flushSave: (tabIdOrPath?: string) => Promise<boolean>;
   reloadTabFromDisk: (tabIdOrPath: string) => Promise<void>;
+  applyRestoredNote: (tabIdOrPath: string, restored: NoteFileContent) => void;
   resolveConflictKeepMine: (tabIdOrPath: string) => Promise<void>;
   restoreDeletedTab: (tabIdOrPath: string) => Promise<boolean>;
   handleExternalFsEvent: (event: VaultWatchEvent) => Promise<void>;
@@ -149,8 +164,9 @@ export interface VaultState {
   renameOrMoveEntry: (fromRel: string, toRel: string) => Promise<MoveEntryResult>;
   moveOrRenamePageNode: (
     node: PageTreeNode,
-    params: { targetParentDirRel?: string; newTitle?: string },
+    params: { targetParentDirRel?: string; newTitle?: string; targetSlug?: string },
   ) => Promise<MoveEntryResult>;
+  syncUntitledFilename: (tabId: string, desiredTitle: string) => Promise<MoveEntryResult>;
   deletePageNode: (node: PageTreeNode) => Promise<void>;
   toggleFavorite: (relPath: string) => Promise<void>;
 
@@ -172,6 +188,8 @@ export interface VaultState {
 const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightSaves = new Map<string, Promise<boolean>>();
 const inFlightOpens = new Map<string, Promise<OpenNoteTab | null>>();
+const inFlightUntitledSyncs = new Map<string, Promise<MoveEntryResult>>();
+let navRestoreDepth = 0;
 let tabSequence = 0;
 
 function isAutoSaveBlocked(tab: OpenNoteTab): boolean {
@@ -193,6 +211,8 @@ function clearAllTimers(): void {
   autosaveTimers.clear();
   inFlightSaves.clear();
   inFlightOpens.clear();
+  inFlightUntitledSyncs.clear();
+  navRestoreDepth = 0;
 }
 
 export function normalizeVaultPath(relPath: string): string {
@@ -367,6 +387,199 @@ function favoritesSettingKey(vaultHash: string | null, vaultPath: string | null)
   return null;
 }
 
+function normalizeNavEntry(entry: NavEntry): NavEntry {
+  if (entry.kind === "note") {
+    return { kind: "note", relPath: normalizeVaultPath(entry.relPath) };
+  }
+  if (entry.kind === "virtual_note") {
+    return {
+      kind: "virtual_note",
+      childDirRel: normalizeVaultPath(entry.childDirRel).replace(/\.md$/i, ""),
+      title: entry.title,
+    };
+  }
+  return {
+    kind: "folder_view",
+    folderRel: normalizeVaultPath(entry.folderRel),
+    mode: entry.mode,
+  };
+}
+
+function navEntryEquals(a: NavEntry | null, b: NavEntry | null): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b || a.kind !== b.kind) {
+    return false;
+  }
+  if (a.kind === "note" && b.kind === "note") {
+    return (
+      normalizeVaultPath(a.relPath).toLowerCase() ===
+      normalizeVaultPath(b.relPath).toLowerCase()
+    );
+  }
+  if (a.kind === "virtual_note" && b.kind === "virtual_note") {
+    return (
+      normalizeVaultPath(a.childDirRel).replace(/\.md$/i, "").toLowerCase() ===
+      normalizeVaultPath(b.childDirRel).replace(/\.md$/i, "").toLowerCase()
+    );
+  }
+  if (a.kind === "folder_view" && b.kind === "folder_view") {
+    return (
+      normalizeVaultPath(a.folderRel).toLowerCase() ===
+        normalizeVaultPath(b.folderRel).toLowerCase() && a.mode === b.mode
+    );
+  }
+  return false;
+}
+
+function entryForTab(tab: OpenNoteTab): NavEntry {
+  const normRel = normalizeVaultPath(tab.relPath);
+  if (tab.isVirtual) {
+    return {
+      kind: "virtual_note",
+      childDirRel: normRel.replace(/\.md$/i, ""),
+      title: tab.title,
+    };
+  }
+  return { kind: "note", relPath: normRel };
+}
+
+function collapseNavStack(
+  entries: NavEntry[],
+  excludeTail?: NavEntry | null,
+): NavEntry[] {
+  const collapsed: NavEntry[] = [];
+  for (const raw of entries) {
+    const entry = normalizeNavEntry(raw);
+    if (
+      collapsed.length === 0 ||
+      !navEntryEquals(collapsed[collapsed.length - 1], entry)
+    ) {
+      collapsed.push(entry);
+    }
+  }
+  while (
+    excludeTail &&
+    collapsed.length > 0 &&
+    navEntryEquals(collapsed[collapsed.length - 1], excludeTail)
+  ) {
+    collapsed.pop();
+  }
+  return collapsed.slice(-MAX_NAV_HISTORY);
+}
+
+function pruneDeletedNavState(
+  state: {
+    navBackStack: NavEntry[];
+    navForwardStack: NavEntry[];
+    navCurrent: NavEntry | null;
+  },
+  nextTabs: OpenNoteTab[],
+  nextActive: string | null,
+  nextSplit: string | null,
+  nextFocused: "primary" | "split",
+  nextActiveFolderView: { folderRel: string; mode: FolderViewMode } | null,
+  isDeletedPath: (path: string) => boolean,
+): {
+  navBackStack: NavEntry[];
+  navForwardStack: NavEntry[];
+  navCurrent: NavEntry | null;
+} {
+  const isNavEntryDeleted = (entry: NavEntry): boolean => {
+    if (entry.kind === "note") {
+      return isDeletedPath(entry.relPath);
+    }
+    if (entry.kind === "virtual_note") {
+      return (
+        isDeletedPath(entry.childDirRel) ||
+        isDeletedPath(`${entry.childDirRel}.md`)
+      );
+    }
+    return isDeletedPath(entry.folderRel);
+  };
+
+  let nextNavCurrent = state.navCurrent;
+  if (nextNavCurrent && isNavEntryDeleted(nextNavCurrent)) {
+    const nextFgId =
+      nextFocused === "split" && nextSplit ? nextSplit : nextActive;
+    const nextFgTab = nextFgId
+      ? nextTabs.find((t) => t.id === nextFgId)
+      : undefined;
+    nextNavCurrent =
+      nextActiveFolderView && nextActiveFolderView.mode !== "documents"
+        ? {
+            kind: "folder_view",
+            folderRel: nextActiveFolderView.folderRel,
+            mode: nextActiveFolderView.mode,
+          }
+        : nextFgTab
+          ? entryForTab(nextFgTab)
+          : null;
+  }
+
+  return {
+    navBackStack: collapseNavStack(
+      state.navBackStack.filter((e) => !isNavEntryDeleted(e)),
+      nextNavCurrent,
+    ),
+    navForwardStack: collapseNavStack(
+      state.navForwardStack.filter((e) => !isNavEntryDeleted(e)),
+      nextNavCurrent,
+    ),
+    navCurrent: nextNavCurrent,
+  };
+}
+
+function findSiblingTreeChildren(
+  nodes: VaultTreeNode[],
+  parentDirRel: string,
+): VaultTreeNode[] {
+  const normParent = normalizeVaultPath(parentDirRel);
+  if (!normParent) {
+    return nodes;
+  }
+  const segments = normParent.split("/").filter(Boolean);
+  let current = nodes;
+  for (const seg of segments) {
+    const segLower = seg.toLowerCase();
+    const dirNode = current.find(
+      (n) =>
+        n.is_dir &&
+        (n.name.toLowerCase() === segLower ||
+          normalizeVaultPath(n.rel_path).split("/").pop()?.toLowerCase() ===
+            segLower),
+    );
+    if (!dirNode) {
+      return [];
+    }
+    current = dirNode.children ?? [];
+  }
+  return current;
+}
+
+function findPageNodeByNotePath(
+  nodes: PageTreeNode[],
+  noteRelPath: string,
+): PageTreeNode | null {
+  const targetLower = normalizeVaultPath(noteRelPath).toLowerCase();
+  for (const node of nodes) {
+    if (
+      node.noteRelPath &&
+      normalizeVaultPath(node.noteRelPath).toLowerCase() === targetLower
+    ) {
+      return node;
+    }
+    if (node.children.length > 0) {
+      const nested = findPageNodeByNotePath(node.children, noteRelPath);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+  return null;
+}
+
 function createInitialDataState() {
   return {
     vaultPath: null as string | null,
@@ -382,6 +595,9 @@ function createInitialDataState() {
     focusedPane: "primary" as const,
     activeFolderView: null as { folderRel: string; mode: FolderViewMode } | null,
     folderViewModes: {} as Record<string, FolderViewMode>,
+    navBackStack: [] as NavEntry[],
+    navForwardStack: [] as NavEntry[],
+    navCurrent: null as NavEntry | null,
     isLoadingVault: false,
     vaultError: null as string | null,
     lastFsSyncAt: 0,
@@ -511,6 +727,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
       focusedPane: "primary",
       activeFolderView: null,
       folderViewModes: {},
+      navBackStack: [],
+      navForwardStack: [],
+      navCurrent: null,
       favorites: [],
       vaultError: null,
       isLoadingVault: false,
@@ -678,6 +897,180 @@ export const useVaultStore = create<VaultState>((set, get) => {
     };
   }
 
+  function recordNavEntry(entry: NavEntry): void {
+    if (navRestoreDepth > 0) {
+      return;
+    }
+    const nextEntry = normalizeNavEntry(entry);
+    set((state) => {
+      if (navEntryEquals(state.navCurrent, nextEntry)) {
+        return state;
+      }
+      const nextBack = state.navCurrent
+        ? collapseNavStack([...state.navBackStack, state.navCurrent], nextEntry)
+        : state.navBackStack;
+      return {
+        navBackStack: nextBack,
+        navForwardStack: [],
+        navCurrent: nextEntry,
+      };
+    });
+  }
+
+  function recordActiveTabFallback(): void {
+    if (navRestoreDepth > 0) {
+      return;
+    }
+    const state = get();
+    const targetId =
+      state.focusedPane === "split" && state.splitTabId
+        ? state.splitTabId
+        : state.activeTabId;
+    const activeTab = targetId
+      ? state.openTabs.find((t) => t.id === targetId)
+      : undefined;
+    if (activeTab) {
+      recordNavEntry(entryForTab(activeTab));
+      return;
+    }
+    set((s) => {
+      if (!s.navCurrent) {
+        return s;
+      }
+      return {
+        navBackStack: collapseNavStack([...s.navBackStack, s.navCurrent]),
+        navForwardStack: [],
+        navCurrent: null,
+      };
+    });
+  }
+
+  async function activateNavEntry(
+    entry: NavEntry,
+  ): Promise<"ok" | "blocked" | "missing"> {
+    const stateBefore = get();
+    const targetPane = stateBefore.focusedPane;
+
+    if (entry.kind === "folder_view") {
+      get().openFolderView(entry.folderRel, entry.mode);
+      return "ok";
+    }
+
+    if (entry.kind === "virtual_note") {
+      const expectedRel = `${normalizeVaultPath(entry.childDirRel).replace(/\.md$/i, "")}.md`;
+      const opened = await get().openVirtualParentTab(
+        entry.childDirRel,
+        entry.title,
+        { pane: targetPane },
+      );
+      const after = get();
+      const activeId =
+        targetPane === "split" ? after.splitTabId : after.activeTabId;
+      const activeTab = after.openTabs.find((t) => t.id === activeId);
+      if (
+        after.activeFolderView !== null ||
+        !activeTab ||
+        activeTab.id !== opened.id ||
+        activeTab.relPath.toLowerCase() !== expectedRel.toLowerCase()
+      ) {
+        return "blocked";
+      }
+      return "ok";
+    }
+
+    try {
+      const opened = await get().openNoteTab(entry.relPath, {
+        pane: targetPane,
+      });
+      if (!opened) {
+        return "blocked";
+      }
+      return "ok";
+    } catch {
+      return "missing";
+    }
+  }
+
+  async function stepNavigation(
+    direction: "back" | "forward",
+  ): Promise<boolean> {
+    const isBack = direction === "back";
+    const initialState = get();
+    const initialSource = isBack
+      ? initialState.navBackStack
+      : initialState.navForwardStack;
+    if (initialSource.length === 0) {
+      return false;
+    }
+
+    const originalCurrent = initialState.navCurrent;
+    const remainingSource = [...initialSource];
+
+    navRestoreDepth += 1;
+    try {
+      while (remainingSource.length > 0) {
+        const candidate = remainingSource.pop()!;
+        if (originalCurrent && navEntryEquals(candidate, originalCurrent)) {
+          continue;
+        }
+
+        const outcome = await activateNavEntry(candidate);
+        if (outcome === "blocked") {
+          return false;
+        }
+        if (outcome === "missing") {
+          continue;
+        }
+
+        const normalizedCandidate = normalizeNavEntry(candidate);
+        set((state) => {
+          const opposite = isBack
+            ? state.navForwardStack
+            : state.navBackStack;
+          const nextOpposite = originalCurrent
+            ? collapseNavStack(
+                [...opposite, originalCurrent],
+                normalizedCandidate,
+              )
+            : collapseNavStack(opposite, normalizedCandidate);
+          const nextSource = collapseNavStack(
+            remainingSource,
+            normalizedCandidate,
+          );
+          return isBack
+            ? {
+                navBackStack: nextSource,
+                navForwardStack: nextOpposite,
+                navCurrent: normalizedCandidate,
+              }
+            : {
+                navForwardStack: nextSource,
+                navBackStack: nextOpposite,
+                navCurrent: normalizedCandidate,
+              };
+        });
+        return true;
+      }
+
+      set(
+        isBack
+          ? { navBackStack: remainingSource }
+          : { navForwardStack: remainingSource },
+      );
+      useEditorStore
+        .getState()
+        .showToast(
+          isBack
+            ? "Previous page no longer exists"
+            : "Next page no longer exists",
+          "info",
+        );
+      return false;
+    } finally {
+      navRestoreDepth = Math.max(0, navRestoreDepth - 1);
+    }
+  }
+
   return {
     ...createInitialDataState(),
 
@@ -825,6 +1218,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             options?.forceNewTab,
           ),
         );
+        recordNavEntry(entryForTab(existing));
         return existing;
       }
 
@@ -841,6 +1235,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
               options?.forceNewTab,
             ),
           );
+          recordNavEntry(entryForTab(opened));
         }
         return opened;
       }
@@ -893,6 +1288,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
             );
           });
 
+          if (resolvedTab) {
+            recordNavEntry(entryForTab(resolvedTab));
+          }
           return resolvedTab;
         } finally {
           inFlightOpens.delete(openKey);
@@ -944,6 +1342,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             options?.forceNewTab,
           ),
         );
+        recordNavEntry(entryForTab(existing));
         return existing;
       }
 
@@ -978,6 +1377,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           options?.forceNewTab,
         ),
       );
+      recordNavEntry(entryForTab(virtualTab));
       return virtualTab;
     },
 
@@ -1002,6 +1402,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         focusedPane: targetPane,
         activeFolderView: null,
       }));
+      recordNavEntry(entryForTab(nextTab));
     },
 
     setFocusedPane: (pane: "primary" | "split") => {
@@ -1042,11 +1443,30 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (nextSplit === tab.id) {
           nextSplit = null;
         }
+        const nextFocused = nextSplit ? state.focusedPane : "primary";
+        let nextNavCurrent = state.navCurrent;
+        let nextNavBackStack = state.navBackStack;
+        if (!state.activeFolderView) {
+          const nextForegroundId =
+            nextFocused === "split" && nextSplit ? nextSplit : nextActive;
+          const nextForegroundTab = nextForegroundId
+            ? nextTabs.find((t) => t.id === nextForegroundId)
+            : undefined;
+          nextNavCurrent = nextForegroundTab
+            ? entryForTab(nextForegroundTab)
+            : null;
+          nextNavBackStack = collapseNavStack(
+            state.navBackStack,
+            nextNavCurrent,
+          );
+        }
         return {
           openTabs: nextTabs,
           activeTabId: nextActive,
           splitTabId: nextSplit,
-          focusedPane: nextSplit ? state.focusedPane : "primary",
+          focusedPane: nextFocused,
+          navCurrent: nextNavCurrent,
+          navBackStack: nextNavBackStack,
         };
       });
       return true;
@@ -1135,6 +1555,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
     },
 
+    navigateBack: async () => stepNavigation("back"),
+
+    navigateForward: async () => stepNavigation("forward"),
+
     markTabDirty: (tabIdOrPath: string, nextContent: string) => {
       const idx = findTabIndex(get().openTabs, tabIdOrPath);
       if (idx === -1) {
@@ -1212,6 +1636,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
       const target = get().openTabs[idx];
       clearTimerForTab(target.id);
+      if (target.isDirty || target.conflict !== null) {
+        try {
+          await saveNoteVersion(target.relPath, "pre_reload", target.content);
+        } catch {
+          // Non-fatal outside Tauri or if snapshot fails
+        }
+      }
       const diskNote = await readNoteFile(target.relPath);
       const chrome = extractNoteChrome(target.relPath, diskNote.content);
 
@@ -1245,6 +1676,58 @@ export const useVaultStore = create<VaultState>((set, get) => {
             [],
             nextTabs,
             state.notesCatalog,
+          ),
+        };
+      });
+    },
+
+    applyRestoredNote: (tabIdOrPath: string, restored: NoteFileContent) => {
+      const state = get();
+      let idx = findTabIndex(state.openTabs, tabIdOrPath);
+      if (idx === -1 && restored.rel_path) {
+        idx = findTabIndex(state.openTabs, restored.rel_path);
+      }
+      if (idx === -1) {
+        return;
+      }
+      const target = state.openTabs[idx];
+      clearTimerForTab(target.id);
+      const nextRel = normalizeVaultPath(restored.rel_path || target.relPath);
+      const chrome = extractNoteChrome(nextRel, restored.content);
+      const now = Date.now();
+
+      set((prev) => {
+        const nextTabs = prev.openTabs.map((t) =>
+          t.id === target.id
+            ? {
+                ...t,
+                relPath: nextRel,
+                title: chrome.title,
+                icon: chrome.icon,
+                cover: chrome.cover,
+                fullWidth: chrome.fullWidth,
+                content: restored.content,
+                savedContent: restored.content,
+                diskHash: restored.hash,
+                diskMtimeMs: restored.mtime_ms,
+                isDirty: false,
+                isSaving: false,
+                lastSavedAt: now,
+                saveError: null,
+                conflict: null,
+                deletedOnDisk: false,
+                isVirtual: false,
+              }
+            : t,
+        );
+        return {
+          openTabs: nextTabs,
+          lastFsSyncAt: now,
+          notesCatalog: mergeNotesCatalog(
+            prev.tree,
+            [],
+            nextTabs,
+            prev.notesCatalog,
           ),
         };
       });
@@ -1476,6 +1959,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       };
 
       set((state) => buildOpenedTabPatch(state, newTab, targetPane));
+      recordNavEntry(entryForTab(newTab));
 
       await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
       return newTab;
@@ -1615,18 +2099,31 @@ export const useVaultStore = create<VaultState>((set, get) => {
           ? state.activeTabId
           : (remainingTabs[0]?.id ?? null);
         const nextSplit = splitStillValid ? state.splitTabId : null;
+        const nextFocused = nextSplit ? state.focusedPane : "primary";
         const nextFavorites = state.favorites.filter((f) => !isDeletedPath(f));
+        const nextActiveFolderView =
+          state.activeFolderView &&
+          isDeletedPath(state.activeFolderView.folderRel)
+            ? null
+            : state.activeFolderView;
+        const navState = pruneDeletedNavState(
+          state,
+          remainingTabs,
+          nextActive,
+          nextSplit,
+          nextFocused,
+          nextActiveFolderView,
+          isDeletedPath,
+        );
+
         return {
           openTabs: remainingTabs,
           activeTabId: nextActive,
           splitTabId: nextSplit,
-          focusedPane: nextSplit ? state.focusedPane : "primary",
+          focusedPane: nextFocused,
           favorites: nextFavorites,
-          activeFolderView:
-            state.activeFolderView &&
-            isDeletedPath(state.activeFolderView.folderRel)
-              ? null
-              : state.activeFolderView,
+          activeFolderView: nextActiveFolderView,
+          ...navState,
         };
       });
 
@@ -1750,9 +2247,41 @@ export const useVaultStore = create<VaultState>((set, get) => {
             fav.toLowerCase() === finalFrom.toLowerCase() ? finalTo : fav,
           );
 
+          const movedNoteMap = new Map<string, string>();
+          for (const p of plan.affected_files) {
+            if (p.previous_rel_path) {
+              movedNoteMap.set(
+                normalizeVaultPath(p.previous_rel_path).toLowerCase(),
+                normalizeVaultPath(p.rel_path),
+              );
+            }
+          }
+          movedNoteMap.set(finalFrom.toLowerCase(), finalTo);
+          const remapMovedNavEntry = (entry: NavEntry): NavEntry => {
+            if (entry.kind !== "note") {
+              return entry;
+            }
+            const mapped = movedNoteMap.get(
+              normalizeVaultPath(entry.relPath).toLowerCase(),
+            );
+            return mapped ? { kind: "note", relPath: mapped } : entry;
+          };
+          const nextNavCurrent = state.navCurrent
+            ? remapMovedNavEntry(state.navCurrent)
+            : null;
+
           return {
             openTabs: nextTabs,
             favorites: nextFavorites,
+            navBackStack: collapseNavStack(
+              state.navBackStack.map(remapMovedNavEntry),
+              nextNavCurrent,
+            ),
+            navForwardStack: collapseNavStack(
+              state.navForwardStack.map(remapMovedNavEntry),
+              nextNavCurrent,
+            ),
+            navCurrent: nextNavCurrent,
             notesCatalog: mergeNotesCatalog(
               state.tree,
               [],
@@ -1786,7 +2315,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     moveOrRenamePageNode: async (
       node: PageTreeNode,
-      params: { targetParentDirRel?: string; newTitle?: string },
+      params: { targetParentDirRel?: string; newTitle?: string; targetSlug?: string },
     ) => {
       const normChildDir = normalizeVaultPath(node.childDirRel);
       const lastSlash = normChildDir.lastIndexOf("/");
@@ -1816,11 +2345,14 @@ export const useVaultStore = create<VaultState>((set, get) => {
         };
       }
 
-      const targetSlug = hasTitleUpdate
-        ? sanitizePageSlug(trimmedTitle)
-        : fromNoteRel
-          ? noteStemFromPath(fromNoteRel)
-          : (normChildDir.split("/").pop() ?? node.slug);
+      const explicitSlug = params.targetSlug?.trim();
+      const targetSlug = explicitSlug
+        ? sanitizePageSlug(explicitSlug)
+        : hasTitleUpdate
+          ? sanitizePageSlug(trimmedTitle)
+          : fromNoteRel
+            ? noteStemFromPath(fromNoteRel)
+            : (normChildDir.split("/").pop() ?? node.slug);
 
       let toNoteRel = fromNoteRel
         ? joinVaultPath(destParentDirRel, `${targetSlug}.md`)
@@ -1927,6 +2459,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       const newTitlePayload =
         hasTitleUpdate && fromNoteRel !== null ? trimmedTitle : null;
+      const preMoveContentByTabId = new Map(
+        get().openTabs.map((t) => [t.id, t.content]),
+      );
+      const midFlightEditedTabIds: string[] = [];
 
       try {
         const receipt = await movePageSubtree({
@@ -2004,12 +2540,23 @@ export const useVaultStore = create<VaultState>((set, get) => {
               const isRootNote =
                 fromNoteRel !== null &&
                 tabLower === fromNoteRel.toLowerCase();
-              let nextContent = diskContentByTabId.get(tab.id);
-              if (nextContent === undefined) {
-                nextContent =
+              let diskSavedContent = diskContentByTabId.get(tab.id);
+              if (diskSavedContent === undefined) {
+                diskSavedContent =
                   isRootNote && newTitlePayload !== null
                     ? patchFrontmatter(tab.content, { title: newTitlePayload })
                     : tab.content;
+              }
+              const hadMidFlightEdit =
+                tab.isDirty &&
+                tab.content !== preMoveContentByTabId.get(tab.id);
+              const nextContent = hadMidFlightEdit
+                ? isRootNote && newTitlePayload !== null
+                  ? patchFrontmatter(tab.content, { title: newTitlePayload })
+                  : tab.content
+                : diskSavedContent;
+              if (hadMidFlightEdit) {
+                midFlightEditedTabIds.push(tab.id);
               }
               const chrome = extractNoteChrome(nextRel, nextContent);
               const resolvedTitle =
@@ -2024,10 +2571,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
                 cover: chrome.cover,
                 fullWidth: chrome.fullWidth,
                 content: nextContent,
-                savedContent: nextContent,
+                savedContent: diskSavedContent,
                 diskHash: movedInfo.receipt.hash,
                 diskMtimeMs: movedInfo.receipt.mtime_ms,
-                isDirty: false,
+                isDirty: hadMidFlightEdit,
                 isVirtual: false,
                 conflict: null,
                 deletedOnDisk: false,
@@ -2129,11 +2676,87 @@ export const useVaultStore = create<VaultState>((set, get) => {
                 }
               : state.activeFolderView;
 
+          const remapSubtreeNavEntry = (entry: NavEntry): NavEntry => {
+            if (entry.kind === "note") {
+              const normRel = normalizeVaultPath(entry.relPath);
+              const moved = movedByFromLower.get(normRel.toLowerCase());
+              if (moved) {
+                return { kind: "note", relPath: moved.toRel };
+              }
+              if (oldDirPrefix && newDirPrefix) {
+                const remapped = remapPathPrefix(
+                  normRel,
+                  oldDirPrefix,
+                  newDirPrefix,
+                );
+                if (remapped !== normRel) {
+                  return { kind: "note", relPath: remapped };
+                }
+              }
+              return entry;
+            }
+            if (entry.kind === "virtual_note") {
+              const normDir = normalizeVaultPath(entry.childDirRel).replace(
+                /\.md$/i,
+                "",
+              );
+              const movedVirtual = movedByFromLower.get(
+                `${normDir.toLowerCase()}.md`,
+              );
+              if (movedVirtual) {
+                return { kind: "note", relPath: movedVirtual.toRel };
+              }
+              if (oldDirPrefix && newDirPrefix) {
+                const remappedDir = remapPathPrefix(
+                  normDir,
+                  oldDirPrefix,
+                  newDirPrefix,
+                );
+                if (remappedDir !== normDir) {
+                  const isRootDir =
+                    normDir.toLowerCase() === oldDirPrefix.toLowerCase();
+                  return {
+                    kind: "virtual_note",
+                    childDirRel: remappedDir,
+                    title:
+                      isRootDir && trimmedTitle ? trimmedTitle : entry.title,
+                  };
+                }
+              }
+              return entry;
+            }
+            if (oldDirPrefix && newDirPrefix) {
+              const normFolder = normalizeVaultPath(entry.folderRel);
+              const remappedFolder = remapPathPrefix(
+                normFolder,
+                oldDirPrefix,
+                newDirPrefix,
+              );
+              if (remappedFolder !== normFolder) {
+                return { ...entry, folderRel: remappedFolder };
+              }
+            }
+            return entry;
+          };
+
+          const nextNavCurrent = state.navCurrent
+            ? remapSubtreeNavEntry(state.navCurrent)
+            : null;
+
           return {
             openTabs: nextTabs,
             favorites: nextFavorites,
             folderViewModes: nextFolderViewModes,
             activeFolderView: nextActiveFolderView,
+            navBackStack: collapseNavStack(
+              state.navBackStack.map(remapSubtreeNavEntry),
+              nextNavCurrent,
+            ),
+            navForwardStack: collapseNavStack(
+              state.navForwardStack.map(remapSubtreeNavEntry),
+              nextNavCurrent,
+            ),
+            navCurrent: nextNavCurrent,
             lastFsSyncAt: Date.now(),
             notesCatalog: mergeNotesCatalog(
               state.tree,
@@ -2143,6 +2766,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
             ),
           };
         });
+
+        for (const tabId of midFlightEditedTabIds) {
+          scheduleAutosave(tabId);
+        }
 
         const favKey = favoritesSettingKey(get().vaultHash, get().vaultPath);
         if (favKey) {
@@ -2165,6 +2792,163 @@ export const useVaultStore = create<VaultState>((set, get) => {
           toRel: toSummaryRel,
           error: msg,
         };
+      }
+    },
+
+    syncUntitledFilename: async (tabId: string, desiredTitle: string) => {
+      const existingFlight = inFlightUntitledSyncs.get(tabId);
+      if (existingFlight) {
+        return existingFlight;
+      }
+
+      const promise = (async (): Promise<MoveEntryResult> => {
+        let tab = get().openTabs.find((t) => t.id === tabId);
+        if (!tab || tab.isVirtual || isAutoSaveBlocked(tab)) {
+          return {
+            moved: false,
+            fromRel: tab?.relPath ?? "",
+            toRel: tab?.relPath ?? "",
+          };
+        }
+
+        const initialStem = noteStemFromPath(tab.relPath);
+        if (!UNTITLED_STEM_RE.test(initialStem)) {
+          return {
+            moved: false,
+            fromRel: tab.relPath,
+            toRel: tab.relPath,
+          };
+        }
+
+        const trimmedTitle = desiredTitle.trim();
+        if (!trimmedTitle || UNTITLED_STEM_RE.test(trimmedTitle)) {
+          return {
+            moved: false,
+            fromRel: tab.relPath,
+            toRel: tab.relPath,
+          };
+        }
+
+        const baseSlug = sanitizePageSlug(trimmedTitle);
+        if (UNTITLED_STEM_RE.test(baseSlug)) {
+          return {
+            moved: false,
+            fromRel: tab.relPath,
+            toRel: tab.relPath,
+          };
+        }
+
+        if (tab.isDirty && !isAutoSaveBlocked(tab)) {
+          const currentTabId = tab.id;
+          const currentRelPath = tab.relPath;
+          const flushed = await saveSingleTab(currentTabId);
+          if (!flushed) {
+            const errMsg =
+              get().openTabs.find((t) => t.id === currentTabId)?.saveError ??
+              `Failed to save ${currentRelPath} before renaming.`;
+            return {
+              moved: false,
+              fromRel: currentRelPath,
+              toRel: currentRelPath,
+              error: errMsg,
+            };
+          }
+          tab = get().openTabs.find((t) => t.id === tabId);
+          if (
+            !tab ||
+            tab.isVirtual ||
+            isAutoSaveBlocked(tab) ||
+            !UNTITLED_STEM_RE.test(noteStemFromPath(tab.relPath))
+          ) {
+            return {
+              moved: false,
+              fromRel: tab?.relPath ?? "",
+              toRel: tab?.relPath ?? "",
+            };
+          }
+        }
+
+        const normPath = normalizeVaultPath(tab.relPath);
+        const currentStem = noteStemFromPath(normPath);
+        const currentStemLower = currentStem.toLowerCase();
+        const lastSlash = normPath.lastIndexOf("/");
+        const parentDirRel = lastSlash === -1 ? "" : normPath.slice(0, lastSlash);
+
+        const occupiedLower = new Set<string>();
+        const siblingTreeNodes = findSiblingTreeChildren(
+          get().tree,
+          parentDirRel,
+        );
+        for (const sibling of siblingTreeNodes) {
+          const siblingName =
+            sibling.name ||
+            normalizeVaultPath(sibling.rel_path).split("/").pop() ||
+            "";
+          if (!siblingName) {
+            continue;
+          }
+          const siblingStem = sibling.is_dir
+            ? siblingName
+            : siblingName.toLowerCase().endsWith(".md")
+              ? siblingName.slice(0, -3)
+              : "";
+          if (!siblingStem) {
+            continue;
+          }
+          const stemLower = siblingStem.toLowerCase();
+          if (stemLower !== currentStemLower) {
+            occupiedLower.add(stemLower);
+          }
+        }
+
+        for (const other of get().openTabs) {
+          if (other.id === tab.id) {
+            continue;
+          }
+          const otherNorm = normalizeVaultPath(other.relPath);
+          const otherSlash = otherNorm.lastIndexOf("/");
+          const otherParent =
+            otherSlash === -1 ? "" : otherNorm.slice(0, otherSlash);
+          if (otherParent.toLowerCase() === parentDirRel.toLowerCase()) {
+            occupiedLower.add(noteStemFromPath(otherNorm).toLowerCase());
+          }
+        }
+
+        if (parentDirRel === "") {
+          occupiedLower.add("assets");
+        }
+
+        let candidateSlug = baseSlug;
+        let suffix = 2;
+        while (occupiedLower.has(candidateSlug.toLowerCase())) {
+          candidateSlug = `${baseSlug}-${suffix}`;
+          suffix += 1;
+        }
+
+        const pageTree = buildPageTree(get().tree, new Map());
+        const matchedNode = findPageNodeByNotePath(pageTree, normPath);
+        const childDirRel = normPath.replace(/\.md$/i, "");
+        const node: PageTreeNode = matchedNode ?? {
+          id: childDirRel,
+          slug: currentStem,
+          title: tab.title,
+          noteRelPath: normPath,
+          childDirRel,
+          hasCompanionDir: false,
+          children: [],
+        };
+
+        return get().moveOrRenamePageNode(node, {
+          newTitle: trimmedTitle,
+          targetSlug: candidateSlug,
+        });
+      })();
+
+      inFlightUntitledSyncs.set(tabId, promise);
+      try {
+        return await promise;
+      } finally {
+        inFlightUntitledSyncs.delete(tabId);
       }
     },
 
@@ -2274,15 +3058,26 @@ export const useVaultStore = create<VaultState>((set, get) => {
               isDeletedPath(state.activeFolderView.folderRel)
                 ? null
                 : state.activeFolderView;
+            const nextFocused = nextSplit ? state.focusedPane : "primary";
+            const navState = pruneDeletedNavState(
+              state,
+              remainingTabs,
+              nextActive,
+              nextSplit,
+              nextFocused,
+              nextActiveFolderView,
+              isDeletedPath,
+            );
 
             return {
               openTabs: remainingTabs,
               activeTabId: nextActive,
               splitTabId: nextSplit,
-              focusedPane: nextSplit ? state.focusedPane : "primary",
+              focusedPane: nextFocused,
               favorites: nextFavorites,
               folderViewModes: nextFolderViewModes,
               activeFolderView: nextActiveFolderView,
+              ...navState,
             };
           });
 
@@ -2333,20 +3128,35 @@ export const useVaultStore = create<VaultState>((set, get) => {
         activeFolderView:
           mode === "documents" ? null : { folderRel: normFolder, mode },
       }));
+      if (mode === "documents") {
+        recordActiveTabFallback();
+      } else {
+        recordNavEntry({ kind: "folder_view", folderRel: normFolder, mode });
+      }
     },
 
     syncFolderViewMode: (folderRel: string, mode: "table" | "kanban") => {
       const normFolder = normalizeVaultPath(folderRel);
-      set((state) => ({
-        folderViewModes: {
-          ...state.folderViewModes,
-          [normFolder]: mode,
-        },
-        activeFolderView:
-          state.activeFolderView && state.activeFolderView.folderRel === normFolder
+      set((state) => {
+        const isCurrentFolder =
+          state.activeFolderView?.folderRel === normFolder;
+        const nextNavCurrent =
+          isCurrentFolder &&
+          state.navCurrent?.kind === "folder_view" &&
+          state.navCurrent.folderRel.toLowerCase() === normFolder.toLowerCase()
+            ? { kind: "folder_view" as const, folderRel: normFolder, mode }
+            : state.navCurrent;
+        return {
+          folderViewModes: {
+            ...state.folderViewModes,
+            [normFolder]: mode,
+          },
+          activeFolderView: isCurrentFolder
             ? { folderRel: normFolder, mode }
             : state.activeFolderView,
-      }));
+          navCurrent: nextNavCurrent,
+        };
+      });
     },
 
     openFolderView: (folderRel: string, mode?: FolderViewMode) => {
@@ -2363,10 +3173,20 @@ export const useVaultStore = create<VaultState>((set, get) => {
             ? null
             : { folderRel: normFolder, mode: resolvedMode },
       }));
+      if (resolvedMode === "documents") {
+        recordActiveTabFallback();
+      } else {
+        recordNavEntry({
+          kind: "folder_view",
+          folderRel: normFolder,
+          mode: resolvedMode,
+        });
+      }
     },
 
     closeFolderView: () => {
       set({ activeFolderView: null });
+      recordActiveTabFallback();
     },
 
     inspectAffectedOpenTabs: (paths: string[]) => {
@@ -2503,12 +3323,58 @@ export const useVaultStore = create<VaultState>((set, get) => {
             // Fall through to normal path check if destination cannot be read
           }
         }
+        const remapAiMoved = (entry: NavEntry): NavEntry => {
+          if (entry.kind !== "note") {
+            return entry;
+          }
+          return normalizeVaultPath(entry.relPath).toLowerCase() === fromLower
+            ? { kind: "note", relPath: toClean }
+            : entry;
+        };
+        set((state) => {
+          const nextCurrent = state.navCurrent
+            ? remapAiMoved(state.navCurrent)
+            : null;
+          return {
+            navBackStack: collapseNavStack(
+              state.navBackStack.map(remapAiMoved),
+              nextCurrent,
+            ),
+            navForwardStack: collapseNavStack(
+              state.navForwardStack.map(remapAiMoved),
+              nextCurrent,
+            ),
+            navCurrent: nextCurrent,
+          };
+        });
       }
 
       // 2. Close clean deleted tabs or flag dirty deleted tabs
       const deletedLowerSet = new Set(
         deletedPaths.map((p) => normalizeVaultPath(p).toLowerCase()).filter(Boolean),
       );
+      if (deletedLowerSet.size > 0) {
+        set((state) => {
+          const isAiDeleted = (entry: NavEntry): boolean =>
+            entry.kind === "note" &&
+            deletedLowerSet.has(normalizeVaultPath(entry.relPath).toLowerCase());
+          const nextCurrent =
+            state.navCurrent && isAiDeleted(state.navCurrent)
+              ? null
+              : state.navCurrent;
+          return {
+            navBackStack: collapseNavStack(
+              state.navBackStack.filter((e) => !isAiDeleted(e)),
+              nextCurrent,
+            ),
+            navForwardStack: collapseNavStack(
+              state.navForwardStack.filter((e) => !isAiDeleted(e)),
+              nextCurrent,
+            ),
+            navCurrent: nextCurrent,
+          };
+        });
+      }
       for (const delLower of deletedLowerSet) {
         const tab = get().openTabs.find((t) => t.relPath.toLowerCase() === delLower);
         if (!tab) {

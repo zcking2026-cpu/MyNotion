@@ -2,8 +2,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
-import { useEditorStore } from "../../../stores/editorStore";
+import { useAiStore } from "../../../stores/aiStore";
+import { registerTabEditor, useEditorStore } from "../../../stores/editorStore";
+import { useMcpStore } from "../../../stores/mcpStore";
 import { type OpenNoteTab, useVaultStore } from "../../../stores/vaultStore";
+import { CommandPalette } from "../CommandPalette";
 import { OutlineBacklinksDrawer } from "../OutlineBacklinksDrawer";
 import {
   PageHeader,
@@ -15,11 +18,15 @@ import { PropertiesBar } from "../PropertiesBar";
 import { Sidebar } from "../Sidebar";
 import { TabBar } from "../TabBar";
 import { WindowControls } from "../WindowControls";
+import { WorkspaceLayout } from "../WorkspaceLayout";
 
 describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", () => {
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     vi.restoreAllMocks();
+    useAiStore.getState().resetStore();
+    useMcpStore.getState().resetStore();
     useVaultStore.getState().resetStore?.();
     useEditorStore.setState({
       tabsEnabled: false,
@@ -27,6 +34,8 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       rightDrawerOpen: false,
       rightAiPanelOpen: false,
       commandPaletteOpen: false,
+      focusTitleTabId: null,
+      versionRetentionLimit: 30,
     });
     useEditorStore.getState().clearToast();
   });
@@ -384,16 +393,20 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       screen.queryByRole("button", { name: /(Expand|Collapse) Alpha/i }),
     ).toBeNull();
 
-    // Hover + creates a sub-page directly inside Architecture
-    fireEvent.click(
-      screen.getByRole("button", { name: "Add sub-page to Architecture" }),
-    );
-    const subInput = screen.getByLabelText("New sub-page in Architecture");
-    fireEvent.change(subInput, { target: { value: "Data Flow" } });
-    await act(async () => {
-      fireEvent.submit(subInput.closest("form")!);
+    // Hover + creates an Untitled sub-page immediately inside Architecture without a sidebar input popup
+    createSpy.mockResolvedValueOnce({
+      rel_path: "Architecture/Untitled.md",
+      content: "---\ntitle: \"Untitled\"\n---\n\n",
+      hash: "h-untitled-sub",
+      mtime_ms: 2000,
     });
-    expect(createSpy).toHaveBeenCalledWith("Architecture", "Data Flow", null);
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Add sub-page to Architecture" }),
+      );
+    });
+    expect(screen.queryByLabelText("New sub-page in Architecture")).toBeNull();
+    expect(createSpy).toHaveBeenCalledWith("Architecture", "Untitled", null);
 
     // Clicking + on root assets directory blocks creation with toast
     fireEvent.click(
@@ -1004,5 +1017,506 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
 
     fireEvent.click(closeBtn);
     expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("test_new_page_and_hover_plus_create_untitled_immediately_and_focus_title", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-instant",
+      app_data_dir: "D:/appdata/vh-instant",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      {
+        rel_path: "Architecture.md",
+        name: "Architecture.md",
+        is_dir: false,
+        mtime_ms: 1000,
+        children: [],
+      },
+      {
+        rel_path: "assets",
+        name: "assets",
+        is_dir: true,
+        mtime_ms: 1000,
+        children: [],
+      },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "Architecture.md",
+      content: "---\ntitle: Architecture\n---\n\nBody\n",
+      hash: "h-arch",
+      mtime_ms: 1000,
+    });
+    const createSpy = vi
+      .spyOn(tauriApi, "createNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "Untitled.md",
+        content: "---\ntitle: \"Untitled\"\n---\n\n",
+        hash: "h-u1",
+        mtime_ms: 2000,
+      })
+      .mockResolvedValueOnce({
+        rel_path: "Architecture/Untitled.md",
+        content: "---\ntitle: \"Untitled\"\n---\n\n",
+        hash: "h-u2",
+        mtime_ms: 3000,
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+
+    render(<Sidebar />);
+
+    // 1. Clicking New Page creates Untitled immediately with no sidebar input popup & sets focusTitleTabId
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /New Page/i }));
+    });
+    expect(screen.queryByLabelText("New page title")).toBeNull();
+    expect(createSpy).toHaveBeenNthCalledWith(1, "", "Untitled", null);
+    const rootCreatedId = useVaultStore.getState().activeTabId;
+    expect(rootCreatedId).toBeTruthy();
+    expect(useEditorStore.getState().focusTitleTabId).toBe(rootCreatedId);
+
+    // 2. Clicking hover + on Architecture creates sub-page Untitled immediately & sets focusTitleTabId
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Add sub-page to Architecture" }),
+      );
+    });
+    expect(screen.queryByLabelText("New sub-page in Architecture")).toBeNull();
+    expect(createSpy).toHaveBeenNthCalledWith(
+      2,
+      "Architecture",
+      "Untitled",
+      null,
+    );
+    const subCreatedId = useVaultStore.getState().activeTabId;
+    expect(subCreatedId).toBeTruthy();
+    expect(subCreatedId).not.toBe(rootCreatedId);
+    expect(useEditorStore.getState().focusTitleTabId).toBe(subCreatedId);
+  });
+
+  it("test_page_header_enter_and_blur_auto_rename_untitled_and_tabbar_back_forward", async () => {
+    const untitledTab: OpenNoteTab = {
+      id: "tab-u1",
+      relPath: "Untitled.md",
+      title: "Untitled",
+      icon: null,
+      cover: null,
+      fullWidth: false,
+      content: "---\ntitle: \"Untitled\"\n---\n\n",
+      savedContent: "---\ntitle: \"Untitled\"\n---\n\n",
+      diskHash: "h-u1",
+      diskMtimeMs: 1000,
+      isDirty: false,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+    };
+
+    const syncSpy = vi.fn().mockResolvedValue({
+      moved: true,
+      fromRel: "Untitled.md",
+      toRel: "Q1 Plan.md",
+    });
+    const navBackSpy = vi.fn().mockResolvedValue(true);
+    const navForwardSpy = vi.fn().mockResolvedValue(true);
+    const onOpenHistorySpy = vi.fn();
+    const onRequestExportSpy = vi.fn();
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      openTabs: [untitledTab],
+      activeTabId: untitledTab.id,
+      navBackStack: [{ kind: "note", relPath: "Prev.md" }],
+      navForwardStack: [],
+      navCurrent: { kind: "note", relPath: "Untitled.md" },
+      syncUntitledFilename: syncSpy,
+      navigateBack: navBackSpy,
+      navigateForward: navForwardSpy,
+    });
+    useEditorStore.setState({ focusTitleTabId: untitledTab.id });
+
+    const focusCommandSpy = vi.fn();
+    const mockEditor = {
+      isDestroyed: false,
+      commands: { focus: focusCommandSpy },
+    } as unknown as Parameters<typeof registerTabEditor>[1];
+    registerTabEditor(untitledTab.id, mockEditor, "primary");
+
+    function Harness() {
+      const tab = useVaultStore((s) =>
+        s.openTabs.find((t) => t.id === untitledTab.id),
+      );
+      return (
+        <div>
+          <TabBar hasAiPanel onOpenHistory={onOpenHistorySpy} />
+          {tab && (
+            <PageHeader tab={tab} onRequestExport={onRequestExportSpy} />
+          )}
+        </div>
+      );
+    }
+
+    try {
+      render(<Harness />);
+
+      // Title auto-focused and cleared focusTitleTabId
+      const titleInput = screen.getByLabelText("Page title") as HTMLInputElement;
+      expect(document.activeElement).toBe(titleInput);
+      expect(useEditorStore.getState().focusTitleTabId).toBeNull();
+
+      // Typing updates live title, blur triggers syncUntitledFilename
+      fireEvent.change(titleInput, { target: { value: "Q1 Plan" } });
+      expect(useVaultStore.getState().openTabs[0].title).toBe("Q1 Plan");
+
+      await act(async () => {
+        fireEvent.blur(titleInput);
+      });
+      expect(syncSpy).toHaveBeenCalledWith(untitledTab.id, "Q1 Plan");
+
+      // Enter triggers syncUntitledFilename AND focuses start of NotionEditor
+      syncSpy.mockClear();
+      await act(async () => {
+        fireEvent.keyDown(titleInput, { key: "Enter" });
+      });
+      expect(syncSpy).toHaveBeenCalledWith(untitledTab.id, "Q1 Plan");
+      expect(focusCommandSpy).toHaveBeenCalledWith("start");
+
+      // Hover strip Export button calls onRequestExport
+      fireEvent.click(screen.getByRole("button", { name: "Export" }));
+      expect(onRequestExportSpy).toHaveBeenCalledTimes(1);
+
+      // TabBar Back / Forward & History buttons
+      const backBtn = screen.getByRole("button", {
+        name: "Go Back",
+      }) as HTMLButtonElement;
+      const forwardBtn = screen.getByRole("button", {
+        name: "Go Forward",
+      }) as HTMLButtonElement;
+      expect(backBtn.disabled).toBe(false);
+      expect(forwardBtn.disabled).toBe(true);
+
+      await act(async () => {
+        fireEvent.click(backBtn);
+      });
+      expect(navBackSpy).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        useVaultStore.setState({
+          navBackStack: [],
+          navForwardStack: [{ kind: "note", relPath: "Next.md" }],
+        });
+      });
+      expect(backBtn.disabled).toBe(true);
+      expect(forwardBtn.disabled).toBe(false);
+
+      await act(async () => {
+        fireEvent.click(forwardBtn);
+      });
+      expect(navForwardSpy).toHaveBeenCalledTimes(1);
+
+      const historyBtn = screen.getByRole("button", { name: /History/i });
+      fireEvent.click(historyBtn);
+      expect(onOpenHistorySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      registerTabEditor(untitledTab.id, null, "primary");
+    }
+  });
+
+  it("test_command_palette_scrolls_active_item_and_runs_history_export_and_nav_actions", async () => {
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    const scrollMock = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollMock;
+
+    const onOpenHistory = vi.fn();
+    const onOpenExport = vi.fn();
+    const navBackSpy = vi.fn().mockResolvedValue(true);
+    const navForwardSpy = vi.fn().mockResolvedValue(true);
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      notesCatalog: Array.from({ length: 12 }, (_, idx) => ({
+        relPath: `Note-${idx + 1}.md`,
+        title: `Note ${idx + 1}`,
+        icon: null,
+        fileStem: `Note-${idx + 1}`,
+      })),
+      navBackStack: [{ kind: "note", relPath: "Note-1.md" }],
+      navForwardStack: [{ kind: "note", relPath: "Note-2.md" }],
+      navigateBack: navBackSpy,
+      navigateForward: navForwardSpy,
+    });
+    useEditorStore.setState({ commandPaletteOpen: true });
+
+    try {
+      render(
+        <CommandPalette
+          onOpenHistory={onOpenHistory}
+          onOpenExport={onOpenExport}
+        />,
+      );
+
+      const searchInput = screen.getByLabelText("Search notes and commands");
+      scrollMock.mockClear();
+
+      fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+      await waitFor(() => {
+        expect(scrollMock).toHaveBeenCalledWith({ block: "nearest" });
+      });
+
+      // Trigger Version History, Export Current Note..., Go Back, Go Forward
+      fireEvent.change(searchInput, { target: { value: "> Version History" } });
+      fireEvent.click(screen.getByRole("button", { name: /Version History/i }));
+      expect(onOpenHistory).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        useEditorStore.getState().setCommandPaletteOpen(true);
+      });
+      const input2 = screen.getByLabelText("Search notes and commands");
+      fireEvent.change(input2, { target: { value: "> Export" } });
+      fireEvent.click(
+        screen.getByRole("button", { name: /Export Current Note/i }),
+      );
+      expect(onOpenExport).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        useEditorStore.getState().setCommandPaletteOpen(true);
+      });
+      const input3 = screen.getByLabelText("Search notes and commands");
+      fireEvent.change(input3, { target: { value: "> Go Back" } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /Go Back/i }));
+      });
+      expect(navBackSpy).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        useEditorStore.getState().setCommandPaletteOpen(true);
+      });
+      const input4 = screen.getByLabelText("Search notes and commands");
+      fireEvent.change(input4, { target: { value: "> Go Forward" } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /Go Forward/i }));
+      });
+      expect(navForwardSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it("test_workspace_layout_multi_trigger_autosave_ctrl_s_manual_version_nav_keys_and_pre_ai", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    const writeSpy = vi
+      .spyOn(tauriApi, "writeNoteFile")
+      .mockImplementation(async (relPath) => ({
+        rel_path: relPath,
+        hash: `h-${Date.now()}`,
+        mtime_ms: 2000,
+      }));
+    const saveVersionSpy = vi
+      .spyOn(tauriApi, "saveNoteVersion")
+      .mockResolvedValue(null);
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "AI output" });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "ws-preai-stream";
+    });
+
+    useAiStore.setState({
+      providers: [
+        {
+          id: "prov-4",
+          name: "OpenAI",
+          kind: "openai_compatible",
+          base_url: "https://api.openai.com/v1",
+          model_id: "gpt-4o",
+          context_window: 128000,
+          temperature: 0.3,
+          has_api_key: true,
+          is_default: true,
+          created_at: 1000,
+          updated_at: 1000,
+        },
+      ],
+      activeProviderId: "prov-4",
+    });
+
+    const navBackSpy = vi.fn().mockResolvedValue(true);
+    const navForwardSpy = vi.fn().mockResolvedValue(true);
+
+    const demoTab: OpenNoteTab = {
+      id: "tab-ws",
+      relPath: "notes/demo.md",
+      title: "Demo",
+      icon: null,
+      cover: null,
+      fullWidth: false,
+      content: "---\ntitle: Demo\n---\n\nInitial text\n",
+      savedContent: "---\ntitle: Demo\n---\n\nInitial text\n",
+      diskHash: "h-1",
+      diskMtimeMs: 1000,
+      isDirty: false,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+    };
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      vaultHash: "vh-ws4",
+      openTabs: [demoTab],
+      activeTabId: demoTab.id,
+      focusedPane: "primary",
+      navigateBack: navBackSpy,
+      navigateForward: navForwardSpy,
+    });
+
+    render(<WorkspaceLayout />);
+
+    // 1. Window blur flushes dirty note immediately
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(demoTab.id, "---\ntitle: Demo\n---\n\nBlur edit\n");
+    });
+    await act(async () => {
+      fireEvent.blur(window);
+    });
+    expect(writeSpy).toHaveBeenCalledWith(
+      "notes/demo.md",
+      "---\ntitle: Demo\n---\n\nBlur edit\n",
+    );
+
+    // 2. Document visibilitychange: hidden flushes dirty note
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(demoTab.id, "---\ntitle: Demo\n---\n\nHidden edit\n");
+    });
+    const origVisibilityDescriptor = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    try {
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    } finally {
+      if (origVisibilityDescriptor) {
+        Object.defineProperty(document, "visibilityState", origVisibilityDescriptor);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    }
+    expect(writeSpy).toHaveBeenCalledWith(
+      "notes/demo.md",
+      "---\ntitle: Demo\n---\n\nHidden edit\n",
+    );
+
+    // 3. 30-second periodic dirty safety flush
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === demoTab.id
+            ? {
+                ...t,
+                content: "---\ntitle: Demo\n---\n\nInterval edit\n",
+                isDirty: true,
+              }
+            : t,
+        ),
+      }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(writeSpy).toHaveBeenCalledWith(
+      "notes/demo.md",
+      "---\ntitle: Demo\n---\n\nInterval edit\n",
+    );
+
+    // 4. Ctrl+S flushes dirty tab AND saves "manual" version snapshot
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(demoTab.id, "---\ntitle: Demo\n---\n\nManual save\n");
+    });
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(writeSpy).toHaveBeenCalledWith(
+      "notes/demo.md",
+      "---\ntitle: Demo\n---\n\nManual save\n",
+    );
+    expect(saveVersionSpy).toHaveBeenCalledWith("notes/demo.md", "manual", null);
+
+    // 5. Alt+ArrowLeft/Right and mouse button 3/4 navigate Back/Forward
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    fireEvent.mouseUp(window, { button: 3 });
+    fireEvent.mouseUp(window, { button: 4 });
+    expect(navBackSpy).toHaveBeenCalledTimes(2);
+    expect(navForwardSpy).toHaveBeenCalledTimes(2);
+
+    // 6. Ctrl+J fallback opens InlineAiPopover outside ProseMirror & Accept saves pre_ai snapshot
+    vi.useRealTimers();
+    const titleInput = screen.getByLabelText("Page title");
+    titleInput.focus();
+    await act(async () => {
+      fireEvent.keyDown(titleInput, { key: "j", ctrlKey: true });
+    });
+    expect(
+      await screen.findByRole("dialog", { name: "Inline AI assistant" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Write draft$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("AI output")).toBeTruthy();
+    });
+    const contentBeforeAccept = useVaultStore.getState().openTabs[0].content;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Insert$/i }));
+    });
+    expect(saveVersionSpy).toHaveBeenCalledWith(
+      "notes/demo.md",
+      "pre_ai",
+      contentBeforeAccept,
+    );
+
+    // 7. Ctrl+J does not reopen Inline AI when CommandPalette modal is open
+    act(() => {
+      useEditorStore.getState().setCommandPaletteOpen(true);
+    });
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+    });
+    expect(
+      screen.queryByRole("dialog", { name: "Inline AI assistant" }),
+    ).toBeNull();
   });
 });

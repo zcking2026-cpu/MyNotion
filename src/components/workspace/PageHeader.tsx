@@ -7,6 +7,7 @@ import {
   resolveVaultAssetSrc,
   saveVaultAsset,
 } from "../../lib/tauri";
+import { getTabEditor, useEditorStore } from "../../stores/editorStore";
 import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
 
 const APPLE_COVER_GRADIENTS: { id: string; label: string; css: string }[] = [
@@ -185,12 +186,22 @@ export function resolveCoverStyle(
 
 export interface PageHeaderProps {
   tab: OpenNoteTab;
+  pane?: "primary" | "split";
   onRequestAddProperty?: () => void;
+  onRequestExport?: () => void;
 }
 
-export function PageHeader({ tab, onRequestAddProperty }: PageHeaderProps) {
+export function PageHeader({
+  tab,
+  pane = "primary",
+  onRequestAddProperty,
+  onRequestExport,
+}: PageHeaderProps) {
   const vaultPath = useVaultStore((s) => s.vaultPath);
   const markTabDirty = useVaultStore((s) => s.markTabDirty);
+  const syncUntitledFilename = useVaultStore((s) => s.syncUntitledFilename);
+  const focusTitleTabId = useEditorStore((s) => s.focusTitleTabId);
+  const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
 
   const parsed = useMemo(() => parseFrontmatter(tab.content), [tab.content]);
   const explicitFmTitle =
@@ -219,6 +230,18 @@ export function PageHeader({ tab, onRequestAddProperty }: PageHeaderProps) {
       setTitleDraft(explicitFmTitle || tab.title);
     }
   }, [tab.id, explicitFmTitle, tab.title]);
+
+  useEffect(() => {
+    if (focusTitleTabId !== tab.id) {
+      return;
+    }
+    const input = titleInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+    setFocusTitleTabId(null);
+  }, [focusTitleTabId, setFocusTitleTabId, tab.id]);
 
   useEffect(() => {
     if (!coverMenuOpen) {
@@ -381,12 +404,21 @@ export function PageHeader({ tab, onRequestAddProperty }: PageHeaderProps) {
             >
               {tab.fullWidth ? "Standard width" : "Full width"}
             </button>
+            {!tab.isVirtual && (
+              <button
+                type="button"
+                onClick={() => onRequestExport?.()}
+                className="rounded-md px-2 py-0.5 transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              >
+                Export
+              </button>
+            )}
           </div>
 
           {coverMenuOpen && (
             <div
               ref={coverPopoverRef}
-              className="absolute top-7 left-0 z-30 w-72 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-3 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+              className="mn-animate-pop absolute top-7 left-0 z-30 w-72 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-3 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
             >
               <div className="mb-2 flex items-center justify-between text-xs font-medium text-[var(--mn-text)]">
                 <span>Page Cover</span>
@@ -487,6 +519,19 @@ export function PageHeader({ tab, onRequestAddProperty }: PageHeaderProps) {
             placeholder="Untitled"
             value={titleDraft}
             onChange={(e) => handleTitleChange(e.target.value)}
+            onBlur={() => {
+              void syncUntitledFilename(tab.id, titleDraft.trim());
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void syncUntitledFilename(tab.id, titleDraft.trim());
+                const editor = getTabEditor(tab.id, pane);
+                if (editor && !editor.isDestroyed) {
+                  editor.commands.focus("start");
+                }
+              }
+            }}
             className="w-full bg-transparent text-[32px] leading-[1.2] font-bold tracking-[-0.032em] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/45 focus:outline-none"
           />
         </div>

@@ -1,3 +1,4 @@
+import { TextSelection } from "@tiptap/pm/state";
 import {
   AlertCircle,
   Plus,
@@ -15,6 +16,7 @@ import {
   isTauriRuntime,
   listenVaultFsEvents,
   registerWindowCloseFlush,
+  saveNoteVersion,
 } from "../../lib/tauri";
 import { useAiStore } from "../../stores/aiStore";
 import {
@@ -60,6 +62,8 @@ export interface WorkspaceLayoutProps {
   renderRightAiPanel?: () => ReactNode;
   renderMcpSettingsTab?: () => ReactNode;
   onOpenSettings?: () => void;
+  onOpenHistory?: () => void;
+  onRequestExport?: () => void;
   externalTools?: ToolDefinition[];
   executeExternalTool?: (
     name: string,
@@ -89,6 +93,8 @@ export function WorkspaceLayout({
   renderRightAiPanel,
   renderMcpSettingsTab,
   onOpenSettings,
+  onOpenHistory,
+  onRequestExport,
   externalTools,
   executeExternalTool,
   mcpResources,
@@ -128,11 +134,14 @@ export function WorkspaceLayout({
   const restoreDeletedTab = useVaultStore((s) => s.restoreDeletedTab);
   const handleExternalFsEvent = useVaultStore((s) => s.handleExternalFsEvent);
   const setFolderViewMode = useVaultStore((s) => s.setFolderViewMode);
+  const navigateBack = useVaultStore((s) => s.navigateBack);
+  const navigateForward = useVaultStore((s) => s.navigateForward);
 
   const sidebarOpen = useEditorStore((s) => s.sidebarOpen);
   const rightAiPanelOpen = useEditorStore((s) => s.rightAiPanelOpen);
   const toggleCommandPalette = useEditorStore((s) => s.toggleCommandPalette);
   const setCommandPaletteOpen = useEditorStore((s) => s.setCommandPaletteOpen);
+  const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
   const setHeadingsForTab = useEditorStore((s) => s.setHeadingsForTab);
   const statusToast = useEditorStore((s) => s.statusToast);
   const clearToast = useEditorStore((s) => s.clearToast);
@@ -188,9 +197,51 @@ export function WorkspaceLayout({
     [onOpenSettings],
   );
 
-  // Global keyboard shortcuts: Ctrl+K, Ctrl+S, Ctrl+\, Ctrl+,
+  const handleTriggerInlineAi = useCallback(
+    (tab: OpenNoteTab, pane: "primary" | "split", trigger: InlineAiTrigger) => {
+      const editor = getTabEditor(tab.id, pane);
+      const { anchorRect, noteContext } = extractInlineAiContext(
+        editor,
+        trigger,
+        tab.content,
+      );
+
+      setInlineAiSession({
+        tabId: tab.id,
+        pane,
+        notePath: tab.relPath,
+        noteContext,
+        trigger,
+        anchorRect,
+      });
+    },
+    [],
+  );
+
+  // Global keyboard shortcuts: Ctrl+K, Ctrl+S (+ manual version), Ctrl+J fallback, Ctrl+\, Ctrl+,, Alt+Left/Right
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        !e.defaultPrevented &&
+        !settingsOpen &&
+        !useEditorStore.getState().commandPaletteOpen
+      ) {
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          void navigateBack();
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          void navigateForward();
+          return;
+        }
+      }
+
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) {
         return;
@@ -201,7 +252,94 @@ export function WorkspaceLayout({
         toggleCommandPalette();
       } else if (key === "s") {
         e.preventDefault();
-        void flushSave();
+        void (async () => {
+          const stateBefore = useVaultStore.getState();
+          const targetId =
+            stateBefore.focusedPane === "split" && stateBefore.splitTabId
+              ? stateBefore.splitTabId
+              : stateBefore.activeTabId;
+          await flushSave();
+          const stateAfter = useVaultStore.getState();
+          const isDbView =
+            Boolean(stateAfter.activeFolderView) &&
+            stateAfter.activeFolderView?.mode !== "documents";
+          const targetTab = targetId
+            ? stateAfter.openTabs.find((t) => t.id === targetId)
+            : undefined;
+          if (
+            !isDbView &&
+            targetTab &&
+            !targetTab.isVirtual &&
+            !targetTab.isDirty &&
+            targetTab.conflict === null &&
+            !targetTab.deletedOnDisk
+          ) {
+            try {
+              await saveNoteVersion(targetTab.relPath, "manual", null);
+            } catch {
+              // Ignore non-fatal version snapshot errors outside Tauri
+            }
+          }
+        })();
+      } else if (key === "j") {
+        if (
+          e.defaultPrevented ||
+          settingsOpen ||
+          useEditorStore.getState().commandPaletteOpen
+        ) {
+          return;
+        }
+        if (
+          typeof Element !== "undefined" &&
+          e.target instanceof Element &&
+          e.target.closest('[role="dialog"]')
+        ) {
+          return;
+        }
+        const state = useVaultStore.getState();
+        const isDbView =
+          Boolean(state.activeFolderView) &&
+          state.activeFolderView?.mode !== "documents";
+        const targetPane: "primary" | "split" =
+          state.focusedPane === "split" && state.splitTabId
+            ? "split"
+            : "primary";
+        const targetTabId =
+          targetPane === "split" ? state.splitTabId : state.activeTabId;
+        const targetTab = targetTabId
+          ? state.openTabs.find((t) => t.id === targetTabId)
+          : undefined;
+        if (!isDbView && targetTab) {
+          e.preventDefault();
+          const editor = getTabEditor(targetTab.id, targetPane);
+          let trigger: InlineAiTrigger = {
+            selectionText: "",
+            range: { from: 1, to: 1 },
+            mode: "slash",
+          };
+          if (editor && !editor.isDestroyed) {
+            const { selection } = editor.state;
+            if (selection instanceof TextSelection && !selection.empty) {
+              trigger = {
+                selectionText: editor.state.doc.textBetween(
+                  selection.from,
+                  selection.to,
+                  "\n",
+                ),
+                range: { from: selection.from, to: selection.to },
+                mode: "selection",
+              };
+            } else {
+              const pos = selection.from;
+              trigger = {
+                selectionText: "",
+                range: { from: pos, to: pos },
+                mode: "slash",
+              };
+            }
+          }
+          handleTriggerInlineAi(targetTab, targetPane, trigger);
+        }
       } else if (e.key === "\\") {
         e.preventDefault();
         toggleSplitPane();
@@ -212,7 +350,65 @@ export function WorkspaceLayout({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [flushSave, handleOpenSettings, toggleCommandPalette, toggleSplitPane]);
+  }, [
+    flushSave,
+    handleOpenSettings,
+    handleTriggerInlineAi,
+    navigateBack,
+    navigateForward,
+    settingsOpen,
+    toggleCommandPalette,
+    toggleSplitPane,
+  ]);
+
+  // Mouse side buttons (button 3 = Back, button 4 = Forward)
+  useEffect(() => {
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        void navigateBack();
+      } else if (e.button === 4) {
+        e.preventDefault();
+        void navigateForward();
+      }
+    };
+    window.addEventListener("mouseup", onMouseUp);
+    return () => window.removeEventListener("mouseup", onMouseUp);
+  }, [navigateBack, navigateForward]);
+
+  // Multi-trigger auto-save: window blur, visibilitychange: hidden, and 30s dirty safety interval
+  useEffect(() => {
+    const onWindowBlur = () => {
+      void flushSave();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        void flushSave();
+      }
+    };
+    const intervalId = window.setInterval(() => {
+      const hasEligibleDirty = useVaultStore
+        .getState()
+        .openTabs.some(
+          (t) =>
+            t.isDirty &&
+            !t.isSaving &&
+            t.conflict === null &&
+            !t.deletedOnDisk,
+        );
+      if (hasEligibleDirty) {
+        void flushSave();
+      }
+    }, 30_000);
+
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.clearInterval(intervalId);
+    };
+  }, [flushSave]);
 
   // Flush dirty non-conflicted tabs on Tauri window close & browser beforeunload
   useEffect(() => {
@@ -261,27 +457,6 @@ export function WorkspaceLayout({
       void createNote("", notePart);
     },
     [createNote, notesCatalog, openNoteTab],
-  );
-
-  const handleTriggerInlineAi = useCallback(
-    (tab: OpenNoteTab, pane: "primary" | "split", trigger: InlineAiTrigger) => {
-      const editor = getTabEditor(tab.id, pane);
-      const { anchorRect, noteContext } = extractInlineAiContext(
-        editor,
-        trigger,
-        tab.content,
-      );
-
-      setInlineAiSession({
-        tabId: tab.id,
-        pane,
-        notePath: tab.relPath,
-        noteContext,
-        trigger,
-        anchorRect,
-      });
-    },
-    [],
   );
 
   // Close active Inline AI popover if its tab closes, vault switches, or folder Database view opens.
@@ -378,6 +553,8 @@ export function WorkspaceLayout({
         <PageHeader
           key={`hdr:${pane}:${tab.id}`}
           tab={tab}
+          pane={pane}
+          onRequestExport={onRequestExport}
           onRequestAddProperty={() =>
             setAddPropertyRequest((prev) => ({
               ...prev,
@@ -433,12 +610,12 @@ export function WorkspaceLayout({
       {sidebarOpen && <Sidebar onOpenSettings={() => handleOpenSettings("general")} />}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TabBar hasAiPanel={true} />
+        <TabBar hasAiPanel={true} onOpenHistory={onOpenHistory} />
 
         {statusToast && (
           <div
             role="status"
-            className={`flex items-center justify-between border-b px-4 py-1.5 text-xs ${
+            className={`mn-animate-toast flex items-center justify-between border-b px-4 py-1.5 text-xs ${
               statusToast.kind === "error"
                 ? "border-red-500/20 bg-red-500/8 text-red-700 dark:text-red-300"
                 : statusToast.kind === "warning"
@@ -489,7 +666,13 @@ export function WorkspaceLayout({
                 <div className="flex items-center justify-center gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => void createNote("", "Untitled")}
+                    onClick={() =>
+                      void createNote("", "Untitled").then((created) => {
+                        if (created) {
+                          setFocusTitleTabId(created.id);
+                        }
+                      })
+                    }
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3.5 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
                   >
                     <Plus className="h-3.5 w-3.5" />
@@ -518,7 +701,7 @@ export function WorkspaceLayout({
           {rightAiPanelOpen && (
             <aside
               aria-label="AI Assistant Panel"
-              className="flex w-96 shrink-0 flex-col border-l border-[var(--mn-border)] bg-[var(--mn-surface)]"
+              className="mn-animate-slide-right flex w-96 shrink-0 flex-col border-l border-[var(--mn-border)] bg-[var(--mn-surface)]"
             >
               {renderRightAiPanel ? (
                 renderRightAiPanel()
@@ -546,6 +729,16 @@ export function WorkspaceLayout({
           noteContext={inlineAiSession.noteContext}
           anchorRect={inlineAiSession.anchorRect}
           onAccept={(text, mode) => {
+            const currentTab = useVaultStore
+              .getState()
+              .openTabs.find((t) => t.id === inlineAiSession.tabId);
+            if (currentTab && !currentTab.isVirtual) {
+              void saveNoteVersion(
+                inlineAiSession.notePath,
+                "pre_ai",
+                currentTab.content,
+              ).catch(() => {});
+            }
             const editor = getTabEditor(
               inlineAiSession.tabId,
               inlineAiSession.pane,
@@ -577,7 +770,11 @@ export function WorkspaceLayout({
         />
       )}
 
-      <CommandPalette onOpenSettings={() => handleOpenSettings("general")} />
+      <CommandPalette
+        onOpenSettings={() => handleOpenSettings("general")}
+        onOpenHistory={onOpenHistory}
+        onOpenExport={onRequestExport}
+      />
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}

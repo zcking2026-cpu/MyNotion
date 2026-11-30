@@ -1,7 +1,9 @@
 import {
   AlertTriangle,
+  ChevronLeft,
   ChevronRight,
   Columns2,
+  History,
   PanelLeft,
   PanelRight,
   Sparkles,
@@ -16,6 +18,7 @@ import { WindowControls } from "./WindowControls";
 
 export interface TabBarProps {
   hasAiPanel?: boolean;
+  onOpenHistory?: () => void;
 }
 
 interface BreadcrumbSegment {
@@ -84,7 +87,7 @@ function renderQuietSaveStatus(tab: OpenNoteTab | null) {
   );
 }
 
-export function TabBar({ hasAiPanel = false }: TabBarProps) {
+export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
   const tree = useVaultStore((s) => s.tree);
   const notesCatalog = useVaultStore((s) => s.notesCatalog);
   const openTabs = useVaultStore((s) => s.openTabs);
@@ -92,12 +95,16 @@ export function TabBar({ hasAiPanel = false }: TabBarProps) {
   const splitTabId = useVaultStore((s) => s.splitTabId);
   const focusedPane = useVaultStore((s) => s.focusedPane);
   const activeFolderView = useVaultStore((s) => s.activeFolderView);
+  const canGoBack = useVaultStore((s) => s.navBackStack.length > 0);
+  const canGoForward = useVaultStore((s) => s.navForwardStack.length > 0);
   const setActiveTab = useVaultStore((s) => s.setActiveTab);
   const closeTab = useVaultStore((s) => s.closeTab);
   const openNoteTab = useVaultStore((s) => s.openNoteTab);
   const openVirtualParentTab = useVaultStore((s) => s.openVirtualParentTab);
   const closeFolderView = useVaultStore((s) => s.closeFolderView);
   const toggleSplitPane = useVaultStore((s) => s.toggleSplitPane);
+  const navigateBack = useVaultStore((s) => s.navigateBack);
+  const navigateForward = useVaultStore((s) => s.navigateForward);
 
   const tabsEnabled = useEditorStore((s) => s.tabsEnabled);
   const sidebarOpen = useEditorStore((s) => s.sidebarOpen);
@@ -269,6 +276,29 @@ export function TabBar({ hasAiPanel = false }: TabBarProps) {
             <PanelLeft className="h-4 w-4" strokeWidth={1.6} />
           </button>
         )}
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            aria-label="Go Back"
+            title="Back (Alt+Left)"
+            disabled={!canGoBack}
+            onClick={() => void navigateBack()}
+            className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-[7px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:pointer-events-none disabled:opacity-30"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.6} />
+          </button>
+          <button
+            type="button"
+            aria-label="Go Forward"
+            title="Forward (Alt+Right)"
+            disabled={!canGoForward}
+            onClick={() => void navigateForward()}
+            className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-[7px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:pointer-events-none disabled:opacity-30"
+          >
+            <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.6} />
+          </button>
+        </div>
 
         {!tabsEnabled ? (
           <div
@@ -448,6 +478,19 @@ export function TabBar({ hasAiPanel = false }: TabBarProps) {
       </div>
 
       <div className="ml-2 flex shrink-0 items-center gap-0.5">
+        {activeTab && !activeTab.isVirtual && !isDatabaseViewActive && (
+          <button
+            type="button"
+            onClick={() => onOpenHistory?.()}
+            aria-label="Version History"
+            title="Version History"
+            className="inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          >
+            <History className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <span className="hidden lg:inline">History</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => toggleSplitPane()}
