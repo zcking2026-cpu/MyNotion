@@ -2,7 +2,7 @@ import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../lib/tauri";
 import { useEditorStore } from "../editorStore";
-import { useVaultStore } from "../vaultStore";
+import { type VaultState, useVaultStore } from "../vaultStore";
 
 function resetVaultStore() {
   useVaultStore.getState().resetStore?.();
@@ -2089,5 +2089,460 @@ describe("vaultStore auto-save and conflict protection", () => {
     expect(useVaultStore.getState().navBackStack).toEqual([]);
     expect(useVaultStore.getState().navForwardStack).toEqual([]);
     expect(useVaultStore.getState().navCurrent).toBeNull();
+  });
+
+  it("test_concurrent_navigateBack_steps_sequentially_and_preserves_midflight_mutations", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-nav-race",
+      app_data_dir: "D:/appdata/vh-nav-race",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      { rel_path: "A.md", name: "A.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "B.md", name: "B.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "C.md", name: "C.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "X.md", name: "X.md", is_dir: false, mtime_ms: 1000, children: [] },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "setGlobalSetting").mockResolvedValue();
+
+    let deferredB: ((v: tauriApi.NoteFileContent) => void) | null = null;
+    let deferredA: ((v: tauriApi.NoteFileContent) => void) | null = null;
+    let delayTargetB = false;
+    let delayTargetA = false;
+
+    const readSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockImplementation(async (relPath) => {
+        if (relPath === "B.md" && delayTargetB) {
+          return new Promise<tauriApi.NoteFileContent>((resolve) => {
+            deferredB = resolve;
+          });
+        }
+        if (relPath === "A.md" && delayTargetA) {
+          return new Promise<tauriApi.NoteFileContent>((resolve) => {
+            deferredA = resolve;
+          });
+        }
+        return {
+          rel_path: relPath,
+          content: `---\ntitle: ${relPath.replace(/\.md$/, "")}\n---\n\nBody of ${relPath}\n`,
+          hash: `h-${relPath}`,
+          mtime_ms: 1000,
+        };
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("A.md");
+      await useVaultStore.getState().openNoteTab("B.md");
+      await useVaultStore.getState().openNoteTab("C.md");
+    });
+
+    // Enable delayed reads when stepping back twice concurrently
+    delayTargetB = true;
+    delayTargetA = true;
+    readSpy.mockClear();
+
+    let p1!: Promise<boolean>;
+    let p2!: Promise<boolean>;
+    act(() => {
+      p1 = useVaultStore.getState().navigateBack();
+      p2 = useVaultStore.getState().navigateBack();
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // First navigation must be waiting on B.md before second navigation reads A.md
+    expect(deferredB).not.toBeNull();
+    expect(deferredA).toBeNull();
+
+    await act(async () => {
+      deferredB!({
+        rel_path: "B.md",
+        content: "---\ntitle: B\n---\n\nBody of B.md\n",
+        hash: "h-B-back",
+        mtime_ms: 1500,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(deferredA).not.toBeNull();
+
+    let results!: [boolean, boolean];
+    await act(async () => {
+      deferredA!({
+        rel_path: "A.md",
+        content: "---\ntitle: A\n---\n\nBody of A.md\n",
+        hash: "h-A-back",
+        mtime_ms: 1600,
+      });
+      results = await Promise.all([p1, p2]);
+    });
+
+    expect(results).toEqual([true, true]);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "A.md",
+    });
+    expect(useVaultStore.getState().navBackStack).toEqual([]);
+    expect(useVaultStore.getState().navForwardStack).toEqual([
+      { kind: "note", relPath: "C.md" },
+      { kind: "note", relPath: "B.md" },
+    ]);
+
+    // Part 2: Mid-flight moveOrRenamePageNode & deleteEntry during await activateNavEntry must survive
+    delayTargetB = false;
+    delayTargetA = false;
+    await act(async () => {
+      await useVaultStore.getState().closeVault({ force: true });
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+    // openVault auto-opens the first file (A.md); reset stack cleanly before building X -> A -> B -> C
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("X.md");
+      useVaultStore.setState({
+        navBackStack: [],
+        navForwardStack: [],
+        navCurrent: { kind: "note", relPath: "X.md" },
+      });
+      await useVaultStore.getState().openNoteTab("A.md");
+      await useVaultStore.getState().openNoteTab("B.md");
+      await useVaultStore.getState().openNoteTab("C.md");
+    });
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "note", relPath: "X.md" },
+      { kind: "note", relPath: "A.md" },
+      { kind: "note", relPath: "B.md" },
+    ]);
+
+    vi.spyOn(tauriApi, "movePageSubtree").mockResolvedValue({
+      moved_notes: [
+        {
+          from_rel: "A.md",
+          to_rel: "A2.md",
+          receipt: { rel_path: "A2.md", hash: "h-a2", mtime_ms: 2100 },
+        },
+      ],
+      updated_link_files: [],
+      from_dir_rel: null,
+      to_dir_rel: null,
+    });
+    vi.spyOn(tauriApi, "deleteVaultEntry").mockResolvedValue();
+
+    deferredB = null;
+    delayTargetB = true;
+    let midFlightNav!: Promise<boolean>;
+    act(() => {
+      midFlightNav = useVaultStore.getState().navigateBack();
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(deferredB).not.toBeNull();
+
+    // Mutate stacks mid-flight while B.md read is unresolved
+    await act(async () => {
+      await useVaultStore.getState().moveOrRenamePageNode(
+        {
+          id: "A",
+          slug: "A",
+          title: "A",
+          noteRelPath: "A.md",
+          childDirRel: "A",
+          hasCompanionDir: false,
+          children: [],
+        },
+        { newTitle: "A2" },
+      );
+      await useVaultStore.getState().deleteEntry("X.md");
+    });
+
+    let navDone = false;
+    await act(async () => {
+      deferredB!({
+        rel_path: "B.md",
+        content: "---\ntitle: B\n---\n\nBody of B.md\n",
+        hash: "h-B-mid",
+        mtime_ms: 2200,
+      });
+      navDone = await midFlightNav;
+    });
+
+    expect(navDone).toBe(true);
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "note",
+      relPath: "B.md",
+    });
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "note", relPath: "A2.md" },
+    ]);
+    expect(useVaultStore.getState().navForwardStack).toEqual([
+      { kind: "note", relPath: "C.md" },
+    ]);
+  });
+
+  it("test_syncUntitledFilename_still_renames_when_evicted_in_single_page_mode", async () => {
+    useEditorStore.setState({ tabsEnabled: false });
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-evict",
+      app_data_dir: "D:/appdata/vh-evict",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      { rel_path: "Untitled.md", name: "Untitled.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "Untitled-2.md", name: "Untitled-2.md", is_dir: false, mtime_ms: 1000, children: [] },
+      { rel_path: "Other.md", name: "Other.md", is_dir: false, mtime_ms: 1000, children: [] },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "setGlobalSetting").mockResolvedValue();
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content:
+        relPath === "Untitled.md" || relPath === "Untitled-2.md"
+          ? "---\ntitle: \"Untitled\"\n---\n\n"
+          : "---\ntitle: Other\n---\n\nOther body\n",
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+
+    let resolveWrite!: (v: tauriApi.WriteReceipt) => void;
+    const writeSpy = vi.spyOn(tauriApi, "writeNoteFile").mockImplementation(
+      () =>
+        new Promise<tauriApi.WriteReceipt>((resolve) => {
+          resolveWrite = resolve;
+        }),
+    );
+    const moveSpy = vi
+      .spyOn(tauriApi, "movePageSubtree")
+      .mockImplementation(async (req) => ({
+        moved_notes: [
+          {
+            from_rel: req.from_note_rel!,
+            to_rel: req.to_note_rel!,
+            receipt: {
+              rel_path: req.to_note_rel!,
+              hash: "h-renamed",
+              mtime_ms: 2100,
+            },
+          },
+        ],
+        updated_link_files: [],
+        from_dir_rel: null,
+        to_dir_rel: null,
+      }));
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Untitled.md");
+    });
+
+    const untitledTab = useVaultStore.getState().openTabs[0];
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(untitledTab.id, "---\ntitle: Q1 Plan\n---\n\nDraft\n");
+    });
+
+    // Case 1: Concurrent syncUntitledFilename + single-page openNoteTab("Other.md")
+    let syncPromise!: ReturnType<VaultState["syncUntitledFilename"]>;
+    let switchPromise!: ReturnType<VaultState["openNoteTab"]>;
+    act(() => {
+      syncPromise = useVaultStore
+        .getState()
+        .syncUntitledFilename(untitledTab.id, "Q1 Plan");
+      switchPromise = useVaultStore.getState().openNoteTab("Other.md");
+    });
+
+    expect(writeSpy).toHaveBeenCalledWith(
+      "Untitled.md",
+      "---\ntitle: Q1 Plan\n---\n\nDraft\n",
+    );
+
+    await act(async () => {
+      resolveWrite({ rel_path: "Untitled.md", hash: "h-u-saved", mtime_ms: 1500 });
+      const [syncRes] = await Promise.all([syncPromise, switchPromise]);
+      expect(syncRes).toMatchObject({
+        moved: true,
+        fromRel: "Untitled.md",
+        toRel: "Q1 Plan.md",
+      });
+    });
+
+    expect(moveSpy).toHaveBeenCalledWith({
+      from_note_rel: "Untitled.md",
+      from_dir_rel: null,
+      to_note_rel: "Q1 Plan.md",
+      to_dir_rel: null,
+      new_title: "Q1 Plan",
+    });
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "Other.md",
+    ]);
+    expect(useVaultStore.getState().navBackStack).toEqual([
+      { kind: "note", relPath: "Q1 Plan.md" },
+    ]);
+
+    // Case 2: Explicit eviction completes before syncUntitledFilename finishes awaiting saveSingleTab
+    moveSpy.mockClear();
+    await act(async () => {
+      await useVaultStore.getState().openNoteTab("Untitled-2.md");
+    });
+    const untitled2 = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "Untitled-2.md")!;
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(untitled2.id, "---\ntitle: Evicted Plan\n---\n\nDraft 2\n");
+    });
+
+    let closePromise!: Promise<boolean>;
+    let syncEvictedPromise!: ReturnType<VaultState["syncUntitledFilename"]>;
+    act(() => {
+      closePromise = useVaultStore.getState().closeTab(untitled2.id);
+      syncEvictedPromise = useVaultStore
+        .getState()
+        .syncUntitledFilename(untitled2.id, "Evicted Plan");
+    });
+
+    await act(async () => {
+      resolveWrite({ rel_path: "Untitled-2.md", hash: "h-u2-saved", mtime_ms: 1700 });
+      const [closed, evictedSync] = await Promise.all([
+        closePromise,
+        syncEvictedPromise,
+      ]);
+      expect(closed).toBe(true);
+      expect(evictedSync).toMatchObject({
+        moved: true,
+        fromRel: "Untitled-2.md",
+        toRel: "Evicted Plan.md",
+      });
+    });
+    expect(moveSpy).toHaveBeenCalledWith({
+      from_note_rel: "Untitled-2.md",
+      from_dir_rel: null,
+      to_note_rel: "Evicted Plan.md",
+      to_dir_rel: null,
+      new_title: "Evicted Plan",
+    });
+  });
+
+  it("test_mid_move_autosave_waits_for_movePageSubtree_and_writes_to_new_path", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-mid-move",
+      app_data_dir: "D:/appdata/vh-mid-move",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      { rel_path: "Untitled.md", name: "Untitled.md", is_dir: false, mtime_ms: 1000, children: [] },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "setGlobalSetting").mockResolvedValue();
+
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content:
+        relPath === "Renamed.md"
+          ? "---\ntitle: \"Renamed\"\n---\n\n"
+          : "---\ntitle: \"Untitled\"\n---\n\n",
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+
+    type MoveReceipt = Awaited<ReturnType<typeof tauriApi.movePageSubtree>>;
+    let resolveMove!: (v: MoveReceipt) => void;
+    const moveSpy = vi.spyOn(tauriApi, "movePageSubtree").mockImplementation(
+      () =>
+        new Promise<MoveReceipt>((resolve) => {
+          resolveMove = resolve;
+        }),
+    );
+    const writeSpy = vi
+      .spyOn(tauriApi, "writeNoteFile")
+      .mockImplementation(async (relPath) => ({
+        rel_path: relPath,
+        hash: "h-mid-saved",
+        mtime_ms: 3000,
+      }));
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Untitled.md");
+    });
+
+    const tab = useVaultStore.getState().openTabs[0];
+
+    // Start rename while tab is clean so movePageSubtree begins immediately and stays pending
+    let movePromise!: ReturnType<VaultState["syncUntitledFilename"]>;
+    act(() => {
+      movePromise = useVaultStore
+        .getState()
+        .syncUntitledFilename(tab.id, "Renamed");
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(moveSpy).toHaveBeenCalledTimes(1);
+
+    // Edit note mid-move and advance the 800ms autosave debounce timer while movePageSubtree is still pending
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(tab.id, "---\ntitle: Untitled\n---\n\nMid-move body\n");
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800);
+    });
+
+    // Must NOT write against pre-move Untitled.md while movePageSubtree is in flight
+    expect(writeSpy).not.toHaveBeenCalled();
+
+    // Resolve movePageSubtree; blocked autosave must wake up and write to Renamed.md
+    await act(async () => {
+      resolveMove({
+        moved_notes: [
+          {
+            from_rel: "Untitled.md",
+            to_rel: "Renamed.md",
+            receipt: { rel_path: "Renamed.md", hash: "h-moved", mtime_ms: 2000 },
+          },
+        ],
+        updated_link_files: [],
+        from_dir_rel: null,
+        to_dir_rel: null,
+      });
+      const res = await movePromise;
+      expect(res.moved).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(writeSpy).toHaveBeenCalledWith(
+      "Renamed.md",
+      expect.stringContaining("Mid-move body"),
+    );
+    expect(writeSpy).not.toHaveBeenCalledWith("Untitled.md", expect.anything());
+    const updatedTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === tab.id)!;
+    expect(updatedTab.relPath).toBe("Renamed.md");
+    expect(updatedTab.title).toBe("Renamed");
+    expect(updatedTab.isDirty).toBe(false);
   });
 });

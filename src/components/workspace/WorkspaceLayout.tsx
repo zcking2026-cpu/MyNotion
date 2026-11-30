@@ -228,7 +228,11 @@ export function WorkspaceLayout({
         !e.shiftKey &&
         !e.defaultPrevented &&
         !settingsOpen &&
-        !useEditorStore.getState().commandPaletteOpen
+        !useEditorStore.getState().commandPaletteOpen &&
+        !(
+          typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"]') !== null
+        )
       ) {
         if (e.key === "ArrowLeft") {
           e.preventDefault();
@@ -364,17 +368,27 @@ export function WorkspaceLayout({
   // Mouse side buttons (button 3 = Back, button 4 = Forward)
   useEffect(() => {
     const onMouseUp = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) {
+        return;
+      }
+      if (
+        settingsOpen ||
+        useEditorStore.getState().commandPaletteOpen ||
+        (typeof document !== "undefined" &&
+          document.querySelector('[role="dialog"]') !== null)
+      ) {
+        return;
+      }
+      e.preventDefault();
       if (e.button === 3) {
-        e.preventDefault();
         void navigateBack();
-      } else if (e.button === 4) {
-        e.preventDefault();
+      } else {
         void navigateForward();
       }
     };
     window.addEventListener("mouseup", onMouseUp);
     return () => window.removeEventListener("mouseup", onMouseUp);
-  }, [navigateBack, navigateForward]);
+  }, [navigateBack, navigateForward, settingsOpen]);
 
   // Multi-trigger auto-save: window blur, visibilitychange: hidden, and 30s dirty safety interval
   useEffect(() => {
@@ -728,13 +742,13 @@ export function WorkspaceLayout({
           notePath={inlineAiSession.notePath}
           noteContext={inlineAiSession.noteContext}
           anchorRect={inlineAiSession.anchorRect}
-          onAccept={(text, mode) => {
+          onAccept={async (text, mode) => {
             const currentTab = useVaultStore
               .getState()
               .openTabs.find((t) => t.id === inlineAiSession.tabId);
             if (currentTab && !currentTab.isVirtual) {
-              void saveNoteVersion(
-                inlineAiSession.notePath,
+              await saveNoteVersion(
+                currentTab.relPath,
                 "pre_ai",
                 currentTab.content,
               ).catch(() => {});

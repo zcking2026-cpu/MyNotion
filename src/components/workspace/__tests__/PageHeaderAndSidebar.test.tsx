@@ -3,7 +3,11 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
 import { useAiStore } from "../../../stores/aiStore";
-import { registerTabEditor, useEditorStore } from "../../../stores/editorStore";
+import {
+  getTabEditor,
+  registerTabEditor,
+  useEditorStore,
+} from "../../../stores/editorStore";
 import { useMcpStore } from "../../../stores/mcpStore";
 import { type OpenNoteTab, useVaultStore } from "../../../stores/vaultStore";
 import { CommandPalette } from "../CommandPalette";
@@ -1518,5 +1522,208 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     expect(
       screen.queryByRole("dialog", { name: "Inline AI assistant" }),
     ).toBeNull();
+  });
+
+  it("test_tabbar_history_pageheader_export_modal_nav_guards_and_pre_ai_await_order", async () => {
+    const tab: OpenNoteTab = {
+      id: "tab-guards",
+      relPath: "notes/demo.md",
+      title: "Demo",
+      icon: null,
+      cover: null,
+      fullWidth: false,
+      content: "---\ntitle: Demo\n---\n\nInitial body\n",
+      savedContent: "---\ntitle: Demo\n---\n\nInitial body\n",
+      diskHash: "h-guard",
+      diskMtimeMs: 1000,
+      isDirty: false,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+    };
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      vaultHash: "vh-guards",
+      openTabs: [tab],
+      activeTabId: tab.id,
+      focusedPane: "primary",
+      navBackStack: [{ kind: "note", relPath: "Prev.md" }],
+      navForwardStack: [{ kind: "note", relPath: "Next.md" }],
+      navCurrent: { kind: "note", relPath: "notes/demo.md" },
+    });
+
+    // 1. Optional callback guards: History (TabBar) & Export (PageHeader) hidden when omitted
+    const { unmount } = render(
+      <div>
+        <TabBar />
+        <PageHeader tab={tab} />
+      </div>,
+    );
+    expect(
+      screen.queryByRole("button", { name: /Version History|History/i }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Export" })).toBeNull();
+    unmount();
+
+    // 2. Modal guards block Alt+ArrowLeft/Right and mouse buttons 3/4, plus pre_ai uses live relPath before editor apply
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+
+    let resolvePreAiSave!: () => void;
+    const saveVersionSpy = vi
+      .spyOn(tauriApi, "saveNoteVersion")
+      .mockImplementation(
+        () =>
+          new Promise<null>((resolve) => {
+            resolvePreAiSave = () => resolve(null);
+          }),
+      );
+
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (_req, onEvent) => {
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text: "Updated AI text" });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return "ws-preai-order";
+    });
+
+    useAiStore.setState({
+      providers: [
+        {
+          id: "prov-guard",
+          name: "OpenAI",
+          kind: "openai_compatible",
+          base_url: "https://api.openai.com/v1",
+          model_id: "gpt-4o",
+          context_window: 128000,
+          temperature: 0.3,
+          has_api_key: true,
+          is_default: true,
+          created_at: 1000,
+          updated_at: 1000,
+        },
+      ],
+      activeProviderId: "prov-guard",
+    });
+
+    const navBackSpy = vi.fn().mockResolvedValue(true);
+    const navForwardSpy = vi.fn().mockResolvedValue(true);
+    useVaultStore.setState({
+      navigateBack: navBackSpy,
+      navigateForward: navForwardSpy,
+    });
+
+    render(<WorkspaceLayout />);
+
+    // Guard A: CommandPalette open blocks Alt+Left/Right and mouse 3/4
+    act(() => {
+      useEditorStore.getState().setCommandPaletteOpen(true);
+    });
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    fireEvent.mouseUp(window, { button: 3 });
+    fireEvent.mouseUp(window, { button: 4 });
+    expect(navBackSpy).not.toHaveBeenCalled();
+    expect(navForwardSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      useEditorStore.getState().setCommandPaletteOpen(false);
+    });
+
+    // Guard B: Settings modal (Ctrl+,) blocks Alt+Left/Right and mouse 3/4
+    await act(async () => {
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+    });
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    fireEvent.mouseUp(window, { button: 3 });
+    fireEvent.mouseUp(window, { button: 4 });
+    expect(navBackSpy).not.toHaveBeenCalled();
+    expect(navForwardSpy).not.toHaveBeenCalled();
+
+    // Close Settings modal via Escape
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    // Guard C: Open InlineAiPopover ([role="dialog"]) blocks nav keys & mouse 3/4
+    const titleInput = screen.getByLabelText("Page title");
+    titleInput.focus();
+    await act(async () => {
+      fireEvent.keyDown(titleInput, { key: "j", ctrlKey: true });
+    });
+    expect(
+      await screen.findByRole("dialog", { name: "Inline AI assistant" }),
+    ).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    fireEvent.mouseUp(window, { button: 3 });
+    fireEvent.mouseUp(window, { button: 4 });
+    expect(navBackSpy).not.toHaveBeenCalled();
+    expect(navForwardSpy).not.toHaveBeenCalled();
+
+    // Rename currentTab.relPath while InlineAiPopover is open to prove live currentTab.relPath is used
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === tab.id ? { ...t, relPath: "notes/renamed-live.md" } : t,
+        ),
+      }));
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Write draft$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Updated AI text")).toBeTruthy();
+    });
+
+    await waitFor(() => {
+      expect(getTabEditor(tab.id, "primary")).not.toBeNull();
+    });
+    const editor = getTabEditor(tab.id, "primary")!;
+    const dispatchSpy = vi.spyOn(editor.view, "dispatch");
+    const contentBeforeAccept = useVaultStore.getState().openTabs[0].content;
+
+    // Click Insert while saveNoteVersion is deferred
+    fireEvent.click(screen.getByRole("button", { name: /^Insert$/i }));
+
+    expect(saveVersionSpy).toHaveBeenCalledTimes(1);
+    expect(saveVersionSpy).toHaveBeenCalledWith(
+      "notes/renamed-live.md",
+      "pre_ai",
+      contentBeforeAccept,
+    );
+    // Editor dispatch & popover close must wait for saveNoteVersion to resolve first
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("dialog", { name: "Inline AI assistant" }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      resolvePreAiSave();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(dispatchSpy).toHaveBeenCalled();
+      expect(editor.getText()).toContain("Updated AI text");
+      expect(
+        screen.queryByRole("dialog", { name: "Inline AI assistant" }),
+      ).toBeNull();
+    });
   });
 });

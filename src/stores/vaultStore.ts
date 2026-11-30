@@ -185,12 +185,70 @@ export interface VaultState {
   resetStore: () => void;
 }
 
+interface ActiveMoveFlight {
+  tabIds: Set<string>;
+  pathsLower: Set<string>;
+  dirPrefixLower: string | null;
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
 const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightSaves = new Map<string, Promise<boolean>>();
 const inFlightOpens = new Map<string, Promise<OpenNoteTab | null>>();
 const inFlightUntitledSyncs = new Map<string, Promise<MoveEntryResult>>();
+const deletedTabIds = new Set<string>();
+const activeMoveFlights: ActiveMoveFlight[] = [];
+let navStepQueue: Promise<unknown> = Promise.resolve();
+let navEpoch = 0;
 let navRestoreDepth = 0;
 let tabSequence = 0;
+
+function findInFlightMoveForTab(
+  tabId: string,
+  relPath: string,
+): Promise<void> | null {
+  const normLower = normalizeVaultPath(relPath).toLowerCase();
+  for (const flight of activeMoveFlights) {
+    if (
+      flight.tabIds.has(tabId) ||
+      flight.pathsLower.has(normLower) ||
+      (flight.dirPrefixLower !== null &&
+        normLower.startsWith(flight.dirPrefixLower))
+    ) {
+      return flight.promise;
+    }
+  }
+  return null;
+}
+
+function registerMoveFlight(
+  tabIds: Set<string>,
+  pathsLower: Set<string>,
+  dirPrefixLower: string | null,
+): ActiveMoveFlight {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  const flight: ActiveMoveFlight = {
+    tabIds,
+    pathsLower,
+    dirPrefixLower,
+    promise,
+    resolve,
+  };
+  activeMoveFlights.push(flight);
+  return flight;
+}
+
+function finishMoveFlight(flight: ActiveMoveFlight): void {
+  const idx = activeMoveFlights.indexOf(flight);
+  if (idx !== -1) {
+    activeMoveFlights.splice(idx, 1);
+  }
+  flight.resolve();
+}
 
 function isAutoSaveBlocked(tab: OpenNoteTab): boolean {
   return tab.conflict !== null || tab.deletedOnDisk;
@@ -212,6 +270,13 @@ function clearAllTimers(): void {
   inFlightSaves.clear();
   inFlightOpens.clear();
   inFlightUntitledSyncs.clear();
+  deletedTabIds.clear();
+  while (activeMoveFlights.length > 0) {
+    const flight = activeMoveFlights.pop();
+    flight?.resolve();
+  }
+  navEpoch += 1;
+  navStepQueue = Promise.resolve();
   navRestoreDepth = 0;
 }
 
@@ -607,16 +672,34 @@ function createInitialDataState() {
 export const useVaultStore = create<VaultState>((set, get) => {
   async function saveSingleTab(tabId: string): Promise<boolean> {
     let awaitedResult: boolean | null = null;
-    while (inFlightSaves.has(tabId)) {
-      const existingFlight = inFlightSaves.get(tabId);
-      if (existingFlight) {
-        awaitedResult = await existingFlight;
+    while (true) {
+      if (inFlightSaves.has(tabId)) {
+        const existingFlight = inFlightSaves.get(tabId);
+        if (existingFlight) {
+          awaitedResult = await existingFlight;
+          continue;
+        }
       }
+      const tabBeforeMoveCheck = get().openTabs.find((t) => t.id === tabId);
+      if (tabBeforeMoveCheck) {
+        const activeMove = findInFlightMoveForTab(
+          tabBeforeMoveCheck.id,
+          tabBeforeMoveCheck.relPath,
+        );
+        if (activeMove) {
+          await activeMove;
+          continue;
+        }
+      }
+      break;
     }
 
     clearTimerForTab(tabId);
     const current = get().openTabs.find((t) => t.id === tabId);
-    if (!current || isAutoSaveBlocked(current)) {
+    if (!current) {
+      return awaitedResult === true;
+    }
+    if (isAutoSaveBlocked(current)) {
       return false;
     }
     if (!current.isDirty) {
@@ -993,70 +1076,126 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
   async function stepNavigation(
     direction: "back" | "forward",
+    runEpoch: number,
   ): Promise<boolean> {
+    if (runEpoch !== navEpoch) {
+      return false;
+    }
     const isBack = direction === "back";
-    const initialState = get();
-    const initialSource = isBack
-      ? initialState.navBackStack
-      : initialState.navForwardStack;
-    if (initialSource.length === 0) {
+    if ((isBack ? get().navBackStack : get().navForwardStack).length === 0) {
       return false;
     }
 
-    const originalCurrent = initialState.navCurrent;
-    const remainingSource = [...initialSource];
-
     navRestoreDepth += 1;
     try {
-      while (remainingSource.length > 0) {
-        const candidate = remainingSource.pop()!;
-        if (originalCurrent && navEntryEquals(candidate, originalCurrent)) {
+      while (true) {
+        if (runEpoch !== navEpoch) {
+          return false;
+        }
+        const liveState = get();
+        const liveSource = isBack
+          ? liveState.navBackStack
+          : liveState.navForwardStack;
+        if (liveSource.length === 0) {
+          break;
+        }
+
+        const candidate = liveSource[liveSource.length - 1];
+        if (
+          liveState.navCurrent &&
+          navEntryEquals(candidate, liveState.navCurrent)
+        ) {
+          set((s) => {
+            const curSource = isBack ? s.navBackStack : s.navForwardStack;
+            const popped =
+              curSource.length > 0 &&
+              navEntryEquals(curSource[curSource.length - 1], candidate)
+                ? curSource.slice(0, -1)
+                : curSource.filter((e) => !navEntryEquals(e, candidate));
+            return isBack
+              ? { navBackStack: collapseNavStack(popped, s.navCurrent) }
+              : { navForwardStack: collapseNavStack(popped, s.navCurrent) };
+          });
           continue;
         }
 
         const outcome = await activateNavEntry(candidate);
+        if (runEpoch !== navEpoch) {
+          return false;
+        }
         if (outcome === "blocked") {
           return false;
         }
         if (outcome === "missing") {
+          set((s) => {
+            const curSource = isBack ? s.navBackStack : s.navForwardStack;
+            const curOpposite = isBack ? s.navForwardStack : s.navBackStack;
+            const nextSource = collapseNavStack(
+              curSource.filter((e) => !navEntryEquals(e, candidate)),
+              s.navCurrent,
+            );
+            const nextOpposite = collapseNavStack(
+              curOpposite.filter((e) => !navEntryEquals(e, candidate)),
+              s.navCurrent,
+            );
+            return isBack
+              ? { navBackStack: nextSource, navForwardStack: nextOpposite }
+              : { navForwardStack: nextSource, navBackStack: nextOpposite };
+          });
           continue;
         }
 
-        const normalizedCandidate = normalizeNavEntry(candidate);
-        set((state) => {
-          const opposite = isBack
-            ? state.navForwardStack
-            : state.navBackStack;
-          const nextOpposite = originalCurrent
-            ? collapseNavStack(
-                [...opposite, originalCurrent],
-                normalizedCandidate,
-              )
-            : collapseNavStack(opposite, normalizedCandidate);
-          const nextSource = collapseNavStack(
-            remainingSource,
-            normalizedCandidate,
-          );
+        set((s) => {
+          const liveTarget: NavEntry =
+            candidate.kind === "folder_view"
+              ? normalizeNavEntry(candidate)
+              : (() => {
+                  const fgId =
+                    s.focusedPane === "split" && s.splitTabId
+                      ? s.splitTabId
+                      : s.activeTabId;
+                  const fgTab = fgId
+                    ? s.openTabs.find((t) => t.id === fgId)
+                    : undefined;
+                  return fgTab
+                    ? entryForTab(fgTab)
+                    : normalizeNavEntry(candidate);
+                })();
+
+          const curSource = isBack ? s.navBackStack : s.navForwardStack;
+          const poppedSource =
+            curSource.length > 0 &&
+            (navEntryEquals(curSource[curSource.length - 1], candidate) ||
+              navEntryEquals(curSource[curSource.length - 1], liveTarget))
+              ? curSource.slice(0, -1)
+              : curSource.filter(
+                  (e) =>
+                    !navEntryEquals(e, candidate) &&
+                    !navEntryEquals(e, liveTarget),
+                );
+          const nextSource = collapseNavStack(poppedSource, liveTarget);
+
+          const curOpposite = isBack ? s.navForwardStack : s.navBackStack;
+          const nextOpposite =
+            s.navCurrent && !navEntryEquals(s.navCurrent, liveTarget)
+              ? collapseNavStack([...curOpposite, s.navCurrent], liveTarget)
+              : collapseNavStack(curOpposite, liveTarget);
+
           return isBack
             ? {
                 navBackStack: nextSource,
                 navForwardStack: nextOpposite,
-                navCurrent: normalizedCandidate,
+                navCurrent: liveTarget,
               }
             : {
                 navForwardStack: nextSource,
                 navBackStack: nextOpposite,
-                navCurrent: normalizedCandidate,
+                navCurrent: liveTarget,
               };
         });
         return true;
       }
 
-      set(
-        isBack
-          ? { navBackStack: remainingSource }
-          : { navForwardStack: remainingSource },
-      );
       useEditorStore
         .getState()
         .showToast(
@@ -1069,6 +1208,21 @@ export const useVaultStore = create<VaultState>((set, get) => {
     } finally {
       navRestoreDepth = Math.max(0, navRestoreDepth - 1);
     }
+  }
+
+  function enqueueNavigationStep(
+    direction: "back" | "forward",
+  ): Promise<boolean> {
+    const runEpoch = navEpoch;
+    const next = navStepQueue.then(
+      () => stepNavigation(direction, runEpoch),
+      () => stepNavigation(direction, runEpoch),
+    );
+    navStepQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   return {
@@ -1555,9 +1709,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
     },
 
-    navigateBack: async () => stepNavigation("back"),
+    navigateBack: async () => enqueueNavigationStep("back"),
 
-    navigateForward: async () => stepNavigation("forward"),
+    navigateForward: async () => enqueueNavigationStep("forward"),
 
     markTabDirty: (tabIdOrPath: string, nextContent: string) => {
       const idx = findTabIndex(get().openTabs, tabIdOrPath);
@@ -2084,6 +2238,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
 
       await apiDeleteVaultEntry(norm);
+      for (const tab of affected) {
+        deletedTabIds.add(tab.id);
+      }
 
       set((state) => {
         const remainingTabs = state.openTabs.filter(
@@ -2204,92 +2361,121 @@ export const useVaultStore = create<VaultState>((set, get) => {
           }
         }
 
-        const receipt = await applyMoveNote(plan);
+        const moveTabIds = new Set<string>();
+        const movePathsLower = new Set<string>([
+          fromNorm.toLowerCase(),
+          toNorm.toLowerCase(),
+        ]);
+        for (const patch of plan.affected_files) {
+          const orig = normalizeVaultPath(
+            patch.previous_rel_path ?? patch.rel_path,
+          );
+          movePathsLower.add(orig.toLowerCase());
+          const affectedTab = get().openTabs.find(
+            (t) => t.relPath.toLowerCase() === orig.toLowerCase(),
+          );
+          if (affectedTab) {
+            moveTabIds.add(affectedTab.id);
+            clearTimerForTab(affectedTab.id);
+          }
+        }
+        const moveFlight = registerMoveFlight(moveTabIds, movePathsLower, null);
+        let receipt!: Awaited<ReturnType<typeof applyMoveNote>>;
+        try {
+          receipt = await applyMoveNote(plan);
 
-        const receiptByRel = new Map(
-          receipt.updated_files.map((u) => [normalizeVaultPath(u.rel_path), u]),
-        );
-
-        // Sync all affected open tabs and favorites
-        set((state) => {
-          const nextTabs = state.openTabs.map((tab) => {
-            const matchingPatch = plan.affected_files.find((p) => {
-              const orig = normalizeVaultPath(p.previous_rel_path ?? p.rel_path);
-              return orig.toLowerCase() === tab.relPath.toLowerCase();
-            });
-            if (!matchingPatch) {
-              return tab;
-            }
-            clearTimerForTab(tab.id);
-            const nextRel = normalizeVaultPath(matchingPatch.rel_path);
-            const nextReceipt = receiptByRel.get(nextRel);
-            const chrome = extractNoteChrome(nextRel, matchingPatch.updated_content);
-            return {
-              ...tab,
-              relPath: nextRel,
-              title: chrome.title,
-              icon: chrome.icon,
-              cover: chrome.cover,
-              fullWidth: chrome.fullWidth,
-              content: matchingPatch.updated_content,
-              savedContent: matchingPatch.updated_content,
-              diskHash: nextReceipt?.hash ?? tab.diskHash,
-              diskMtimeMs: nextReceipt?.mtime_ms ?? tab.diskMtimeMs,
-              isDirty: false,
-              conflict: null,
-              deletedOnDisk: false,
-            };
-          });
-
-          const finalFrom = normalizeVaultPath(receipt.from_rel);
-          const finalTo = normalizeVaultPath(receipt.to_rel);
-          const nextFavorites = state.favorites.map((fav) =>
-            fav.toLowerCase() === finalFrom.toLowerCase() ? finalTo : fav,
+          const receiptByRel = new Map(
+            receipt.updated_files.map((u) => [normalizeVaultPath(u.rel_path), u]),
           );
 
-          const movedNoteMap = new Map<string, string>();
-          for (const p of plan.affected_files) {
-            if (p.previous_rel_path) {
-              movedNoteMap.set(
-                normalizeVaultPath(p.previous_rel_path).toLowerCase(),
-                normalizeVaultPath(p.rel_path),
+          // Sync all affected open tabs and favorites
+          set((state) => {
+            const nextTabs = state.openTabs.map((tab) => {
+              const matchingPatch = plan.affected_files.find((p) => {
+                const orig = normalizeVaultPath(
+                  p.previous_rel_path ?? p.rel_path,
+                );
+                return orig.toLowerCase() === tab.relPath.toLowerCase();
+              });
+              if (!matchingPatch) {
+                return tab;
+              }
+              clearTimerForTab(tab.id);
+              const nextRel = normalizeVaultPath(matchingPatch.rel_path);
+              const nextReceipt = receiptByRel.get(nextRel);
+              const chrome = extractNoteChrome(
+                nextRel,
+                matchingPatch.updated_content,
               );
-            }
-          }
-          movedNoteMap.set(finalFrom.toLowerCase(), finalTo);
-          const remapMovedNavEntry = (entry: NavEntry): NavEntry => {
-            if (entry.kind !== "note") {
-              return entry;
-            }
-            const mapped = movedNoteMap.get(
-              normalizeVaultPath(entry.relPath).toLowerCase(),
-            );
-            return mapped ? { kind: "note", relPath: mapped } : entry;
-          };
-          const nextNavCurrent = state.navCurrent
-            ? remapMovedNavEntry(state.navCurrent)
-            : null;
+              return {
+                ...tab,
+                relPath: nextRel,
+                title: chrome.title,
+                icon: chrome.icon,
+                cover: chrome.cover,
+                fullWidth: chrome.fullWidth,
+                content: matchingPatch.updated_content,
+                savedContent: matchingPatch.updated_content,
+                diskHash: nextReceipt?.hash ?? tab.diskHash,
+                diskMtimeMs: nextReceipt?.mtime_ms ?? tab.diskMtimeMs,
+                isDirty: false,
+                conflict: null,
+                deletedOnDisk: false,
+              };
+            });
 
-          return {
-            openTabs: nextTabs,
-            favorites: nextFavorites,
-            navBackStack: collapseNavStack(
-              state.navBackStack.map(remapMovedNavEntry),
-              nextNavCurrent,
-            ),
-            navForwardStack: collapseNavStack(
-              state.navForwardStack.map(remapMovedNavEntry),
-              nextNavCurrent,
-            ),
-            navCurrent: nextNavCurrent,
-            notesCatalog: mergeNotesCatalog(
-              state.tree,
-              [],
-              nextTabs,
-              state.notesCatalog,
-            ),
-          };
-        });
+            const finalFrom = normalizeVaultPath(receipt.from_rel);
+            const finalTo = normalizeVaultPath(receipt.to_rel);
+            const nextFavorites = state.favorites.map((fav) =>
+              fav.toLowerCase() === finalFrom.toLowerCase() ? finalTo : fav,
+            );
+
+            const movedNoteMap = new Map<string, string>();
+            for (const p of plan.affected_files) {
+              if (p.previous_rel_path) {
+                movedNoteMap.set(
+                  normalizeVaultPath(p.previous_rel_path).toLowerCase(),
+                  normalizeVaultPath(p.rel_path),
+                );
+              }
+            }
+            movedNoteMap.set(finalFrom.toLowerCase(), finalTo);
+            const remapMovedNavEntry = (entry: NavEntry): NavEntry => {
+              if (entry.kind !== "note") {
+                return entry;
+              }
+              const mapped = movedNoteMap.get(
+                normalizeVaultPath(entry.relPath).toLowerCase(),
+              );
+              return mapped ? { kind: "note", relPath: mapped } : entry;
+            };
+            const nextNavCurrent = state.navCurrent
+              ? remapMovedNavEntry(state.navCurrent)
+              : null;
+
+            return {
+              openTabs: nextTabs,
+              favorites: nextFavorites,
+              navBackStack: collapseNavStack(
+                state.navBackStack.map(remapMovedNavEntry),
+                nextNavCurrent,
+              ),
+              navForwardStack: collapseNavStack(
+                state.navForwardStack.map(remapMovedNavEntry),
+                nextNavCurrent,
+              ),
+              navCurrent: nextNavCurrent,
+              notesCatalog: mergeNotesCatalog(
+                state.tree,
+                [],
+                nextTabs,
+                state.notesCatalog,
+              ),
+            };
+          });
+        } finally {
+          finishMoveFlight(moveFlight);
+        }
 
         const favKey = favoritesSettingKey(get().vaultHash, get().vaultPath);
         if (favKey) {
@@ -2459,313 +2645,353 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       const newTitlePayload =
         hasTitleUpdate && fromNoteRel !== null ? trimmedTitle : null;
+
+      for (const tab of get().openTabs) {
+        if (!isSubtreeTab(tab)) {
+          continue;
+        }
+        clearTimerForTab(tab.id);
+        const activeSave = inFlightSaves.get(tab.id);
+        if (activeSave) {
+          await activeSave;
+        }
+      }
+
       const preMoveContentByTabId = new Map(
         get().openTabs.map((t) => [t.id, t.content]),
       );
       const midFlightEditedTabIds: string[] = [];
 
+      const moveTabIds = new Set<string>();
+      const movePathsLower = new Set<string>();
+      if (fromNoteLower) {
+        movePathsLower.add(fromNoteLower);
+      }
+      if (toNoteRel) {
+        movePathsLower.add(normalizeVaultPath(toNoteRel).toLowerCase());
+      }
+      for (const tab of get().openTabs) {
+        if (isSubtreeTab(tab)) {
+          moveTabIds.add(tab.id);
+          movePathsLower.add(normalizeVaultPath(tab.relPath).toLowerCase());
+          clearTimerForTab(tab.id);
+        }
+      }
+
+      const moveFlight = registerMoveFlight(
+        moveTabIds,
+        movePathsLower,
+        fromDirLower ? `${fromDirLower}/` : null,
+      );
+      let resolvedToRel = toSummaryRel;
+
       try {
-        const receipt = await movePageSubtree({
-          from_note_rel: fromNoteRel,
-          from_dir_rel: fromDirRel,
-          to_note_rel: toNoteRel,
-          to_dir_rel: toDirRel,
-          new_title: newTitlePayload,
-        });
-
-        const movedByFromLower = new Map<
-          string,
-          { toRel: string; receipt: WriteReceipt }
-        >();
-        for (const m of receipt.moved_notes) {
-          movedByFromLower.set(normalizeVaultPath(m.from_rel).toLowerCase(), {
-            toRel: normalizeVaultPath(m.to_rel),
-            receipt: m.receipt,
+        try {
+          const receipt = await movePageSubtree({
+            from_note_rel: fromNoteRel,
+            from_dir_rel: fromDirRel,
+            to_note_rel: toNoteRel,
+            to_dir_rel: toDirRel,
+            new_title: newTitlePayload,
           });
-        }
 
-        const linkReceiptByLower = new Map<string, WriteReceipt>();
-        for (const lr of receipt.updated_link_files) {
-          linkReceiptByLower.set(
-            normalizeVaultPath(lr.rel_path).toLowerCase(),
-            lr,
-          );
-        }
+          const movedByFromLower = new Map<
+            string,
+            { toRel: string; receipt: WriteReceipt }
+          >();
+          for (const m of receipt.moved_notes) {
+            movedByFromLower.set(normalizeVaultPath(m.from_rel).toLowerCase(), {
+              toRel: normalizeVaultPath(m.to_rel),
+              receipt: m.receipt,
+            });
+          }
 
-        const diskContentByTabId = new Map<string, string>();
-        if (isTauriRuntime()) {
-          for (const tab of get().openTabs) {
-            const tabLower = tab.relPath.toLowerCase();
-            const movedInfo = movedByFromLower.get(tabLower);
-            if (movedInfo) {
-              try {
-                const fresh = await readNoteFile(movedInfo.toRel);
-                diskContentByTabId.set(tab.id, fresh.content);
-              } catch {
-                // Fallback to local frontmatter patching below
+          const linkReceiptByLower = new Map<string, WriteReceipt>();
+          for (const lr of receipt.updated_link_files) {
+            linkReceiptByLower.set(
+              normalizeVaultPath(lr.rel_path).toLowerCase(),
+              lr,
+            );
+          }
+
+          const diskContentByTabId = new Map<string, string>();
+          if (isTauriRuntime()) {
+            for (const tab of get().openTabs) {
+              const tabLower = tab.relPath.toLowerCase();
+              const movedInfo = movedByFromLower.get(tabLower);
+              if (movedInfo) {
+                try {
+                  const fresh = await readNoteFile(movedInfo.toRel);
+                  diskContentByTabId.set(tab.id, fresh.content);
+                } catch {
+                  // Fallback to local frontmatter patching below
+                }
+                continue;
               }
-              continue;
-            }
-            const linkInfo = linkReceiptByLower.get(tabLower);
-            if (linkInfo && !tab.isDirty && !isAutoSaveBlocked(tab)) {
-              try {
-                const fresh = await readNoteFile(
-                  normalizeVaultPath(linkInfo.rel_path),
-                );
-                diskContentByTabId.set(tab.id, fresh.content);
-              } catch {
-                // Ignore transient read error
+              const linkInfo = linkReceiptByLower.get(tabLower);
+              if (linkInfo && !tab.isDirty && !isAutoSaveBlocked(tab)) {
+                try {
+                  const fresh = await readNoteFile(
+                    normalizeVaultPath(linkInfo.rel_path),
+                  );
+                  diskContentByTabId.set(tab.id, fresh.content);
+                } catch {
+                  // Ignore transient read error
+                }
               }
             }
           }
-        }
 
-        const oldDirPrefix = normalizeVaultPath(
-          receipt.from_dir_rel ?? fromDirRel ?? normChildDir,
-        );
-        const newDirPrefix = normalizeVaultPath(
-          receipt.to_dir_rel ??
-            toDirRel ??
-            (toNoteRel ? toNoteRel.replace(/\.md$/i, "") : oldDirPrefix),
-        );
-        const nextVirtualNoteRel = `${newDirPrefix}.md`;
+          const oldDirPrefix = normalizeVaultPath(
+            receipt.from_dir_rel ?? fromDirRel ?? normChildDir,
+          );
+          const newDirPrefix = normalizeVaultPath(
+            receipt.to_dir_rel ??
+              toDirRel ??
+              (toNoteRel ? toNoteRel.replace(/\.md$/i, "") : oldDirPrefix),
+          );
+          const nextVirtualNoteRel = `${newDirPrefix}.md`;
 
-        set((state) => {
-          const nextTabs = state.openTabs.map((tab) => {
-            const tabLower = tab.relPath.toLowerCase();
-            const movedInfo = movedByFromLower.get(tabLower);
-            if (movedInfo) {
-              clearTimerForTab(tab.id);
-              const nextRel = movedInfo.toRel;
-              const isRootNote =
-                fromNoteRel !== null &&
-                tabLower === fromNoteRel.toLowerCase();
-              let diskSavedContent = diskContentByTabId.get(tab.id);
-              if (diskSavedContent === undefined) {
-                diskSavedContent =
-                  isRootNote && newTitlePayload !== null
+          set((state) => {
+            const nextTabs = state.openTabs.map((tab) => {
+              const tabLower = tab.relPath.toLowerCase();
+              const movedInfo = movedByFromLower.get(tabLower);
+              if (movedInfo) {
+                clearTimerForTab(tab.id);
+                const nextRel = movedInfo.toRel;
+                const isRootNote =
+                  fromNoteRel !== null &&
+                  tabLower === fromNoteRel.toLowerCase();
+                let diskSavedContent = diskContentByTabId.get(tab.id);
+                if (diskSavedContent === undefined) {
+                  diskSavedContent =
+                    isRootNote && newTitlePayload !== null
+                      ? patchFrontmatter(tab.content, { title: newTitlePayload })
+                      : tab.content;
+                }
+                const hadMidFlightEdit =
+                  tab.isDirty &&
+                  tab.content !== preMoveContentByTabId.get(tab.id);
+                const nextContent = hadMidFlightEdit
+                  ? isRootNote && newTitlePayload !== null
                     ? patchFrontmatter(tab.content, { title: newTitlePayload })
-                    : tab.content;
-              }
-              const hadMidFlightEdit =
-                tab.isDirty &&
-                tab.content !== preMoveContentByTabId.get(tab.id);
-              const nextContent = hadMidFlightEdit
-                ? isRootNote && newTitlePayload !== null
-                  ? patchFrontmatter(tab.content, { title: newTitlePayload })
-                  : tab.content
-                : diskSavedContent;
-              if (hadMidFlightEdit) {
-                midFlightEditedTabIds.push(tab.id);
-              }
-              const chrome = extractNoteChrome(nextRel, nextContent);
-              const resolvedTitle =
-                isRootNote && newTitlePayload !== null
-                  ? newTitlePayload
-                  : chrome.title;
-              return {
-                ...tab,
-                relPath: nextRel,
-                title: resolvedTitle,
-                icon: chrome.icon,
-                cover: chrome.cover,
-                fullWidth: chrome.fullWidth,
-                content: nextContent,
-                savedContent: diskSavedContent,
-                diskHash: movedInfo.receipt.hash,
-                diskMtimeMs: movedInfo.receipt.mtime_ms,
-                isDirty: hadMidFlightEdit,
-                isVirtual: false,
-                conflict: null,
-                deletedOnDisk: false,
-              };
-            }
-
-            if (tab.isVirtual && tabLower === virtualNoteLower) {
-              clearTimerForTab(tab.id);
-              return {
-                ...tab,
-                relPath: nextVirtualNoteRel,
-                title: trimmedTitle || noteStemFromPath(nextVirtualNoteRel),
-              };
-            }
-
-            if (
-              fromDirLower &&
-              tabLower.startsWith(`${fromDirLower}/`) &&
-              newDirPrefix
-            ) {
-              clearTimerForTab(tab.id);
-              const remapped = remapPathPrefix(
-                tab.relPath,
-                oldDirPrefix,
-                newDirPrefix,
-              );
-              const chrome = extractNoteChrome(remapped, tab.content);
-              return {
-                ...tab,
-                relPath: remapped,
-                title: chrome.title,
-              };
-            }
-
-            const linkInfo = linkReceiptByLower.get(tabLower);
-            if (linkInfo) {
-              const freshContent = diskContentByTabId.get(tab.id);
-              if (
-                freshContent !== undefined &&
-                !tab.isDirty &&
-                !isAutoSaveBlocked(tab)
-              ) {
-                const chrome = extractNoteChrome(tab.relPath, freshContent);
+                    : tab.content
+                  : diskSavedContent;
+                if (hadMidFlightEdit) {
+                  midFlightEditedTabIds.push(tab.id);
+                }
+                const chrome = extractNoteChrome(nextRel, nextContent);
+                const resolvedTitle =
+                  isRootNote && newTitlePayload !== null
+                    ? newTitlePayload
+                    : chrome.title;
                 return {
                   ...tab,
-                  title: chrome.title,
+                  relPath: nextRel,
+                  title: resolvedTitle,
                   icon: chrome.icon,
                   cover: chrome.cover,
                   fullWidth: chrome.fullWidth,
-                  content: freshContent,
-                  savedContent: freshContent,
-                  diskHash: linkInfo.hash,
-                  diskMtimeMs: linkInfo.mtime_ms,
-                  isDirty: false,
+                  content: nextContent,
+                  savedContent: diskSavedContent,
+                  diskHash: movedInfo.receipt.hash,
+                  diskMtimeMs: movedInfo.receipt.mtime_ms,
+                  isDirty: hadMidFlightEdit,
+                  isVirtual: false,
+                  conflict: null,
+                  deletedOnDisk: false,
                 };
               }
-              if (!tab.isDirty && !isAutoSaveBlocked(tab)) {
+
+              if (tab.isVirtual && tabLower === virtualNoteLower) {
+                clearTimerForTab(tab.id);
                 return {
                   ...tab,
-                  diskHash: linkInfo.hash,
-                  diskMtimeMs: linkInfo.mtime_ms,
+                  relPath: nextVirtualNoteRel,
+                  title: trimmedTitle || noteStemFromPath(nextVirtualNoteRel),
                 };
               }
-            }
 
-            return tab;
-          });
-
-          const nextFavorites = state.favorites.map((fav) => {
-            const favLower = fav.toLowerCase();
-            const movedFav = movedByFromLower.get(favLower);
-            if (movedFav) {
-              return movedFav.toRel;
-            }
-            if (oldDirPrefix && newDirPrefix) {
-              return remapPathPrefix(fav, oldDirPrefix, newDirPrefix);
-            }
-            return fav;
-          });
-
-          const nextFolderViewModes: Record<string, FolderViewMode> = {};
-          for (const [key, mode] of Object.entries(state.folderViewModes)) {
-            const remappedKey =
-              oldDirPrefix && newDirPrefix
-                ? remapPathPrefix(key, oldDirPrefix, newDirPrefix)
-                : key;
-            nextFolderViewModes[remappedKey] = mode;
-          }
-
-          const nextActiveFolderView =
-            state.activeFolderView && oldDirPrefix && newDirPrefix
-              ? {
-                  ...state.activeFolderView,
-                  folderRel: remapPathPrefix(
-                    state.activeFolderView.folderRel,
-                    oldDirPrefix,
-                    newDirPrefix,
-                  ),
-                }
-              : state.activeFolderView;
-
-          const remapSubtreeNavEntry = (entry: NavEntry): NavEntry => {
-            if (entry.kind === "note") {
-              const normRel = normalizeVaultPath(entry.relPath);
-              const moved = movedByFromLower.get(normRel.toLowerCase());
-              if (moved) {
-                return { kind: "note", relPath: moved.toRel };
-              }
-              if (oldDirPrefix && newDirPrefix) {
+              if (
+                fromDirLower &&
+                tabLower.startsWith(`${fromDirLower}/`) &&
+                newDirPrefix
+              ) {
+                clearTimerForTab(tab.id);
                 const remapped = remapPathPrefix(
-                  normRel,
+                  tab.relPath,
                   oldDirPrefix,
                   newDirPrefix,
                 );
-                if (remapped !== normRel) {
-                  return { kind: "note", relPath: remapped };
-                }
+                const chrome = extractNoteChrome(remapped, tab.content);
+                return {
+                  ...tab,
+                  relPath: remapped,
+                  title: chrome.title,
+                };
               }
-              return entry;
-            }
-            if (entry.kind === "virtual_note") {
-              const normDir = normalizeVaultPath(entry.childDirRel).replace(
-                /\.md$/i,
-                "",
-              );
-              const movedVirtual = movedByFromLower.get(
-                `${normDir.toLowerCase()}.md`,
-              );
-              if (movedVirtual) {
-                return { kind: "note", relPath: movedVirtual.toRel };
-              }
-              if (oldDirPrefix && newDirPrefix) {
-                const remappedDir = remapPathPrefix(
-                  normDir,
-                  oldDirPrefix,
-                  newDirPrefix,
-                );
-                if (remappedDir !== normDir) {
-                  const isRootDir =
-                    normDir.toLowerCase() === oldDirPrefix.toLowerCase();
+
+              const linkInfo = linkReceiptByLower.get(tabLower);
+              if (linkInfo) {
+                const freshContent = diskContentByTabId.get(tab.id);
+                if (
+                  freshContent !== undefined &&
+                  !tab.isDirty &&
+                  !isAutoSaveBlocked(tab)
+                ) {
+                  const chrome = extractNoteChrome(tab.relPath, freshContent);
                   return {
-                    kind: "virtual_note",
-                    childDirRel: remappedDir,
-                    title:
-                      isRootDir && trimmedTitle ? trimmedTitle : entry.title,
+                    ...tab,
+                    title: chrome.title,
+                    icon: chrome.icon,
+                    cover: chrome.cover,
+                    fullWidth: chrome.fullWidth,
+                    content: freshContent,
+                    savedContent: freshContent,
+                    diskHash: linkInfo.hash,
+                    diskMtimeMs: linkInfo.mtime_ms,
+                    isDirty: false,
+                  };
+                }
+                if (!tab.isDirty && !isAutoSaveBlocked(tab)) {
+                  return {
+                    ...tab,
+                    diskHash: linkInfo.hash,
+                    diskMtimeMs: linkInfo.mtime_ms,
                   };
                 }
               }
-              return entry;
-            }
-            if (oldDirPrefix && newDirPrefix) {
-              const normFolder = normalizeVaultPath(entry.folderRel);
-              const remappedFolder = remapPathPrefix(
-                normFolder,
-                oldDirPrefix,
-                newDirPrefix,
-              );
-              if (remappedFolder !== normFolder) {
-                return { ...entry, folderRel: remappedFolder };
+
+              return tab;
+            });
+
+            const nextFavorites = state.favorites.map((fav) => {
+              const favLower = fav.toLowerCase();
+              const movedFav = movedByFromLower.get(favLower);
+              if (movedFav) {
+                return movedFav.toRel;
               }
+              if (oldDirPrefix && newDirPrefix) {
+                return remapPathPrefix(fav, oldDirPrefix, newDirPrefix);
+              }
+              return fav;
+            });
+
+            const nextFolderViewModes: Record<string, FolderViewMode> = {};
+            for (const [key, mode] of Object.entries(state.folderViewModes)) {
+              const remappedKey =
+                oldDirPrefix && newDirPrefix
+                  ? remapPathPrefix(key, oldDirPrefix, newDirPrefix)
+                  : key;
+              nextFolderViewModes[remappedKey] = mode;
             }
-            return entry;
-          };
 
-          const nextNavCurrent = state.navCurrent
-            ? remapSubtreeNavEntry(state.navCurrent)
-            : null;
+            const nextActiveFolderView =
+              state.activeFolderView && oldDirPrefix && newDirPrefix
+                ? {
+                    ...state.activeFolderView,
+                    folderRel: remapPathPrefix(
+                      state.activeFolderView.folderRel,
+                      oldDirPrefix,
+                      newDirPrefix,
+                    ),
+                  }
+                : state.activeFolderView;
 
-          return {
-            openTabs: nextTabs,
-            favorites: nextFavorites,
-            folderViewModes: nextFolderViewModes,
-            activeFolderView: nextActiveFolderView,
-            navBackStack: collapseNavStack(
-              state.navBackStack.map(remapSubtreeNavEntry),
-              nextNavCurrent,
-            ),
-            navForwardStack: collapseNavStack(
-              state.navForwardStack.map(remapSubtreeNavEntry),
-              nextNavCurrent,
-            ),
-            navCurrent: nextNavCurrent,
-            lastFsSyncAt: Date.now(),
-            notesCatalog: mergeNotesCatalog(
-              state.tree,
-              [],
-              nextTabs,
-              state.notesCatalog,
-            ),
-          };
-        });
+            const remapSubtreeNavEntry = (entry: NavEntry): NavEntry => {
+              if (entry.kind === "note") {
+                const normRel = normalizeVaultPath(entry.relPath);
+                const moved = movedByFromLower.get(normRel.toLowerCase());
+                if (moved) {
+                  return { kind: "note", relPath: moved.toRel };
+                }
+                if (oldDirPrefix && newDirPrefix) {
+                  const remapped = remapPathPrefix(
+                    normRel,
+                    oldDirPrefix,
+                    newDirPrefix,
+                  );
+                  if (remapped !== normRel) {
+                    return { kind: "note", relPath: remapped };
+                  }
+                }
+                return entry;
+              }
+              if (entry.kind === "virtual_note") {
+                const normDir = normalizeVaultPath(entry.childDirRel).replace(
+                  /\.md$/i,
+                  "",
+                );
+                const movedVirtual = movedByFromLower.get(
+                  `${normDir.toLowerCase()}.md`,
+                );
+                if (movedVirtual) {
+                  return { kind: "note", relPath: movedVirtual.toRel };
+                }
+                if (oldDirPrefix && newDirPrefix) {
+                  const remappedDir = remapPathPrefix(
+                    normDir,
+                    oldDirPrefix,
+                    newDirPrefix,
+                  );
+                  if (remappedDir !== normDir) {
+                    const isRootDir =
+                      normDir.toLowerCase() === oldDirPrefix.toLowerCase();
+                    return {
+                      kind: "virtual_note",
+                      childDirRel: remappedDir,
+                      title:
+                        isRootDir && trimmedTitle ? trimmedTitle : entry.title,
+                    };
+                  }
+                }
+                return entry;
+              }
+              if (oldDirPrefix && newDirPrefix) {
+                const normFolder = normalizeVaultPath(entry.folderRel);
+                const remappedFolder = remapPathPrefix(
+                  normFolder,
+                  oldDirPrefix,
+                  newDirPrefix,
+                );
+                if (remappedFolder !== normFolder) {
+                  return { ...entry, folderRel: remappedFolder };
+                }
+              }
+              return entry;
+            };
+
+            const nextNavCurrent = state.navCurrent
+              ? remapSubtreeNavEntry(state.navCurrent)
+              : null;
+
+            return {
+              openTabs: nextTabs,
+              favorites: nextFavorites,
+              folderViewModes: nextFolderViewModes,
+              activeFolderView: nextActiveFolderView,
+              navBackStack: collapseNavStack(
+                state.navBackStack.map(remapSubtreeNavEntry),
+                nextNavCurrent,
+              ),
+              navForwardStack: collapseNavStack(
+                state.navForwardStack.map(remapSubtreeNavEntry),
+                nextNavCurrent,
+              ),
+              navCurrent: nextNavCurrent,
+              lastFsSyncAt: Date.now(),
+              notesCatalog: mergeNotesCatalog(
+                state.tree,
+                [],
+                nextTabs,
+                state.notesCatalog,
+              ),
+            };
+          });
+          resolvedToRel = toNoteRel ?? newDirPrefix;
+        } finally {
+          finishMoveFlight(moveFlight);
+        }
 
         for (const tabId of midFlightEditedTabIds) {
           scheduleAutosave(tabId);
@@ -2781,7 +3007,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         return {
           moved: true,
           fromRel: fromSummaryRel,
-          toRel: toNoteRel ?? newDirPrefix,
+          toRel: resolvedToRel,
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2802,21 +3028,25 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
 
       const promise = (async (): Promise<MoveEntryResult> => {
-        let tab = get().openTabs.find((t) => t.id === tabId);
-        if (!tab || tab.isVirtual || isAutoSaveBlocked(tab)) {
+        const initialTab = get().openTabs.find((t) => t.id === tabId);
+        if (
+          !initialTab ||
+          initialTab.isVirtual ||
+          isAutoSaveBlocked(initialTab)
+        ) {
           return {
             moved: false,
-            fromRel: tab?.relPath ?? "",
-            toRel: tab?.relPath ?? "",
+            fromRel: initialTab?.relPath ?? "",
+            toRel: initialTab?.relPath ?? "",
           };
         }
 
-        const initialStem = noteStemFromPath(tab.relPath);
+        const initialStem = noteStemFromPath(initialTab.relPath);
         if (!UNTITLED_STEM_RE.test(initialStem)) {
           return {
             moved: false,
-            fromRel: tab.relPath,
-            toRel: tab.relPath,
+            fromRel: initialTab.relPath,
+            toRel: initialTab.relPath,
           };
         }
 
@@ -2824,8 +3054,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (!trimmedTitle || UNTITLED_STEM_RE.test(trimmedTitle)) {
           return {
             moved: false,
-            fromRel: tab.relPath,
-            toRel: tab.relPath,
+            fromRel: initialTab.relPath,
+            toRel: initialTab.relPath,
           };
         }
 
@@ -2833,43 +3063,77 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (UNTITLED_STEM_RE.test(baseSlug)) {
           return {
             moved: false,
-            fromRel: tab.relPath,
-            toRel: tab.relPath,
+            fromRel: initialTab.relPath,
+            toRel: initialTab.relPath,
           };
         }
 
-        if (tab.isDirty && !isAutoSaveBlocked(tab)) {
-          const currentTabId = tab.id;
-          const currentRelPath = tab.relPath;
-          const flushed = await saveSingleTab(currentTabId);
-          if (!flushed) {
-            const errMsg =
-              get().openTabs.find((t) => t.id === currentTabId)?.saveError ??
-              `Failed to save ${currentRelPath} before renaming.`;
-            return {
-              moved: false,
-              fromRel: currentRelPath,
-              toRel: currentRelPath,
-              error: errMsg,
-            };
-          }
-          tab = get().openTabs.find((t) => t.id === tabId);
-          if (
-            !tab ||
-            tab.isVirtual ||
-            isAutoSaveBlocked(tab) ||
-            !UNTITLED_STEM_RE.test(noteStemFromPath(tab.relPath))
-          ) {
-            return {
-              moved: false,
-              fromRel: tab?.relPath ?? "",
-              toRel: tab?.relPath ?? "",
-            };
+        const capturedTabId = initialTab.id;
+        const capturedRelPath = normalizeVaultPath(initialTab.relPath);
+        const capturedTitle = initialTab.title;
+        const capturedWasDirty = initialTab.isDirty;
+
+        let activeTab: OpenNoteTab | undefined = initialTab;
+        if (
+          (initialTab.isDirty || inFlightSaves.has(capturedTabId)) &&
+          !isAutoSaveBlocked(initialTab)
+        ) {
+          const flushed = await saveSingleTab(capturedTabId);
+          activeTab = get().openTabs.find((t) => t.id === capturedTabId);
+          if (activeTab) {
+            if (!flushed) {
+              const errMsg =
+                activeTab.saveError ??
+                `Failed to save ${activeTab.relPath} before renaming.`;
+              return {
+                moved: false,
+                fromRel: activeTab.relPath,
+                toRel: activeTab.relPath,
+                error: errMsg,
+              };
+            }
+            if (
+              activeTab.isVirtual ||
+              isAutoSaveBlocked(activeTab) ||
+              !UNTITLED_STEM_RE.test(noteStemFromPath(activeTab.relPath))
+            ) {
+              return {
+                moved: false,
+                fromRel: activeTab.relPath,
+                toRel: activeTab.relPath,
+              };
+            }
+          } else {
+            if (deletedTabIds.has(capturedTabId)) {
+              return {
+                moved: false,
+                fromRel: capturedRelPath,
+                toRel: capturedRelPath,
+              };
+            }
+            if (!flushed && capturedWasDirty) {
+              return {
+                moved: false,
+                fromRel: capturedRelPath,
+                toRel: capturedRelPath,
+                error: `Failed to save ${capturedRelPath} before renaming.`,
+              };
+            }
           }
         }
 
-        const normPath = normalizeVaultPath(tab.relPath);
+        const normPath = activeTab
+          ? normalizeVaultPath(activeTab.relPath)
+          : capturedRelPath;
+        const activeTitle = activeTab?.title ?? capturedTitle;
         const currentStem = noteStemFromPath(normPath);
+        if (!UNTITLED_STEM_RE.test(currentStem)) {
+          return {
+            moved: false,
+            fromRel: normPath,
+            toRel: normPath,
+          };
+        }
         const currentStemLower = currentStem.toLowerCase();
         const lastSlash = normPath.lastIndexOf("/");
         const parentDirRel = lastSlash === -1 ? "" : normPath.slice(0, lastSlash);
@@ -2902,10 +3166,13 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
 
         for (const other of get().openTabs) {
-          if (other.id === tab.id) {
+          const otherNorm = normalizeVaultPath(other.relPath);
+          if (
+            other.id === capturedTabId ||
+            otherNorm.toLowerCase() === normPath.toLowerCase()
+          ) {
             continue;
           }
-          const otherNorm = normalizeVaultPath(other.relPath);
           const otherSlash = otherNorm.lastIndexOf("/");
           const otherParent =
             otherSlash === -1 ? "" : otherNorm.slice(0, otherSlash);
@@ -2931,7 +3198,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const node: PageTreeNode = matchedNode ?? {
           id: childDirRel,
           slug: currentStem,
-          title: tab.title,
+          title: activeTitle,
           noteRelPath: normPath,
           childDirRel,
           hasCompanionDir: false,
@@ -3028,6 +3295,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
             );
           };
 
+          for (const tab of get().openTabs) {
+            if (matchesScope(tab, deletedNote, deletedDir)) {
+              deletedTabIds.add(tab.id);
+            }
+          }
           set((state) => {
             const remainingTabs = state.openTabs.filter(
               (t) => !matchesScope(t, deletedNote, deletedDir),

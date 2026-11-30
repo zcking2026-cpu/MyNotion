@@ -478,18 +478,21 @@ export function TabBar({ hasAiPanel = false, onOpenHistory }: TabBarProps) {
       </div>
 
       <div className="ml-2 flex shrink-0 items-center gap-0.5">
-        {activeTab && !activeTab.isVirtual && !isDatabaseViewActive && (
-          <button
-            type="button"
-            onClick={() => onOpenHistory?.()}
-            aria-label="Version History"
-            title="Version History"
-            className="inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-          >
-            <History className="h-3.5 w-3.5" strokeWidth={1.6} />
-            <span className="hidden lg:inline">History</span>
-          </button>
-        )}
+        {onOpenHistory &&
+          activeTab &&
+          !activeTab.isVirtual &&
+          !isDatabaseViewActive && (
+            <button
+              type="button"
+              onClick={() => onOpenHistory()}
+              aria-label="Version History"
+              title="Version History"
+              className="inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[12px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            >
+              <History className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span className="hidden lg:inline">History</span>
+            </button>
+          )}
 
         <button
           type="button"

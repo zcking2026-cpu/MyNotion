@@ -404,10 +404,10 @@ export function PageHeader({
             >
               {tab.fullWidth ? "Standard width" : "Full width"}
             </button>
-            {!tab.isVirtual && (
+            {onRequestExport && !tab.isVirtual && (
               <button
                 type="button"
-                onClick={() => onRequestExport?.()}
+                onClick={() => onRequestExport()}
                 className="rounded-md px-2 py-0.5 transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
               >
                 Export
