@@ -12,6 +12,18 @@ import { NodeSelection, TextSelection } from "@tiptap/pm/state";
 import type { ReactNode } from "react";
 import type { TableTextAlign } from "../../../lib/markdown/types";
 import type { NoteSummary, TocHeading } from "../types";
+import {
+  AiAnchorHighlight,
+  aiAnchorHighlightPluginKey,
+  clearEditorBlockAnchor,
+  flashEditorBlockAnchor,
+} from "./AiAnchorHighlight";
+import {
+  AiDiffDecoration,
+  aiDiffDecorationPluginKey,
+  clearAiDiffDecorations,
+  setAiDiffDecorations,
+} from "./AiDiffDecoration";
 import { BookmarkNode } from "./BookmarkNode";
 import { CalloutNode } from "./CalloutNode";
 import { CodeBlockEnhanced } from "./CodeBlockEnhanced";
@@ -180,6 +192,7 @@ export interface CreateNotionExtensionsOptions {
     | undefined;
   onFoldChange?: (collapsedIds: string[]) => void;
   onHeadingsChange?: (headings: TocHeading[]) => void;
+  onAiDiffInvalidated?: () => void;
   slashExtension?: AnyExtension;
 }
 
@@ -249,6 +262,10 @@ export function createNotionExtensions(
       onFoldChange: opts.onFoldChange,
       onHeadingsChange: opts.onHeadingsChange,
     }),
+    AiDiffDecoration.configure({
+      onAiDiffInvalidated: opts.onAiDiffInvalidated,
+    }),
+    AiAnchorHighlight,
   ];
 
   if (opts.slashExtension) {
@@ -259,13 +276,20 @@ export function createNotionExtensions(
 }
 
 export {
+  AiAnchorHighlight,
+  aiAnchorHighlightPluginKey,
+  AiDiffDecoration,
+  aiDiffDecorationPluginKey,
   BlockMoveShortcuts,
   BookmarkNode,
   CalloutNode,
+  clearAiDiffDecorations,
+  clearEditorBlockAnchor,
   CodeBlockEnhanced,
   ColumnNode,
   ColumnsNode,
   DatabaseEmbedNode,
+  flashEditorBlockAnchor,
   HeadingFold,
   HEADING_FOLD_PLUGIN_KEY,
   ImageEnhanced,
@@ -273,6 +297,7 @@ export {
   MathInlineNode,
   MermaidNode,
   RawBlockNode,
+  setAiDiffDecorations,
   ToggleNode,
   VideoNode,
   WikilinkNode,

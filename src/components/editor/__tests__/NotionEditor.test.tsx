@@ -13,6 +13,20 @@ import { useEditorStore } from "../../../stores/editorStore";
 import { useVaultStore } from "../../../stores/vaultStore";
 import { OutlineBacklinksDrawer } from "../../workspace/OutlineBacklinksDrawer";
 import { NotionEditor } from "../NotionEditor";
+import {
+  clearAiDiffDecorations,
+  setAiDiffDecorations,
+} from "../extensions/AiDiffDecoration";
+import {
+  clearEditorBlockAnchor,
+  flashEditorBlockAnchor,
+} from "../extensions/AiAnchorHighlight";
+import {
+  applyInNoteDiffHunksToEditor,
+  computeInNoteDiffHunks,
+  resolveEditTargetRange,
+} from "../../../lib/ai/inNoteDiff";
+import { indexEditorBlocks } from "../../../lib/ai/noteAnchors";
 
 beforeAll(() => {
   if (typeof Range !== "undefined") {
@@ -2390,5 +2404,250 @@ describe("NotionEditor", () => {
     });
     expect(editorInstance!.state.doc.textContent).toBe("Other body");
     expect(onContentChange).not.toHaveBeenCalled();
+  });
+
+  it("test_ai_diff_decoration_renders_red_del_green_add_without_mutating_doc_and_auto_clears_on_manual_edit", async () => {
+    const onContentChange = vi.fn();
+    const onAiDiffInvalidated = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/diff-preview.md"
+        initialRaw={"The quick brown fox jumps over the lazy dog.\n"}
+        onContentChange={onContentChange}
+        onAiDiffInvalidated={onAiDiffInvalidated}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const originalText = editorInstance!.getText();
+    const target = resolveEditTargetRange(
+      editorInstance!,
+      {
+        selectionText: originalText,
+        range: { from: 1, to: 1 + originalText.length },
+        mode: "selection",
+      },
+      "selection",
+    );
+    const diff = computeInNoteDiffHunks(
+      editorInstance!,
+      target,
+      "The fast red fox jumps over the sleepy <img src=x onerror=alert(1)> dog.",
+    );
+    expect(diff.hunks.length).toBeGreaterThanOrEqual(2);
+
+    const onAcceptHunk = vi.fn();
+    const onRejectHunk = vi.fn();
+
+    await act(async () => {
+      setAiDiffDecorations(editorInstance!, diff.hunks, {
+        onAcceptHunk,
+        onRejectHunk,
+      });
+    });
+
+    // Zero doc mutation during preview
+    expect(editorInstance!.getText()).toBe(originalText);
+    expect(onContentChange).not.toHaveBeenCalled();
+    expect(onAiDiffInvalidated).not.toHaveBeenCalled();
+
+    // Red deletions and green additions render in DOM safely without XSS HTML parsing
+    const delEls = container.querySelectorAll(".mn-ai-diff-del");
+    const addEls = container.querySelectorAll(".mn-ai-diff-add");
+    expect(delEls.length).toBeGreaterThan(0);
+    expect(addEls.length).toBeGreaterThan(0);
+    expect(container.querySelector("img[src='x']")).toBeNull();
+
+    // Per-hunk accept/reject buttons exist, prevent mousedown hijack, and trigger callbacks
+    const acceptBtns = screen.getAllByRole("button", { name: /采纳/i });
+    const rejectBtns = screen.getAllByRole("button", { name: /拒绝/i });
+    expect(acceptBtns.length).toBe(diff.hunks.length);
+    expect(rejectBtns.length).toBe(diff.hunks.length);
+
+    await act(async () => {
+      fireEvent.mouseDown(acceptBtns[0]);
+      fireEvent.click(acceptBtns[0]);
+      fireEvent.click(rejectBtns[1]);
+    });
+    expect(onAcceptHunk).toHaveBeenCalledWith(diff.hunks[0].id);
+    expect(onRejectHunk).toHaveBeenCalledWith(diff.hunks[1].id);
+
+    // Committing via applyInNoteDiffHunksToEditor clears decorations WITHOUT firing onAiDiffInvalidated
+    await act(async () => {
+      applyInNoteDiffHunksToEditor(editorInstance!, diff.hunks, {
+        applyPendingAsAccepted: true,
+      });
+    });
+    expect(container.querySelectorAll(".mn-ai-diff-del").length).toBe(0);
+    expect(container.querySelectorAll(".mn-ai-diff-add").length).toBe(0);
+    expect(onAiDiffInvalidated).not.toHaveBeenCalled();
+
+    // Single undo reverts cleanly
+    await act(async () => {
+      editorInstance!.commands.undo();
+    });
+    expect(editorInstance!.getText()).toBe(originalText);
+
+    // Re-apply diff decorations and simulate manual typing -> auto-clears & invokes onAiDiffInvalidated
+    const target2 = resolveEditTargetRange(
+      editorInstance!,
+      {
+        selectionText: originalText,
+        range: { from: 1, to: 1 + originalText.length },
+        mode: "selection",
+      },
+      "selection",
+    );
+    const diff2 = computeInNoteDiffHunks(
+      editorInstance!,
+      target2,
+      "The agile brown fox jumps over the lazy dog.",
+    );
+    await act(async () => {
+      setAiDiffDecorations(editorInstance!, diff2.hunks);
+    });
+    expect(container.querySelectorAll(".mn-ai-diff-del").length).toBeGreaterThan(0);
+
+    await act(async () => {
+      editorInstance!.chain().focus("end").insertContent(" Edited").run();
+    });
+
+    expect(onAiDiffInvalidated).toHaveBeenCalledTimes(1);
+    expect(container.querySelectorAll(".mn-ai-diff-del").length).toBe(0);
+    expect(container.querySelectorAll(".mn-ai-diff-add").length).toBe(0);
+
+    // Clearing when empty is safe no-op
+    await act(async () => {
+      clearAiDiffDecorations(editorInstance!);
+    });
+
+    // Block-level diff renders .mn-ai-diff-del-block & .mn-ai-diff-add-block and hides rejected hunks
+    const wholeTarget = resolveEditTargetRange(
+      editorInstance!,
+      { selectionText: "", range: { from: 1, to: 1 }, mode: "slash" },
+      "whole_note",
+    );
+    const blockDiff = computeInNoteDiffHunks(
+      editorInstance!,
+      wholeTarget,
+      "## Rewritten Heading\n\n- Bullet preview item",
+    );
+    await act(async () => {
+      setAiDiffDecorations(editorInstance!, blockDiff.hunks, {
+        onAcceptHunk,
+        onRejectHunk,
+      });
+    });
+    expect(container.querySelectorAll(".mn-ai-diff-del-block").length).toBe(1);
+    expect(container.querySelectorAll(".mn-ai-diff-add-block").length).toBe(1);
+    expect(container.querySelector(".mn-ai-diff-preview-heading")?.textContent).toBe(
+      "Rewritten Heading",
+    );
+
+    await act(async () => {
+      setAiDiffDecorations(
+        editorInstance!,
+        blockDiff.hunks.map((h) => ({ ...h, status: "rejected" as const })),
+      );
+    });
+    expect(container.querySelectorAll(".mn-ai-diff-del-block").length).toBe(0);
+    expect(container.querySelectorAll(".mn-ai-diff-add-block").length).toBe(0);
+  });
+
+  it("test_ai_anchor_highlight_applies_and_clears_node_decoration", async () => {
+    let editorInstance: Editor | null = null;
+
+    const { container, unmount } = render(
+      <NotionEditor
+        notePath="notes/anchor-flash.md"
+        initialRaw={"# Heading One\n\nParagraph two target.\n\nParagraph three.\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const blocks = indexEditorBlocks(editorInstance!);
+    const targetBlock = blocks[1];
+    expect(targetBlock.id).toBe("P2");
+
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const originalMatchMedia = window.matchMedia;
+    const scrollSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    vi.useFakeTimers();
+
+    try {
+      await act(async () => {
+        flashEditorBlockAnchor(editorInstance!, targetBlock, 1200);
+      });
+
+      const highlighted = container.querySelectorAll(".mn-ai-anchor-highlight");
+      expect(highlighted.length).toBe(1);
+      expect(highlighted[0].textContent).toContain("Paragraph two target.");
+      expect(scrollSpy).toHaveBeenCalledWith({
+        behavior: "smooth",
+        block: "center",
+      });
+
+      // Auto-clear after durationMs
+      await act(async () => {
+        vi.advanceTimersByTime(1250);
+      });
+      expect(container.querySelectorAll(".mn-ai-anchor-highlight").length).toBe(0);
+
+      // Reduced motion switches scrollIntoView to instant and manual clear cancels timer
+      window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes("prefers-reduced-motion"),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })) as unknown as typeof window.matchMedia;
+
+      scrollSpy.mockClear();
+      await act(async () => {
+        flashEditorBlockAnchor(editorInstance!, targetBlock, 2600);
+      });
+      expect(scrollSpy).toHaveBeenCalledWith({
+        behavior: "instant",
+        block: "center",
+      });
+      expect(container.querySelectorAll(".mn-ai-anchor-highlight").length).toBe(1);
+
+      await act(async () => {
+        clearEditorBlockAnchor(editorInstance!);
+      });
+      expect(container.querySelectorAll(".mn-ai-anchor-highlight").length).toBe(0);
+
+      // Re-flash and unmount before timeout to verify zero post-destroy errors
+      await act(async () => {
+        flashEditorBlockAnchor(editorInstance!, targetBlock, 2600);
+      });
+      unmount();
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+    } finally {
+      vi.useRealTimers();
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+      window.matchMedia = originalMatchMedia;
+    }
   });
 });

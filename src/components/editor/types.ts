@@ -32,6 +32,7 @@ export interface NotionEditorProps {
   onOpenWikilink?: (target: string) => void;
   onTriggerInlineAi?: (ctx: InlineAiTrigger) => void;
   onHeadingsChange?: (headings: TocHeading[]) => void;
+  onAiDiffInvalidated?: () => void;
   renderDatabaseBlock?: (
     configYaml: string,
     onChangeYaml: (nextYaml: string) => void,

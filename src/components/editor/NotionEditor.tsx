@@ -24,6 +24,7 @@ import { InlineAiPopover } from "../ai/InlineAiPopover";
 import { BubbleMenuBar } from "./BubbleMenuBar";
 import { DragHandleMenu } from "./DragHandleMenu";
 import {
+  clearEditorBlockAnchor,
   createNotionExtensions,
   HEADING_FOLD_PLUGIN_KEY,
 } from "./extensions";
@@ -148,6 +149,7 @@ export function NotionEditor({
   onOpenWikilink,
   onTriggerInlineAi,
   onHeadingsChange,
+  onAiDiffInvalidated,
   renderDatabaseBlock,
   onEditorReady,
   readOnly = false,
@@ -161,6 +163,7 @@ export function NotionEditor({
   const onOpenWikilinkRef = useRef(onOpenWikilink);
   const onTriggerInlineAiRef = useRef(onTriggerInlineAi);
   const onHeadingsChangeRef = useRef(onHeadingsChange);
+  const onAiDiffInvalidatedRef = useRef(onAiDiffInvalidated);
   const renderDatabaseBlockRef = useRef(renderDatabaseBlock);
   const onEditorReadyRef = useRef(onEditorReady);
 
@@ -178,6 +181,7 @@ export function NotionEditor({
   onOpenWikilinkRef.current = onOpenWikilink;
   onTriggerInlineAiRef.current = onTriggerInlineAi;
   onHeadingsChangeRef.current = onHeadingsChange;
+  onAiDiffInvalidatedRef.current = onAiDiffInvalidated;
   renderDatabaseBlockRef.current = renderDatabaseBlock;
   onEditorReadyRef.current = onEditorReady;
 
@@ -361,6 +365,9 @@ export function NotionEditor({
         onHeadingsChange: (headings) => {
           onHeadingsChangeRef.current?.(headings);
         },
+        onAiDiffInvalidated: () => {
+          onAiDiffInvalidatedRef.current?.();
+        },
         slashExtension,
       }),
       inlineAiShortcutExtension,
@@ -489,6 +496,7 @@ export function NotionEditor({
       const parsed = parseMarkdownToTiptap(initialRaw);
       const nextDoc = editor.schema.nodeFromJSON(parsed.doc);
       if (noteSwitched) {
+        clearEditorBlockAnchor(editor);
         // Fresh EditorState resets prosemirror-history and heading fold state atomically.
         const freshState = EditorState.create({
           schema: editor.state.schema,
