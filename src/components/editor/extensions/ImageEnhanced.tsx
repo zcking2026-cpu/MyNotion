@@ -8,6 +8,7 @@ import {
   resolveVaultAssetSrc,
   saveVaultAsset,
 } from "../../../lib/tauri";
+import { insertOrFocusParagraphAfter } from "./TrailingBlockInteraction";
 
 export interface ImageEnhancedStorage {
   refreshListeners: Set<() => void>;
@@ -20,6 +21,7 @@ function ImageNodeView({
   selected,
   editor,
   extension,
+  getPos,
 }: ReactNodeViewProps) {
   const src = String(node.attrs.src ?? "");
   const alt = typeof node.attrs.alt === "string" ? node.attrs.alt : "";
@@ -108,7 +110,7 @@ function ImageNodeView({
 
   return (
     <NodeViewWrapper
-      className={`mynotion-image-node my-3 flex flex-col items-center ${
+      className={`mynotion-image-node flex flex-col items-center ${
         selected ? "rounded-[10px] ring-2 ring-[var(--mn-accent)]/60" : ""
       }`}
       data-type="image"
@@ -167,6 +169,22 @@ function ImageNodeView({
             alt: e.target.value.length > 0 ? e.target.value : null,
           })
         }
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Process") {
+            return;
+          }
+          if (e.key === "Enter") {
+            if (!editor.isEditable) {
+              return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            const pos = typeof getPos === "function" ? getPos() : undefined;
+            if (typeof pos === "number") {
+              insertOrFocusParagraphAfter(editor, pos, node.nodeSize);
+            }
+          }
+        }}
         className="mt-1.5 w-full max-w-md bg-transparent text-center text-xs text-[var(--mn-muted)] placeholder:text-[var(--mn-muted)]/70 focus:text-[var(--mn-text)] focus:outline-none"
       />
     </NodeViewWrapper>

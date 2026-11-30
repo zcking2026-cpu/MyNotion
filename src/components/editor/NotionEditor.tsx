@@ -31,6 +31,7 @@ import {
   clearAiDiffDecorations,
   clearEditorBlockAnchor,
   createNotionExtensions,
+  ensureTrailingParagraphAndFocus,
   HEADING_FOLD_PLUGIN_KEY,
 } from "./extensions";
 import type { ImageEnhancedStorage } from "./extensions/ImageEnhanced";
@@ -217,6 +218,7 @@ export function NotionEditor({
   const [standaloneDiffInvalidatedNonce, setStandaloneDiffInvalidatedNonce] =
     useState(0);
   const editorInstanceRef = useRef<Editor | null>(null);
+  const handledTrailingMouseDownRef = useRef(false);
 
   slashStateRef.current = slashState;
   slashIndexRef.current = slashIndex;
@@ -499,6 +501,7 @@ export function NotionEditor({
       setVideoUrlError(null);
       setVideoImporting(false);
       setStandaloneInlineAi(null);
+      handledTrailingMouseDownRef.current = false;
     } else {
       const prevParsed = parseFrontmatter(prevRaw);
       const nextParsed = parseFrontmatter(initialRaw);
@@ -736,9 +739,85 @@ export function NotionEditor({
     }
   };
 
+  const handleTrailingZoneMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (
+        e.button !== 0 ||
+        !editor ||
+        editor.isDestroyed ||
+        !editor.isEditable
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handledTrailingMouseDownRef.current = true;
+      ensureTrailingParagraphAndFocus(editor);
+    },
+    [editor],
+  );
+
+  const handleTrailingZoneClick = useCallback(() => {
+    if (handledTrailingMouseDownRef.current) {
+      handledTrailingMouseDownRef.current = false;
+      return;
+    }
+    if (!editor || editor.isDestroyed || !editor.isEditable) {
+      return;
+    }
+    ensureTrailingParagraphAndFocus(editor);
+  }, [editor]);
+
+  const handleContainerMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (
+        e.button !== 0 ||
+        e.defaultPrevented ||
+        !editor ||
+        editor.isDestroyed ||
+        !editor.isEditable
+      ) {
+        return;
+      }
+      const target = e.target;
+      if (!(target instanceof Element)) {
+        return;
+      }
+      if (
+        target.closest(
+          '[role="dialog"], [role="menu"], [role="listbox"], input, textarea, button, select, a, .mynotion-drag-handle-gutter, [data-testid="editor-trailing-click-zone"]',
+        ) !== null
+      ) {
+        return;
+      }
+      const proseEl = containerRef.current?.querySelector(".mynotion-prose");
+      if (!proseEl || !proseEl.contains(target)) {
+        return;
+      }
+      let lastVisibleEl: Element | null = editor.view.dom.lastElementChild;
+      while (
+        lastVisibleEl &&
+        (lastVisibleEl.classList.contains("mynotion-folded-hidden") ||
+          lastVisibleEl.getAttribute("data-folded-hidden") === "true" ||
+          lastVisibleEl.classList.contains("hidden"))
+      ) {
+        lastVisibleEl = lastVisibleEl.previousElementSibling;
+      }
+      if (!lastVisibleEl) {
+        return;
+      }
+      const lastBottom = lastVisibleEl.getBoundingClientRect().bottom;
+      if (lastBottom > 0 && e.clientY > lastBottom + 4) {
+        e.preventDefault();
+        ensureTrailingParagraphAndFocus(editor);
+      }
+    },
+    [editor],
+  );
+
   return (
     <div
       ref={containerRef}
+      onMouseDown={handleContainerMouseDown}
       onKeyDown={(e) => {
         if (
           e.target instanceof Element &&
@@ -783,6 +862,13 @@ export function NotionEditor({
       <EditorContent
         editor={editor}
         className="mynotion-prose min-h-[320px] py-3 focus:outline-none"
+      />
+
+      <div
+        data-testid="editor-trailing-click-zone"
+        onMouseDown={handleTrailingZoneMouseDown}
+        onClick={handleTrailingZoneClick}
+        className="min-h-[140px] w-full cursor-text"
       />
 
       <SlashMenu

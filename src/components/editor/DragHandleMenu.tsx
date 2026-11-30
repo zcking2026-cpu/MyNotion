@@ -1,5 +1,6 @@
 import type { Editor } from "@tiptap/core";
 import type { Node as PMNode, Schema } from "@tiptap/pm/model";
+import { NodeSelection, TextSelection } from "@tiptap/pm/state";
 import {
   Copy,
   GripVertical,
@@ -95,6 +96,176 @@ const NON_CONVERTIBLE_BLOCK_TYPES = new Set([
   "columns",
   "table",
 ]);
+
+const TEXT_FIRST_LINE_BLOCKS = new Set([
+  "paragraph",
+  "heading",
+  "blockquote",
+  "bulletList",
+  "orderedList",
+  "taskList",
+  "toggle",
+]);
+
+function readLineHeight(el: HTMLElement | null, fallback = 27): number {
+  if (!el) {
+    return fallback;
+  }
+  const computed = window.getComputedStyle(el);
+  const rawLineHeight = computed.lineHeight;
+  const parsedFontSize = Number.parseFloat(computed.fontSize);
+  const parsedLineHeight = Number.parseFloat(rawLineHeight);
+  if (Number.isFinite(parsedLineHeight) && parsedLineHeight > 0) {
+    if (
+      rawLineHeight &&
+      !rawLineHeight.endsWith("px") &&
+      parsedLineHeight <= 4 &&
+      Number.isFinite(parsedFontSize) &&
+      parsedFontSize > 0
+    ) {
+      return parsedLineHeight * parsedFontSize;
+    }
+    return parsedLineHeight;
+  }
+  if (Number.isFinite(parsedFontSize) && parsedFontSize > 0) {
+    return parsedFontSize * 1.5;
+  }
+  return fallback;
+}
+
+export function computeBlockGutterPosition(
+  container: HTMLElement,
+  blockElement: HTMLElement,
+  node: PMNode,
+  editorDom?: HTMLElement | null,
+): { top: number; left: number } {
+  const visualEl =
+    blockElement.matches(".react-renderer") ||
+    !blockElement.hasAttribute("data-node-view-wrapper")
+      ? (blockElement.querySelector<HTMLElement>(
+          ":scope > [data-node-view-wrapper]",
+        ) ?? blockElement)
+      : blockElement;
+
+  const containerRect = container.getBoundingClientRect();
+  const blockRect = visualEl.getBoundingClientRect();
+  const minLeft = window.innerWidth < 640 ? -30 : -52;
+  const left = Math.max(minLeft, blockRect.left - containerRect.left - 44);
+
+  const nodeName = node.type.name;
+  let firstLineOffset: number;
+
+  if (nodeName === "horizontalRule") {
+    firstLineOffset = Math.round((blockRect.height - 24) / 2);
+  } else if (TEXT_FIRST_LINE_BLOCKS.has(nodeName)) {
+    let targetEl = visualEl;
+    let innerTopOffset = 0;
+    if (
+      nodeName === "bulletList" ||
+      nodeName === "orderedList" ||
+      nodeName === "taskList" ||
+      nodeName === "blockquote"
+    ) {
+      const firstLineEl =
+        visualEl.querySelector<HTMLElement>("li > p, li > div > p, li, p") ??
+        visualEl;
+      targetEl = firstLineEl;
+      if (firstLineEl !== visualEl) {
+        const firstLineRect = firstLineEl.getBoundingClientRect();
+        if (firstLineRect.height > 0) {
+          innerTopOffset = Math.max(0, firstLineRect.top - blockRect.top);
+        }
+      }
+    }
+    const lineHeight = readLineHeight(targetEl, 27);
+    firstLineOffset =
+      Math.max(0, Math.min(16, Math.round((lineHeight - 24) / 2))) +
+      innerTopOffset;
+  } else {
+    const baseLineHeight = readLineHeight(editorDom ?? null, 27);
+    firstLineOffset = Math.max(
+      0,
+      Math.min(10, Math.round((baseLineHeight - 24) / 2)),
+    );
+  }
+
+  return {
+    top: blockRect.top - containerRect.top + firstLineOffset,
+    left,
+  };
+}
+
+function resolveTopLevelBlockAtSelection(
+  editor: Editor,
+): { pos: number; node: PMNode; element: HTMLElement } | null {
+  if (editor.isDestroyed) {
+    return null;
+  }
+  const { doc, selection } = editor.state;
+  let blockPos: number | null = null;
+  if (selection instanceof NodeSelection && selection.$from.depth === 0) {
+    blockPos = selection.from;
+  } else if (selection.$from.depth >= 1) {
+    blockPos = selection.$from.before(1);
+  } else if (doc.childCount > 0) {
+    const idx = Math.min(doc.childCount - 1, selection.$from.index(0));
+    let offset = 0;
+    for (let i = 0; i < idx; i += 1) {
+      offset += doc.child(i).nodeSize;
+    }
+    blockPos = offset;
+  }
+
+  if (blockPos === null) {
+    return null;
+  }
+
+  const node = doc.nodeAt(blockPos);
+  if (!node) {
+    return null;
+  }
+
+  let candidate: globalThis.Node | null = null;
+  try {
+    candidate = editor.view.nodeDOM(blockPos);
+  } catch {
+    candidate = null;
+  }
+
+  if (!(candidate instanceof HTMLElement)) {
+    let childIdx = 0;
+    let matchedIdx = -1;
+    doc.forEach((_child, offset) => {
+      if (offset === blockPos) {
+        matchedIdx = childIdx;
+      }
+      childIdx += 1;
+    });
+    if (matchedIdx >= 0) {
+      candidate = editor.view.dom.children.item(matchedIdx);
+    }
+  }
+
+  if (!(candidate instanceof HTMLElement)) {
+    return null;
+  }
+
+  const proseMirrorDom = editor.view.dom;
+  let topEl: HTMLElement | null = candidate;
+  while (topEl && topEl.parentElement !== proseMirrorDom) {
+    topEl = topEl.parentElement;
+  }
+  const element = topEl ?? candidate;
+
+  if (
+    element.classList.contains("mynotion-folded-hidden") ||
+    element.getAttribute("data-folded-hidden") === "true"
+  ) {
+    return null;
+  }
+
+  return { pos: blockPos, node, element };
+}
 
 function canTurnIntoBlock(node: PMNode): boolean {
   return !NON_CONVERTIBLE_BLOCK_TYPES.has(node.type.name);
@@ -248,10 +419,47 @@ export function DragHandleMenu({
   const [menuOpen, setMenuOpen] = useState(false);
   const [showTurnInto, setShowTurnInto] = useState(false);
   const [dragVisual, setDragVisual] = useState<ActiveDragVisual | null>(null);
+  const hoveredRef = useRef<HoveredBlock | null>(null);
+  const menuOpenRef = useRef(menuOpen);
+  const syncRafRef = useRef<number | null>(null);
   const dragSessionRef = useRef<DragSession | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const suppressNextClickRef = useRef(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+
+  hoveredRef.current = hovered;
+  menuOpenRef.current = menuOpen;
+
+  const cancelPendingSyncRaf = useCallback(() => {
+    if (syncRafRef.current !== null) {
+      cancelAnimationFrame(syncRafRef.current);
+      syncRafRef.current = null;
+    }
+  }, []);
+
+  const setHoveredSynced = useCallback(
+    (next: HoveredBlock | null) => {
+      if (next === null) {
+        cancelPendingSyncRaf();
+      }
+      const prev = hoveredRef.current;
+      if (
+        prev === next ||
+        (prev &&
+          next &&
+          prev.pos === next.pos &&
+          prev.node === next.node &&
+          prev.element === next.element &&
+          prev.top === next.top &&
+          prev.left === next.left)
+      ) {
+        return;
+      }
+      hoveredRef.current = next;
+      setHovered(next);
+    },
+    [cancelPendingSyncRaf],
+  );
 
   const cancelDragSession = useCallback(() => {
     dragCleanupRef.current?.();
@@ -268,17 +476,93 @@ export function DragHandleMenu({
   // Clear transient hover, drag, & menu state on note switches.
   useEffect(() => {
     cancelDragSession();
-    setHovered(null);
+    cancelPendingSyncRaf();
+    setHoveredSynced(null);
+    menuOpenRef.current = false;
     setMenuOpen(false);
     setShowTurnInto(false);
     suppressNextClickRef.current = false;
-  }, [cancelDragSession, notePath]);
+  }, [cancelDragSession, cancelPendingSyncRaf, setHoveredSynced, notePath]);
 
   useEffect(() => {
     return () => {
       cancelDragSession();
+      cancelPendingSyncRaf();
     };
-  }, [cancelDragSession]);
+  }, [cancelDragSession, cancelPendingSyncRaf]);
+
+  const syncHoveredToSelection = useCallback(() => {
+    if (
+      !editor ||
+      editor.isDestroyed ||
+      !editor.isEditable ||
+      menuOpenRef.current ||
+      dragSessionRef.current
+    ) {
+      return;
+    }
+
+    const isEditorActive =
+      editor.isFocused ||
+      editor.view.hasFocus() ||
+      hoveredRef.current !== null;
+    if (!isEditorActive) {
+      return;
+    }
+
+    const applySelectionPosition = () => {
+      if (
+        !editor ||
+        editor.isDestroyed ||
+        !editor.isEditable ||
+        menuOpenRef.current ||
+        dragSessionRef.current
+      ) {
+        return;
+      }
+      const stillActive =
+        editor.isFocused ||
+        editor.view.hasFocus() ||
+        hoveredRef.current !== null;
+      if (!stillActive) {
+        return;
+      }
+      const container = containerRef.current;
+      if (!container) {
+        return;
+      }
+      const found = resolveTopLevelBlockAtSelection(editor);
+      if (!found) {
+        if (hoveredRef.current !== null) {
+          setHoveredSynced(null);
+        }
+        return;
+      }
+      const { top, left } = computeBlockGutterPosition(
+        container,
+        found.element,
+        found.node,
+        editor.view.dom,
+      );
+      setHoveredSynced({
+        pos: found.pos,
+        node: found.node,
+        element: found.element,
+        top,
+        left,
+      });
+    };
+
+    applySelectionPosition();
+
+    cancelPendingSyncRaf();
+    if (typeof requestAnimationFrame === "function") {
+      syncRafRef.current = requestAnimationFrame(() => {
+        syncRafRef.current = null;
+        applySelectionPosition();
+      });
+    }
+  }, [editor, containerRef, cancelPendingSyncRaf, setHoveredSynced]);
 
   const updateHoveredFromMouse = useCallback(
     (event: MouseEvent) => {
@@ -286,7 +570,7 @@ export function DragHandleMenu({
         !editor ||
         editor.isDestroyed ||
         !editor.isEditable ||
-        menuOpen ||
+        menuOpenRef.current ||
         dragSessionRef.current
       ) {
         return;
@@ -303,33 +587,35 @@ export function DragHandleMenu({
       if (!found) {
         return;
       }
-      const containerRect = container.getBoundingClientRect();
-      const blockRect = found.element.getBoundingClientRect();
-      const minLeft = window.innerWidth < 640 ? -30 : -52;
-      const left = Math.max(minLeft, blockRect.left - containerRect.left - 44);
-      const computed = window.getComputedStyle(found.element);
-      const parsedLineHeight = Number.parseFloat(computed.lineHeight);
-      const parsedFontSize = Number.parseFloat(computed.fontSize);
-      const lineHeight = Number.isFinite(parsedLineHeight)
-        ? parsedLineHeight
-        : Number.isFinite(parsedFontSize)
-          ? parsedFontSize * 1.5
-          : 24;
-      const rawOffset = (lineHeight - 24) / 2;
-      const firstLineOffset =
-        blockRect.height > lineHeight * 1.6
-          ? Math.min(6, Math.max(2, rawOffset))
-          : Math.max(0, Math.min(10, rawOffset));
-      setHovered({
+      const { top, left } = computeBlockGutterPosition(
+        container,
+        found.element,
+        found.node,
+        editor.view.dom,
+      );
+      setHoveredSynced({
         pos: found.pos,
         node: found.node,
         element: found.element,
-        top: blockRect.top - containerRect.top + firstLineOffset,
+        top,
         left,
       });
     },
-    [editor, containerRef, menuOpen],
+    [editor, containerRef, setHoveredSynced],
   );
+
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) {
+      return;
+    }
+    editor.on("selectionUpdate", syncHoveredToSelection);
+    editor.on("update", syncHoveredToSelection);
+    return () => {
+      editor.off("selectionUpdate", syncHoveredToSelection);
+      editor.off("update", syncHoveredToSelection);
+      cancelPendingSyncRaf();
+    };
+  }, [editor, syncHoveredToSelection, cancelPendingSyncRaf]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -339,14 +625,15 @@ export function DragHandleMenu({
 
     const handleOutsideClick = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as globalThis.Node)) {
+        menuOpenRef.current = false;
         setMenuOpen(false);
         setShowTurnInto(false);
       }
     };
 
     const handleMouseLeave = () => {
-      if (!menuOpen && !dragSessionRef.current) {
-        setHovered(null);
+      if (!menuOpenRef.current && !dragSessionRef.current) {
+        setHoveredSynced(null);
       }
     };
 
@@ -358,7 +645,7 @@ export function DragHandleMenu({
       container.removeEventListener("mouseleave", handleMouseLeave);
       document.removeEventListener("mousedown", handleOutsideClick);
     };
-  }, [containerRef, editor, updateHoveredFromMouse]);
+  }, [containerRef, editor, updateHoveredFromMouse, setHoveredSynced]);
 
   if (!editor || !editor.isEditable || !hovered) {
     return null;
@@ -370,24 +657,30 @@ export function DragHandleMenu({
     if (!paragraphType) {
       return;
     }
-    const tr = editor.state.tr.insert(insertPos, paragraphType.create());
-    editor.view.dispatch(tr);
-    editor.chain().focus(insertPos + 1).run();
+    menuOpenRef.current = false;
     setMenuOpen(false);
+    setShowTurnInto(false);
+    const tr = editor.state.tr.insert(insertPos, paragraphType.create());
+    tr.setSelection(TextSelection.create(tr.doc, insertPos + 1));
+    tr.scrollIntoView();
+    editor.view.dispatch(tr);
+    editor.view.focus();
   };
 
   const handleDuplicate = () => {
     const insertPos = hovered.pos + hovered.node.nodeSize;
     const tr = editor.state.tr.insert(insertPos, hovered.node.copy(hovered.node.content));
     editor.view.dispatch(tr);
+    menuOpenRef.current = false;
     setMenuOpen(false);
   };
 
   const handleDelete = () => {
     const tr = editor.state.tr.delete(hovered.pos, hovered.pos + hovered.node.nodeSize);
     editor.view.dispatch(tr);
+    menuOpenRef.current = false;
     setMenuOpen(false);
-    setHovered(null);
+    setHoveredSynced(null);
   };
 
   const handleCopyBlockLink = async () => {
@@ -576,9 +869,10 @@ export function DragHandleMenu({
       }
     }
 
+    menuOpenRef.current = false;
     setMenuOpen(false);
     setShowTurnInto(false);
-    setHovered(null);
+    setHoveredSynced(null);
   };
 
   const allowTurnInto = canTurnIntoBlock(hovered.node);
@@ -690,7 +984,7 @@ export function DragHandleMenu({
       const mappedPos = tr.mapping.map(slot.targetPos);
       tr.insert(mappedPos, freshNode);
       editor.view.dispatch(tr);
-      setHovered(null);
+      setHoveredSynced(null);
     };
 
     const handleKeyDown = (keyEvt: KeyboardEvent) => {

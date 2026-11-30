@@ -35,6 +35,12 @@ import { MathBlockNode, MathInlineNode } from "./MathNodes";
 import { MermaidNode } from "./MermaidNode";
 import { RawBlockNode } from "./RawBlockNode";
 import { ToggleNode } from "./ToggleNode";
+import {
+  BLOCK_ATOM_NODE_NAMES,
+  ensureTrailingParagraphAndFocus,
+  insertOrFocusParagraphAfter,
+  TrailingBlockInteraction,
+} from "./TrailingBlockInteraction";
 import { VideoNode } from "./VideoNode";
 import { WikilinkNode, type WikilinkSuggestionState } from "./WikilinkNode";
 
@@ -226,6 +232,7 @@ export function createNotionExtensions(
       getVaultPath: opts.getVaultPath ?? (() => null),
     }),
     BlockMoveShortcuts,
+    TrailingBlockInteraction,
     Placeholder.configure({
       placeholder: ({ node }) => {
         if (node.type.name === "heading") {
@@ -280,6 +287,7 @@ export {
   aiAnchorHighlightPluginKey,
   AiDiffDecoration,
   aiDiffDecorationPluginKey,
+  BLOCK_ATOM_NODE_NAMES,
   BlockMoveShortcuts,
   BookmarkNode,
   CalloutNode,
@@ -289,16 +297,19 @@ export {
   ColumnNode,
   ColumnsNode,
   DatabaseEmbedNode,
+  ensureTrailingParagraphAndFocus,
   flashEditorBlockAnchor,
   HeadingFold,
   HEADING_FOLD_PLUGIN_KEY,
   ImageEnhanced,
+  insertOrFocusParagraphAfter,
   MathBlockNode,
   MathInlineNode,
   MermaidNode,
   RawBlockNode,
   setAiDiffDecorations,
   ToggleNode,
+  TrailingBlockInteraction,
   VideoNode,
   WikilinkNode,
 };

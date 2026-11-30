@@ -3,6 +3,7 @@ import { NodeViewWrapper, ReactNodeViewRenderer, type ReactNodeViewProps } from 
 import { VideoOff } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { resolveVaultAssetSrc } from "../../../lib/tauri";
+import { insertOrFocusParagraphAfter } from "./TrailingBlockInteraction";
 
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
@@ -45,6 +46,7 @@ function VideoNodeView({
   selected,
   editor,
   extension,
+  getPos,
 }: ReactNodeViewProps) {
   const src = String(node.attrs.src ?? "");
   const title = typeof node.attrs.title === "string" ? node.attrs.title : "";
@@ -134,7 +136,7 @@ function VideoNodeView({
 
   return (
     <NodeViewWrapper
-      className={`mynotion-video-node group/video my-3 flex flex-col items-center ${
+      className={`mynotion-video-node group/video flex flex-col items-center ${
         selected ? "rounded-xl ring-2 ring-[var(--mn-accent)]/60" : ""
       }`}
       data-type="video"
@@ -201,6 +203,22 @@ function VideoNodeView({
             title: e.target.value.length > 0 ? e.target.value : null,
           })
         }
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Process") {
+            return;
+          }
+          if (e.key === "Enter") {
+            if (!editor.isEditable) {
+              return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            const pos = typeof getPos === "function" ? getPos() : undefined;
+            if (typeof pos === "number") {
+              insertOrFocusParagraphAfter(editor, pos, node.nodeSize);
+            }
+          }
+        }}
         className={`mt-1.5 w-full max-w-md bg-transparent text-center text-xs text-[var(--mn-muted)] transition-opacity placeholder:text-[var(--mn-muted)]/70 focus:text-[var(--mn-text)] focus:opacity-100 focus:outline-none ${
           title || selected
             ? "opacity-100"

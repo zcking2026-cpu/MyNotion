@@ -6,12 +6,14 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { Editor, JSONContent } from "@tiptap/core";
+import { TextSelection } from "@tiptap/pm/state";
 import mermaid from "mermaid";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
 import { useEditorStore } from "../../../stores/editorStore";
 import { useVaultStore } from "../../../stores/vaultStore";
 import { OutlineBacklinksDrawer } from "../../workspace/OutlineBacklinksDrawer";
+import { computeBlockGutterPosition } from "../DragHandleMenu";
 import { NotionEditor } from "../NotionEditor";
 import {
   clearAiDiffDecorations,
@@ -2813,5 +2815,523 @@ describe("NotionEditor", () => {
       { timeout: 1500 },
     );
     expect(askAiBtn.getAttribute("title")).toBe("Ask AI (Alt+J)");
+  });
+
+  it("test_media_node_margins_and_gutter_vertical_alignment_parity", async () => {
+    let editorInstance: Editor | null = null;
+    const initialRaw = [
+      "Body paragraph",
+      "",
+      "![Hero](assets/hero.png)",
+      "",
+      '<video src="assets/clip.mp4" controls></video>',
+      "",
+    ].join("\n");
+
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/gutter-align.md"
+        initialRaw={initialRaw}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+      expect(container.querySelector('[data-type="image"]')).not.toBeNull();
+      expect(container.querySelector('[data-type="video"]')).not.toBeNull();
+    });
+
+    const imageWrapper = container.querySelector(
+      '[data-type="image"]',
+    ) as HTMLElement;
+    const videoWrapper = container.querySelector(
+      '[data-type="video"]',
+    ) as HTMLElement;
+
+    // Media NodeViewWrapper must not add extra my-3 top margin skew
+    expect(imageWrapper.className).not.toMatch(/\bmy-3\b/);
+    expect(videoWrapper.className).not.toMatch(/\bmy-3\b/);
+
+    const editorRoot = container.querySelector(
+      ".mynotion-editor-root",
+    ) as HTMLElement;
+    const proseMirrorDom = editorInstance!.view.dom;
+    const paraEl = screen.getByText("Body paragraph").closest("p") as HTMLElement;
+    const imageRendererEl = imageWrapper.parentElement as HTMLElement;
+    const videoRendererEl = videoWrapper.parentElement as HTMLElement;
+
+    // Match production editorial prose metrics (.mynotion-prose .ProseMirror -> ~27px line-height)
+    proseMirrorDom.style.fontSize = "15.2px";
+    proseMirrorDom.style.lineHeight = "27px";
+    paraEl.style.fontSize = "15.2px";
+    paraEl.style.lineHeight = "27px";
+
+    // Simulate identical visual top (100px) even if outer .react-renderer differs
+    vi.spyOn(editorRoot, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 0, 720, 600),
+    );
+    vi.spyOn(paraEl, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 100, 640, 27),
+    );
+    vi.spyOn(imageRendererEl, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 88, 640, 224),
+    );
+    vi.spyOn(imageWrapper, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 100, 640, 200),
+    );
+    vi.spyOn(videoRendererEl, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 88, 640, 324),
+    );
+    vi.spyOn(videoWrapper, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 100, 640, 300),
+    );
+
+    const paraNode = editorInstance!.state.doc.child(0);
+    const imageNode = editorInstance!.state.doc.child(1);
+    const videoNode = editorInstance!.state.doc.child(2);
+
+    const paraPos = computeBlockGutterPosition(
+      editorRoot,
+      paraEl,
+      paraNode,
+      proseMirrorDom,
+    );
+    const imagePos = computeBlockGutterPosition(
+      editorRoot,
+      imageRendererEl,
+      imageNode,
+      proseMirrorDom,
+    );
+    const videoPos = computeBlockGutterPosition(
+      editorRoot,
+      videoRendererEl,
+      videoNode,
+      proseMirrorDom,
+    );
+
+    expect(paraPos.top).toBe(102);
+    expect(Math.abs(imagePos.top - paraPos.top)).toBeLessThanOrEqual(1);
+    expect(Math.abs(videoPos.top - paraPos.top)).toBeLessThanOrEqual(1);
+    expect(imagePos.top).toBe(102);
+    expect(videoPos.top).toBe(102);
+    expect(imagePos.left).toBe(paraPos.left);
+    expect(videoPos.left).toBe(paraPos.left);
+  });
+
+  it("test_drag_handle_tracks_enter_and_block_delete_immediately_without_mousemove", async () => {
+    let editorInstance: Editor | null = null;
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/zero-lag-gutter.md"
+        initialRaw={"First line\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // Unfocused initial render keeps gutter hidden
+    expect(screen.queryByRole("button", { name: "Add block below" })).toBeNull();
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.classList.contains("mynotion-editor-root")) {
+          return new DOMRect(60, 0, 720, 600);
+        }
+        if (
+          this.tagName === "P" &&
+          this.parentElement?.classList.contains("ProseMirror")
+        ) {
+          const text = this.textContent ?? "";
+          if (text === "Surviving block") {
+            return new DOMRect(60, 140, 640, 27);
+          }
+          const idx = Array.from(this.parentElement.children).indexOf(this);
+          return new DOMRect(60, 20 + idx * 44, 640, 27);
+        }
+        return new DOMRect(0, 0, 0, 0);
+      },
+    );
+
+    // Focus editor & press Enter at end of first paragraph WITHOUT any mousemove
+    await act(async () => {
+      editorInstance!.view.focus();
+      fireEvent.focus(editorInstance!.view.dom);
+      const endOfFirst = editorInstance!.state.doc.content.size - 1;
+      editorInstance!.view.dispatch(
+        editorInstance!.state.tr.setSelection(
+          TextSelection.create(editorInstance!.state.doc, endOfFirst),
+        ),
+      );
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "Enter" });
+    });
+
+    // Synchronously updated to 2nd paragraph (top: 20 + 1 * 44 = 64px in jsdom 16px default font)
+    const addBtn = screen.getByRole("button", { name: "Add block below" });
+    const gutterEl = container.querySelector(
+      ".mynotion-drag-handle-gutter",
+    ) as HTMLElement;
+    const editorRoot = container.querySelector(
+      ".mynotion-editor-root",
+    ) as HTMLElement;
+    const secondParaEl = editorInstance!.view.dom.children.item(1) as HTMLElement;
+    const expectedSecondPos = computeBlockGutterPosition(
+      editorRoot,
+      secondParaEl,
+      editorInstance!.state.doc.child(1),
+      editorInstance!.view.dom,
+    );
+    expect(addBtn).toBeTruthy();
+    expect(gutterEl.style.top).toBe(`${expectedSecondPos.top}px`);
+    expect(expectedSecondPos.top).toBeGreaterThanOrEqual(64);
+
+    // Populate 2nd paragraph, hover 1st paragraph, then delete 1st paragraph -> gutter re-syncs immediately
+    await act(async () => {
+      editorInstance!.commands.insertContent("Surviving block");
+    });
+
+    const firstParaEl = editorInstance!.view.dom.children.item(0) as HTMLElement;
+    const expectedFirstPos = computeBlockGutterPosition(
+      editorRoot,
+      firstParaEl,
+      editorInstance!.state.doc.child(0),
+      editorInstance!.view.dom,
+    );
+    await act(async () => {
+      fireEvent.mouseMove(firstParaEl);
+    });
+    expect(gutterEl.style.top).toBe(`${expectedFirstPos.top}px`);
+
+    await act(async () => {
+      const firstNodeSize = editorInstance!.state.doc.child(0).nodeSize;
+      editorInstance!.view.dispatch(
+        editorInstance!.state.tr.delete(0, firstNodeSize),
+      );
+    });
+
+    // Synchronously re-synced to surviving block (top: 140px), not stale at 1st block's rect
+    const survivingEl = editorInstance!.view.dom.children.item(0) as HTMLElement;
+    const expectedSurvivingPos = computeBlockGutterPosition(
+      editorRoot,
+      survivingEl,
+      editorInstance!.state.doc.child(0),
+      editorInstance!.view.dom,
+    );
+    expect(expectedSurvivingPos.top).toBeGreaterThanOrEqual(140);
+    expect(gutterEl.style.top).toBe(`${expectedSurvivingPos.top}px`);
+  });
+
+  it("test_trailing_atom_nodes_support_enter_and_arrowdown_without_duplicating_mid_doc", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    // 1. Trailing image + Enter -> inserts paragraph AFTER image with TextSelection inside it
+    const { unmount } = render(
+      <NotionEditor
+        notePath="notes/trailing-img.md"
+        initialRaw={"![Tail Image](assets/tail.png)\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    await act(async () => {
+      editorInstance!.commands.setNodeSelection(0);
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "Enter" });
+    });
+
+    const afterImgEnter = (editorInstance!.getJSON().content ?? []).map(
+      (n) => n.type,
+    );
+    expect(afterImgEnter).toEqual(["image", "paragraph"]);
+    expect(editorInstance!.state.selection).toBeInstanceOf(TextSelection);
+    expect(editorInstance!.state.selection.$from.index(0)).toBe(1);
+    unmount();
+
+    // 2. Trailing video + ArrowDown -> appends paragraph and moves cursor inside it
+    editorInstance = null;
+    const videoRender = render(
+      <NotionEditor
+        notePath="notes/trailing-video.md"
+        initialRaw={'<video src="assets/clip.mp4" controls></video>\n'}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    await act(async () => {
+      editorInstance!.commands.setNodeSelection(0);
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "ArrowDown" });
+    });
+
+    const afterVideoDown = (editorInstance!.getJSON().content ?? []).map(
+      (n) => n.type,
+    );
+    expect(afterVideoDown).toEqual(["video", "paragraph"]);
+    expect(editorInstance!.state.selection).toBeInstanceOf(TextSelection);
+    expect(editorInstance!.state.selection.$from.index(0)).toBe(1);
+    videoRender.unmount();
+
+    // 3. Trailing horizontalRule + ArrowDown -> appends paragraph
+    editorInstance = null;
+    const hrRender = render(
+      <NotionEditor
+        notePath="notes/trailing-hr.md"
+        initialRaw={"Intro\n\n---\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const hrPos = editorInstance!.state.doc.child(0).nodeSize;
+    await act(async () => {
+      editorInstance!.commands.setNodeSelection(hrPos);
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "ArrowDown" });
+    });
+
+    const afterHrDown = (editorInstance!.getJSON().content ?? []).map(
+      (n) => n.type,
+    );
+    expect(afterHrDown).toEqual(["paragraph", "horizontalRule", "paragraph"]);
+    expect(editorInstance!.state.selection).toBeInstanceOf(TextSelection);
+    expect(editorInstance!.state.selection.$from.index(0)).toBe(2);
+    hrRender.unmount();
+
+    // 4. Non-trailing image + ArrowDown -> does NOT insert duplicate paragraph
+    editorInstance = null;
+    render(
+      <NotionEditor
+        notePath="notes/mid-img.md"
+        initialRaw={"![Lead](assets/lead.png)\n\nFollowing text\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    await act(async () => {
+      editorInstance!.commands.setNodeSelection(0);
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "ArrowDown" });
+    });
+
+    const afterMidDown = (editorInstance!.getJSON().content ?? []).map(
+      (n) => n.type,
+    );
+    expect(afterMidDown).toEqual(["image", "paragraph"]);
+    expect(editorInstance!.state.doc.child(1).textContent).toBe("Following text");
+  });
+
+  it("test_media_caption_enter_inserts_or_focuses_paragraph_and_ignores_ime", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    // 1. Trailing image caption: IME Enter ignored, normal Enter inserts & focuses paragraph
+    const imgRender = render(
+      <NotionEditor
+        notePath="notes/caption-img.md"
+        initialRaw={"![Initial cap](assets/shot.png)\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    const imgCaption = (await screen.findByLabelText(
+      "Image caption",
+    )) as HTMLInputElement;
+    expect(editorInstance).not.toBeNull();
+
+    await act(async () => {
+      imgCaption.focus();
+      fireEvent.keyDown(imgCaption, { key: "Enter", keyCode: 229 });
+      fireEvent.keyDown(imgCaption, { key: "Enter", isComposing: true });
+    });
+
+    expect((editorInstance!.getJSON().content ?? []).map((n) => n.type)).toEqual([
+      "image",
+    ]);
+    expect(onContentChange).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.keyDown(imgCaption, { key: "Enter" });
+    });
+
+    expect((editorInstance!.getJSON().content ?? []).map((n) => n.type)).toEqual([
+      "image",
+      "paragraph",
+    ]);
+    expect(editorInstance!.state.selection).toBeInstanceOf(TextSelection);
+    expect(editorInstance!.state.selection.$from.index(0)).toBe(1);
+    expect(document.activeElement).toBe(editorInstance!.view.dom);
+
+    // Pressing Enter again when next paragraph already exists moves focus without duplicating
+    onContentChange.mockClear();
+    await act(async () => {
+      imgCaption.focus();
+      fireEvent.keyDown(imgCaption, { key: "Enter" });
+    });
+    expect((editorInstance!.getJSON().content ?? []).map((n) => n.type)).toEqual([
+      "image",
+      "paragraph",
+    ]);
+    expect(onContentChange).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(editorInstance!.view.dom);
+    imgRender.unmount();
+
+    // 2. Trailing video caption: IME Enter ignored, normal Enter inserts & focuses paragraph
+    editorInstance = null;
+    const videoOnChange = vi.fn();
+    render(
+      <NotionEditor
+        notePath="notes/caption-video.md"
+        initialRaw={'<video src="assets/clip.mp4" title="Demo" controls></video>\n'}
+        onContentChange={videoOnChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    const videoCaption = (await screen.findByLabelText(
+      "Video caption",
+    )) as HTMLInputElement;
+    expect(editorInstance).not.toBeNull();
+
+    await act(async () => {
+      videoCaption.focus();
+      fireEvent.keyDown(videoCaption, { key: "Enter", keyCode: 229 });
+      fireEvent.keyDown(videoCaption, { key: "Enter", isComposing: true });
+    });
+    expect((editorInstance!.getJSON().content ?? []).map((n) => n.type)).toEqual([
+      "video",
+    ]);
+    expect(videoOnChange).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.keyDown(videoCaption, { key: "Enter" });
+    });
+    expect((editorInstance!.getJSON().content ?? []).map((n) => n.type)).toEqual([
+      "video",
+      "paragraph",
+    ]);
+    expect(editorInstance!.state.selection).toBeInstanceOf(TextSelection);
+    expect(editorInstance!.state.selection.$from.index(0)).toBe(1);
+    expect(document.activeElement).toBe(editorInstance!.view.dom);
+  });
+
+  it("test_trailing_click_zone_appends_after_image_without_auto_dirtying_or_duplicating", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/trailing-click.md"
+        initialRaw={"![Bottom Image](assets/bottom.png)\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // Opening a note ending with an image must NEVER auto-dirty or auto-append a paragraph
+    expect(onContentChange).not.toHaveBeenCalled();
+    expect((editorInstance!.getJSON().content ?? []).map((n) => n.type)).toEqual([
+      "image",
+    ]);
+
+    // Clicking the dedicated trailing click zone appends a new empty paragraph and focuses it
+    const trailingZone = screen.getByTestId("editor-trailing-click-zone");
+    await act(async () => {
+      fireEvent.mouseDown(trailingZone, { button: 0 });
+      fireEvent.click(trailingZone);
+    });
+
+    expect((editorInstance!.getJSON().content ?? []).map((n) => n.type)).toEqual([
+      "image",
+      "paragraph",
+    ]);
+    expect(editorInstance!.state.selection).toBeInstanceOf(TextSelection);
+    expect(editorInstance!.state.selection.$from.index(0)).toBe(1);
+    expect(document.activeElement).toBe(editorInstance!.view.dom);
+    expect(onContentChange).toHaveBeenCalledTimes(1);
+
+    // Clicking again when the note ALREADY ends with an empty paragraph must NOT duplicate or emit onContentChange
+    onContentChange.mockClear();
+    await act(async () => {
+      editorInstance!.commands.setNodeSelection(0);
+      fireEvent.mouseDown(trailingZone, { button: 0 });
+      fireEvent.click(trailingZone);
+    });
+
+    expect((editorInstance!.getJSON().content ?? []).map((n) => n.type)).toEqual([
+      "image",
+      "paragraph",
+    ]);
+    expect(editorInstance!.state.selection).toBeInstanceOf(TextSelection);
+    expect(editorInstance!.state.selection.$from.index(0)).toBe(1);
+    expect(onContentChange).not.toHaveBeenCalled();
+
+    // Clicking empty dead space inside .mynotion-prose below a trailing non-empty block also creates a new line
+    await act(async () => {
+      editorInstance!.commands.insertContent("Last line");
+    });
+    onContentChange.mockClear();
+
+    const proseEl = container.querySelector(".mynotion-prose") as HTMLElement;
+    const lastBlockEl = editorInstance!.view.dom.lastElementChild as HTMLElement;
+    vi.spyOn(lastBlockEl, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 120, 640, 28),
+    );
+
+    await act(async () => {
+      fireEvent.mouseDown(proseEl, { button: 0, clientY: 220 });
+    });
+
+    expect((editorInstance!.getJSON().content ?? []).map((n) => n.type)).toEqual([
+      "image",
+      "paragraph",
+      "paragraph",
+    ]);
+    expect(editorInstance!.state.selection).toBeInstanceOf(TextSelection);
+    expect(editorInstance!.state.selection.$from.index(0)).toBe(2);
+    expect(onContentChange).toHaveBeenCalledTimes(1);
   });
 });
