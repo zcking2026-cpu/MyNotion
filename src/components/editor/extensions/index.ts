@@ -7,7 +7,8 @@ import TaskList from "@tiptap/extension-task-list";
 import { TextStyle } from "@tiptap/extension-text-style";
 import Typography from "@tiptap/extension-typography";
 import StarterKit from "@tiptap/starter-kit";
-import { mergeAttributes, type AnyExtension } from "@tiptap/core";
+import { Extension, mergeAttributes, type AnyExtension, type Editor } from "@tiptap/core";
+import { NodeSelection, TextSelection } from "@tiptap/pm/state";
 import type { ReactNode } from "react";
 import type { TableTextAlign } from "../../../lib/markdown/types";
 import type { NoteSummary, TocHeading } from "../types";
@@ -22,6 +23,7 @@ import { MathBlockNode, MathInlineNode } from "./MathNodes";
 import { MermaidNode } from "./MermaidNode";
 import { RawBlockNode } from "./RawBlockNode";
 import { ToggleNode } from "./ToggleNode";
+import { VideoNode } from "./VideoNode";
 import { WikilinkNode, type WikilinkSuggestionState } from "./WikilinkNode";
 
 function normalizeTextAlign(value: unknown): TableTextAlign {
@@ -75,6 +77,78 @@ const TableCellEnhanced = TableCell.extend({
   },
 });
 
+function swapTopLevelBlock(editor: Editor, direction: -1 | 1): boolean {
+  if (!editor.isEditable || editor.isDestroyed) {
+    return false;
+  }
+  const { state, view } = editor;
+  const { doc, selection } = state;
+  if (doc.childCount < 2) {
+    return false;
+  }
+
+  let blockIndex = -1;
+  let blockPos = 0;
+
+  if (selection instanceof NodeSelection && selection.$from.depth === 0) {
+    blockPos = selection.from;
+    blockIndex = doc.resolve(blockPos).index(0);
+  } else if (selection.$from.depth >= 1) {
+    blockIndex = selection.$from.index(0);
+    blockPos = selection.$from.before(1);
+  } else {
+    return false;
+  }
+
+  const targetIndex = blockIndex + direction;
+  if (targetIndex < 0 || targetIndex >= doc.childCount) {
+    return false;
+  }
+
+  const currentNode = doc.child(blockIndex);
+  const siblingNode = doc.child(targetIndex);
+  const relFrom = Math.max(0, Math.min(currentNode.nodeSize, selection.from - blockPos));
+  const relTo = Math.max(0, Math.min(currentNode.nodeSize, selection.to - blockPos));
+
+  const tr = state.tr;
+  let newBlockPos: number;
+
+  if (direction === -1) {
+    const siblingPos = blockPos - siblingNode.nodeSize;
+    tr.replaceWith(siblingPos, blockPos + currentNode.nodeSize, [
+      currentNode,
+      siblingNode,
+    ]);
+    newBlockPos = siblingPos;
+  } else {
+    const siblingEnd = blockPos + currentNode.nodeSize + siblingNode.nodeSize;
+    tr.replaceWith(blockPos, siblingEnd, [siblingNode, currentNode]);
+    newBlockPos = blockPos + siblingNode.nodeSize;
+  }
+
+  if (selection instanceof NodeSelection) {
+    tr.setSelection(NodeSelection.create(tr.doc, newBlockPos));
+  } else {
+    tr.setSelection(
+      TextSelection.create(tr.doc, newBlockPos + relFrom, newBlockPos + relTo),
+    );
+  }
+  tr.scrollIntoView();
+  view.dispatch(tr);
+  return true;
+}
+
+const BlockMoveShortcuts = Extension.create({
+  name: "blockMoveShortcuts",
+
+  addKeyboardShortcuts() {
+    return {
+      "Alt-ArrowUp": () => swapTopLevelBlock(this.editor, -1),
+      "Alt-ArrowDown": () => swapTopLevelBlock(this.editor, 1),
+    };
+  },
+});
+
 export interface CreateNotionExtensionsOptions {
   getNotePath: () => string;
   getVaultPath?: () => string | null;
@@ -115,6 +189,11 @@ export function createNotionExtensions(
       getNotePath: opts.getNotePath,
       getVaultPath: opts.getVaultPath ?? (() => null),
     }),
+    VideoNode.configure({
+      getNotePath: opts.getNotePath,
+      getVaultPath: opts.getVaultPath ?? (() => null),
+    }),
+    BlockMoveShortcuts,
     Placeholder.configure({
       placeholder: ({ node }) => {
         if (node.type.name === "heading") {
@@ -161,6 +240,7 @@ export function createNotionExtensions(
 }
 
 export {
+  BlockMoveShortcuts,
   BookmarkNode,
   CalloutNode,
   CodeBlockEnhanced,
@@ -175,5 +255,6 @@ export {
   MermaidNode,
   RawBlockNode,
   ToggleNode,
+  VideoNode,
   WikilinkNode,
 };

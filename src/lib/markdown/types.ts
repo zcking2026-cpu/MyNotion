@@ -15,6 +15,7 @@ export const NODE_TYPES = {
   tableHeader: "tableHeader",
   tableCell: "tableCell",
   image: "image",
+  video: "video",
   hardBreak: "hardBreak",
   text: "text",
   callout: "callout",
@@ -71,6 +72,7 @@ export type CustomNotionNodeType =
   | "bookmark"
   | "wikilink"
   | "databaseEmbed"
+  | "video"
   | "rawBlock";
 
 export type NotionNodeType = StandardNodeType | CustomNotionNodeType;
@@ -240,6 +242,15 @@ export interface ImageNode extends JSONContent {
     alt: string | null;
     title: string | null;
     width: number | null;
+  };
+}
+
+export interface VideoNode extends JSONContent {
+  type: "video";
+  attrs: {
+    src: string;
+    width: number | null;
+    title: string | null;
   };
 }
 

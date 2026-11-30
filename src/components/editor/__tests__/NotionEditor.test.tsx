@@ -1,6 +1,5 @@
 import {
   act,
-  createEvent,
   fireEvent,
   render,
   screen,
@@ -118,9 +117,9 @@ describe("NotionEditor", () => {
       editorInstance!.chain().focus().insertContent("/call").run();
     });
 
-    const calloutOption = await screen.findByRole("button", { name: /Callout/i });
+    const calloutOption = await screen.findByRole("option", { name: /Callout/i });
     expect(calloutOption).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Mermaid Diagram/i })).toBeNull();
+    expect(screen.queryByRole("option", { name: /Mermaid Diagram/i })).toBeNull();
 
     await act(async () => {
       fireEvent.click(calloutOption);
@@ -377,7 +376,7 @@ describe("NotionEditor", () => {
     expect(onContentChange).not.toHaveBeenCalled();
   });
 
-  it("test_table_alignment_and_slash_ask_ai_trigger", async () => {
+  it("test_table_alignment_and_ctrl_j_ask_ai_trigger", async () => {
     const onContentChange = vi.fn();
     const onTriggerInlineAi = vi.fn();
     let editorInstance: Editor | null = null;
@@ -413,13 +412,12 @@ describe("NotionEditor", () => {
       editorInstance!
         .chain()
         .focus(endPos)
-        .insertContent({ type: "paragraph", content: [{ type: "text", text: "/ai" }] })
+        .insertContent({ type: "paragraph" })
         .run();
     });
 
-    const aiOption = await screen.findByRole("button", { name: /Ask AI/i });
     await act(async () => {
-      fireEvent.click(aiOption);
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "j", ctrlKey: true });
     });
 
     expect(onTriggerInlineAi).toHaveBeenCalledTimes(1);
@@ -599,6 +597,17 @@ describe("NotionEditor", () => {
     const firstEl = firstPara.closest("p")!;
     const secondEl = screen.getByText("Second block").closest("p")!;
 
+    vi.spyOn(firstEl, "getBoundingClientRect").mockReturnValue({
+      top: 40,
+      bottom: 80,
+      left: 0,
+      right: 300,
+      width: 300,
+      height: 40,
+      x: 0,
+      y: 40,
+      toJSON: () => ({}),
+    });
     vi.spyOn(secondEl, "getBoundingClientRect").mockReturnValue({
       top: 100,
       bottom: 140,
@@ -618,37 +627,13 @@ describe("NotionEditor", () => {
     const dragHandle = await screen.findByRole("button", {
       name: /Block actions and drag handle/i,
     });
-
-    const dtStore = new Map<string, string>();
-    const dataTransfer = {
-      effectAllowed: "none",
-      dropEffect: "none",
-      setData: vi.fn((type: string, val: string) => {
-        dtStore.set(type, val);
-      }),
-      getData: vi.fn((type: string) => dtStore.get(type) ?? ""),
-      types: [] as string[],
-    };
-
-    const proseMirrorEl = editorInstance!.view.dom;
-    const proseMirrorBubbleDropSpy = vi.fn();
-    proseMirrorEl.addEventListener("drop", proseMirrorBubbleDropSpy);
-
-    const dragOverEv = createEvent.dragOver(secondEl, { dataTransfer });
-    Object.defineProperty(dragOverEv, "clientY", { value: 135 });
-    const dropEv = createEvent.drop(secondEl, { dataTransfer });
-    Object.defineProperty(dropEv, "clientY", { value: 135 });
+    expect(dragHandle.getAttribute("draggable")).toBeNull();
 
     await act(async () => {
-      fireEvent.dragStart(dragHandle, { dataTransfer });
-      fireEvent(secondEl, dragOverEv);
-      fireEvent(secondEl, dropEv);
-      fireEvent.dragEnd(dragHandle);
+      fireEvent.pointerDown(dragHandle, { button: 0, clientX: 20, clientY: 50 });
+      fireEvent.pointerMove(window, { clientX: 20, clientY: 135 });
+      fireEvent.pointerUp(window, { clientX: 20, clientY: 135 });
     });
-
-    expect(proseMirrorBubbleDropSpy).not.toHaveBeenCalled();
-    expect(dtStore.has("text/plain")).toBe(false);
-    expect(dtStore.has("application/x-mynotion-block")).toBe(true);
 
     const json = editorInstance!.getJSON() as JSONContent;
     const texts = (json.content ?? []).map((n) =>
@@ -826,7 +811,7 @@ describe("NotionEditor", () => {
       editorInstance!.chain().focus().insertContent("/image").run();
     });
 
-    const imgItem = await screen.findByRole("button", { name: /^Image/i });
+    const imgItem = await screen.findByRole("option", { name: /^Image/i });
     await act(async () => {
       fireEvent.click(imgItem);
     });
@@ -1272,7 +1257,7 @@ describe("NotionEditor", () => {
     await act(async () => {
       editorInstance!.chain().focus("end").insertContent("/image").run();
     });
-    const imgItem = await screen.findByRole("button", { name: /^Image/i });
+    const imgItem = await screen.findByRole("option", { name: /^Image/i });
     await act(async () => {
       fireEvent.click(imgItem);
     });
@@ -1600,6 +1585,457 @@ describe("NotionEditor", () => {
       } else {
         document.documentElement.setAttribute("data-theme", prevTheme);
       }
+    }
+  });
+
+  it("test_editor_aligns_flush_with_title_and_frontmatter_only_update_preserves_doc", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+    const initialRaw = [
+      "---",
+      'title: "Original Title"',
+      "---",
+      "",
+      "Body paragraph stays intact.",
+      "",
+    ].join("\n");
+
+    const { container, rerender } = render(
+      <NotionEditor
+        notePath="notes/align.md"
+        initialRaw={initialRaw}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const prose = container.querySelector(".mynotion-prose");
+    expect(prose).not.toBeNull();
+    expect(prose?.className ?? "").not.toContain("pl-12");
+
+    await act(async () => {
+      editorInstance!.chain().focus().setTextSelection({ from: 2, to: 6 }).run();
+    });
+    const docBefore = editorInstance!.state.doc;
+
+    const updatedFmRaw = [
+      "---",
+      'title: "Updated Title"',
+      "---",
+      "",
+      "Body paragraph stays intact.",
+      "",
+    ].join("\n");
+
+    rerender(
+      <NotionEditor
+        notePath="notes/align.md"
+        initialRaw={updatedFmRaw}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    expect(editorInstance!.state.doc).toBe(docBefore);
+    expect(editorInstance!.state.selection.from).toBe(2);
+    expect(editorInstance!.state.selection.to).toBe(6);
+    expect(onContentChange).not.toHaveBeenCalled();
+
+    await act(async () => {
+      editorInstance!.chain().focus("end").insertContent(" More").run();
+    });
+    const emitted = onContentChange.mock.calls.at(-1)?.[0] as string;
+    expect(emitted).toContain('title: "Updated Title"');
+    expect(emitted).toContain("Body paragraph stays intact. More");
+  });
+
+  it("test_slash_menu_excludes_ask_ai_includes_video_scrolls_selection_and_ctrl_j_triggers_ai", async () => {
+    const onTriggerInlineAi = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    render(
+      <NotionEditor
+        notePath="notes/slash-ctrl-j.md"
+        initialRaw={"Hello world\n"}
+        onContentChange={vi.fn()}
+        onTriggerInlineAi={onTriggerInlineAi}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    await act(async () => {
+      editorInstance!
+        .chain()
+        .focus("end")
+        .insertContent({ type: "paragraph", content: [{ type: "text", text: "/" }] })
+        .run();
+    });
+
+    const listbox = await screen.findByRole("listbox", { name: "Slash command menu" });
+    expect(listbox).toBeTruthy();
+    expect(screen.queryByText("Ask AI")).toBeNull();
+    expect(screen.getByRole("option", { name: /Video/i })).toBeTruthy();
+
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    try {
+      await act(async () => {
+        fireEvent.keyDown(editorInstance!.view.dom, { key: "ArrowDown" });
+      });
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+
+    await act(async () => {
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "Escape" });
+    });
+
+    // Collapsed cursor Ctrl+J triggers slash mode Inline AI
+    await act(async () => {
+      editorInstance!.chain().focus(1).run();
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "j", ctrlKey: true });
+    });
+    expect(onTriggerInlineAi).toHaveBeenCalledWith({
+      selectionText: "",
+      range: { from: 1, to: 1 },
+      mode: "slash",
+    });
+
+    // Non-empty selection Ctrl+J triggers selection mode Inline AI
+    await act(async () => {
+      editorInstance!.chain().focus().setTextSelection({ from: 1, to: 6 }).run();
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "j", ctrlKey: true });
+    });
+    expect(onTriggerInlineAi).toHaveBeenLastCalledWith({
+      selectionText: "Hello",
+      range: { from: 1, to: 6 },
+      mode: "selection",
+    });
+  });
+
+  it("test_pointer_drag_handle_moves_block_with_indicator_and_short_click_opens_menu", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    render(
+      <NotionEditor
+        notePath="notes/pointer-dnd.md"
+        initialRaw={"First block\n\nSecond block\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    const firstEl = (await screen.findByText("First block")).closest("p")!;
+    const secondEl = screen.getByText("Second block").closest("p")!;
+
+    vi.spyOn(firstEl, "getBoundingClientRect").mockReturnValue({
+      top: 20,
+      bottom: 60,
+      left: 56,
+      right: 600,
+      width: 544,
+      height: 40,
+      x: 56,
+      y: 20,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(secondEl, "getBoundingClientRect").mockReturnValue({
+      top: 72,
+      bottom: 112,
+      left: 56,
+      right: 600,
+      width: 544,
+      height: 40,
+      x: 56,
+      y: 72,
+      toJSON: () => ({}),
+    });
+
+    await act(async () => {
+      fireEvent.mouseMove(firstEl);
+    });
+
+    const dragHandle = await screen.findByRole("button", {
+      name: /Block actions and drag handle/i,
+    });
+
+    // Short click (< 4px) opens Block actions menu without reordering
+    await act(async () => {
+      fireEvent.pointerDown(dragHandle, { button: 0, clientX: 20, clientY: 30 });
+      fireEvent.pointerUp(window, { clientX: 21, clientY: 31 });
+    });
+    expect(await screen.findByRole("menu", { name: "Block actions menu" })).toBeTruthy();
+
+    // Close menu via outside mousedown
+    await act(async () => {
+      fireEvent.mouseDown(document.body);
+    });
+    expect(screen.queryByRole("menu", { name: "Block actions menu" })).toBeNull();
+
+    // Drag >= 4px past second block shows drop indicator; Escape cancels cleanly
+    await act(async () => {
+      fireEvent.pointerDown(dragHandle, { button: 0, clientX: 20, clientY: 30 });
+      fireEvent.pointerMove(window, { clientX: 20, clientY: 105 });
+    });
+    expect(screen.getByTestId("block-drop-indicator")).toBeTruthy();
+    expect(firstEl.classList.contains("mynotion-block-dragging")).toBe(true);
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(screen.queryByTestId("block-drop-indicator")).toBeNull();
+    expect(firstEl.classList.contains("mynotion-block-dragging")).toBe(false);
+    expect(onContentChange).not.toHaveBeenCalled();
+
+    // Second drag + pointerUp reorders blocks in a single undo step
+    await act(async () => {
+      fireEvent.pointerDown(dragHandle, { button: 0, clientX: 20, clientY: 30 });
+      fireEvent.pointerMove(window, { clientX: 20, clientY: 105 });
+      fireEvent.pointerUp(window, { clientX: 20, clientY: 105 });
+    });
+
+    const textsAfterDrop = ((editorInstance!.getJSON() as JSONContent).content ?? []).map((n) =>
+      (n.content ?? []).map((c) => c.text ?? "").join(""),
+    );
+    expect(textsAfterDrop).toEqual(["Second block", "First block"]);
+
+    await act(async () => {
+      editorInstance!.commands.undo();
+    });
+    const textsAfterUndo = ((editorInstance!.getJSON() as JSONContent).content ?? []).map((n) =>
+      (n.content ?? []).map((c) => c.text ?? "").join(""),
+    );
+    expect(textsAfterUndo).toEqual(["First block", "Second block"]);
+  });
+
+  it("test_alt_arrow_moves_block_and_video_node_renders_safely", async () => {
+    let editorInstance: Editor | null = null;
+    const initialRaw = [
+      "Alpha block",
+      "",
+      "Beta block",
+      "",
+      '<video src="assets/demo.mp4" controls></video>',
+      "",
+      '<video src="javascript:alert(1)" controls></video>',
+      "",
+    ].join("\n");
+
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/video-move.md"
+        initialRaw={initialRaw}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const videos = container.querySelectorAll("video");
+    expect(videos).toHaveLength(1);
+    expect(videos[0].getAttribute("src")).toBe("notes/assets/demo.mp4");
+    expect(screen.getByText("Blocked unsafe video source")).toBeTruthy();
+
+    // Place caret inside first paragraph ("Alpha block") after "Al"
+    await act(async () => {
+      editorInstance!.chain().focus(3).run();
+      fireEvent.keyDown(editorInstance!.view.dom, {
+        key: "ArrowDown",
+        altKey: true,
+      });
+    });
+
+    const textsAfterDown = ((editorInstance!.getJSON() as JSONContent).content ?? [])
+      .slice(0, 2)
+      .map((n) => (n.content ?? []).map((c) => c.text ?? "").join(""));
+    expect(textsAfterDown).toEqual(["Beta block", "Alpha block"]);
+
+    // Caret remains inside moved "Alpha block" so Alt+ArrowUp swaps it right back
+    await act(async () => {
+      fireEvent.keyDown(editorInstance!.view.dom, {
+        key: "ArrowUp",
+        altKey: true,
+      });
+    });
+
+    const textsAfterUp = ((editorInstance!.getJSON() as JSONContent).content ?? [])
+      .slice(0, 2)
+      .map((n) => (n.content ?? []).map((c) => c.text ?? "").join(""));
+    expect(textsAfterUp).toEqual(["Alpha block", "Beta block"]);
+  });
+
+  it("test_insert_video_modal_validates_urls_and_imports_local_videos", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/media.md"
+        initialRaw=""
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // Open /video modal and reject unsafe schemes
+    await act(async () => {
+      editorInstance!.chain().focus().insertContent("/video").run();
+    });
+    const videoOption = await screen.findByRole("option", { name: /^Video/i });
+    await act(async () => {
+      fireEvent.click(videoOption);
+    });
+
+    const urlInput = await screen.findByLabelText("Video URL or relative path");
+    for (const badUrl of [
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "data:video/mp4;base64,AAAA",
+    ]) {
+      await act(async () => {
+        fireEvent.change(urlInput, { target: { value: badUrl } });
+        fireEvent.submit(urlInput.closest("form")!);
+      });
+      expect(screen.getByRole("alert").textContent).toContain("Only https://");
+    }
+
+    // Disallowed upload file extension in fallback mode
+    const badFile = new File(["MZ"], "payload.exe", {
+      type: "application/x-msdownload",
+    });
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [badFile] } });
+    });
+    expect(screen.getByRole("alert").textContent).toContain("Unsupported video type");
+
+    // Valid relative video URL inserts <video> and serializes cleanly
+    await act(async () => {
+      fireEvent.change(urlInput, { target: { value: "../assets/demo.mp4" } });
+      fireEvent.submit(urlInput.closest("form")!);
+    });
+    const serialized = onContentChange.mock.calls.at(-1)?.[0] as string;
+    expect(serialized).toContain('<video src="../assets/demo.mp4" controls></video>');
+
+    // In Tauri runtime, Choose Local Video... calls pickMediaFile + importVaultAssetFromPath
+    const originalInternals = (window as unknown as Record<string, unknown>)
+      .__TAURI_INTERNALS__;
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const pickSpy = vi
+      .spyOn(tauriApi, "pickMediaFile")
+      .mockResolvedValue("C:\\Videos\\capture.mp4");
+    const importSpy = vi
+      .spyOn(tauriApi, "importVaultAssetFromPath")
+      .mockResolvedValue({
+        asset_rel_path: "assets/capture-123.mp4",
+        markdown_rel_path: "../assets/capture-123.mp4",
+      });
+
+    try {
+      await act(async () => {
+        editorInstance!
+          .chain()
+          .focus("end")
+          .insertContent({ type: "paragraph", content: [{ type: "text", text: "/video" }] })
+          .run();
+      });
+      const videoOpt2 = await screen.findByRole("option", { name: /^Video/i });
+      await act(async () => {
+        fireEvent.click(videoOpt2);
+      });
+      await act(async () => {
+        fireEvent.click(
+          await screen.findByRole("button", { name: /Choose Local Video/i }),
+        );
+      });
+      expect(pickSpy).toHaveBeenCalledWith("video");
+      expect(importSpy).toHaveBeenCalledWith(
+        "notes/media.md",
+        "C:\\Videos\\capture.mp4",
+      );
+      const latestRaw = onContentChange.mock.calls.at(-1)?.[0] as string;
+      expect(latestRaw).toContain(
+        '<video src="../assets/capture-123.mp4" controls></video>',
+      );
+    } finally {
+      if (originalInternals === undefined) {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      } else {
+        (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ =
+          originalInternals;
+      }
+    }
+  });
+
+  it("test_wikilink_suggest_scrolls_selected_option_on_arrow_navigation", async () => {
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="home.md"
+        initialRaw=""
+        notesCatalog={[
+          { relPath: "a.md", title: "Alpha Page" },
+          { relPath: "b.md", title: "Beta Page" },
+          { relPath: "c.md", title: "Gamma Page" },
+        ]}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    await act(async () => {
+      editorInstance!.chain().focus().insertContent("[[").run();
+    });
+    expect(
+      await screen.findByRole("listbox", { name: "Wikilink suggestions" }),
+    ).toBeTruthy();
+
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    try {
+      await act(async () => {
+        fireEvent.keyDown(editorInstance!.view.dom, { key: "ArrowDown" });
+      });
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
   });
 });

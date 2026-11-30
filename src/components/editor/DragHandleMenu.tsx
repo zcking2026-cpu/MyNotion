@@ -1,6 +1,5 @@
 import type { Editor } from "@tiptap/core";
 import type { Node as PMNode, Schema } from "@tiptap/pm/model";
-import { NodeSelection } from "@tiptap/pm/state";
 import {
   Copy,
   GripVertical,
@@ -25,8 +24,34 @@ export interface DragHandleMenuProps {
 interface HoveredBlock {
   pos: number;
   node: PMNode;
+  element: HTMLElement;
   top: number;
   left: number;
+}
+
+interface DropSlot {
+  targetPos: number;
+  placement: "before" | "after";
+  lineTop: number;
+  lineLeft: number;
+  lineWidth: number;
+}
+
+interface ActiveDragVisual extends DropSlot {
+  pointerX: number;
+  pointerY: number;
+  label: string;
+}
+
+interface DragSession {
+  sourcePos: number;
+  sourceNode: PMNode;
+  sourceElement: HTMLElement;
+  startX: number;
+  startY: number;
+  moved: boolean;
+  label: string;
+  dropSlot: DropSlot | null;
 }
 
 type TurnIntoTarget =
@@ -58,6 +83,7 @@ const TURN_INTO_OPTIONS: { id: TurnIntoTarget; label: string }[] = [
 
 const NON_CONVERTIBLE_BLOCK_TYPES = new Set([
   "image",
+  "video",
   "mermaidBlock",
   "mathBlock",
   "bookmark",
@@ -145,6 +171,70 @@ function resolveTopLevelBlockFromTarget(
   }
 }
 
+function formatDragLabel(node: PMNode): string {
+  const text = node.textContent.trim();
+  if (text.length > 0) {
+    return text.length > 28 ? `${text.slice(0, 28)}...` : text;
+  }
+  return node.type.name;
+}
+
+function computeDropSlot(
+  editor: Editor,
+  container: HTMLElement,
+  clientY: number,
+): DropSlot | null {
+  const containerRect = container.getBoundingClientRect();
+  const blocks: { pos: number; node: PMNode; rect: DOMRect }[] = [];
+  let childIdx = 0;
+
+  editor.state.doc.forEach((node, offset) => {
+    const candidate =
+      editor.view.nodeDOM(offset) ?? editor.view.dom.children.item(childIdx);
+    childIdx += 1;
+    if (!(candidate instanceof HTMLElement)) {
+      return;
+    }
+    if (
+      candidate.classList.contains("mynotion-folded-hidden") ||
+      candidate.getAttribute("data-folded-hidden") === "true"
+    ) {
+      return;
+    }
+    blocks.push({
+      pos: offset,
+      node,
+      rect: candidate.getBoundingClientRect(),
+    });
+  });
+
+  if (blocks.length === 0) {
+    return null;
+  }
+
+  for (const blk of blocks) {
+    const mid = blk.rect.top + blk.rect.height / 2;
+    if (clientY < mid) {
+      return {
+        targetPos: blk.pos,
+        placement: "before",
+        lineTop: blk.rect.top - containerRect.top,
+        lineLeft: blk.rect.left - containerRect.left,
+        lineWidth: blk.rect.width,
+      };
+    }
+  }
+
+  const last = blocks[blocks.length - 1];
+  return {
+    targetPos: last.pos + last.node.nodeSize,
+    placement: "after",
+    lineTop: last.rect.bottom - containerRect.top,
+    lineLeft: last.rect.left - containerRect.left,
+    lineWidth: last.rect.width,
+  };
+}
+
 export function DragHandleMenu({
   editor,
   notePath,
@@ -154,20 +244,48 @@ export function DragHandleMenu({
   const [hovered, setHovered] = useState<HoveredBlock | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [showTurnInto, setShowTurnInto] = useState(false);
-  const draggedPosRef = useRef<number | null>(null);
+  const [dragVisual, setDragVisual] = useState<ActiveDragVisual | null>(null);
+  const dragSessionRef = useRef<DragSession | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const suppressNextClickRef = useRef(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
-  // Clear transient hover & menu state on note switches.
+  const cancelDragSession = useCallback(() => {
+    dragCleanupRef.current?.();
+    dragCleanupRef.current = null;
+    if (dragSessionRef.current) {
+      dragSessionRef.current.sourceElement.classList.remove(
+        "mynotion-block-dragging",
+      );
+      dragSessionRef.current = null;
+    }
+    setDragVisual(null);
+  }, []);
+
+  // Clear transient hover, drag, & menu state on note switches.
   useEffect(() => {
+    cancelDragSession();
     setHovered(null);
     setMenuOpen(false);
     setShowTurnInto(false);
-    draggedPosRef.current = null;
-  }, [notePath]);
+    suppressNextClickRef.current = false;
+  }, [cancelDragSession, notePath]);
+
+  useEffect(() => {
+    return () => {
+      cancelDragSession();
+    };
+  }, [cancelDragSession]);
 
   const updateHoveredFromMouse = useCallback(
     (event: MouseEvent) => {
-      if (!editor || editor.isDestroyed || !editor.isEditable || menuOpen) {
+      if (
+        !editor ||
+        editor.isDestroyed ||
+        !editor.isEditable ||
+        menuOpen ||
+        dragSessionRef.current
+      ) {
         return;
       }
       const container = containerRef.current;
@@ -184,11 +302,27 @@ export function DragHandleMenu({
       }
       const containerRect = container.getBoundingClientRect();
       const blockRect = found.element.getBoundingClientRect();
+      const minLeft = window.innerWidth < 640 ? -30 : -52;
+      const left = Math.max(minLeft, blockRect.left - containerRect.left - 44);
+      const computed = window.getComputedStyle(found.element);
+      const parsedLineHeight = Number.parseFloat(computed.lineHeight);
+      const parsedFontSize = Number.parseFloat(computed.fontSize);
+      const lineHeight = Number.isFinite(parsedLineHeight)
+        ? parsedLineHeight
+        : Number.isFinite(parsedFontSize)
+          ? parsedFontSize * 1.5
+          : 24;
+      const rawOffset = (lineHeight - 24) / 2;
+      const firstLineOffset =
+        blockRect.height > lineHeight * 1.6
+          ? Math.min(6, Math.max(2, rawOffset))
+          : Math.max(0, Math.min(10, rawOffset));
       setHovered({
         pos: found.pos,
         node: found.node,
-        top: blockRect.top - containerRect.top,
-        left: Math.max(0, blockRect.left - containerRect.left - 44),
+        element: found.element,
+        top: blockRect.top - containerRect.top + firstLineOffset,
+        left,
       });
     },
     [editor, containerRef, menuOpen],
@@ -200,61 +334,6 @@ export function DragHandleMenu({
       return;
     }
 
-    const handleDragOverCapture = (e: DragEvent) => {
-      if (draggedPosRef.current === null) {
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = "move";
-      }
-    };
-
-    const handleDropCapture = (e: DragEvent) => {
-      const sourcePos = draggedPosRef.current;
-      if (sourcePos === null) {
-        return;
-      }
-      draggedPosRef.current = null;
-      e.preventDefault();
-      e.stopPropagation();
-
-      if (editor.isDestroyed) {
-        return;
-      }
-      const targetFound = resolveTopLevelBlockFromTarget(
-        editor,
-        e.target as HTMLElement | null,
-      );
-      if (!targetFound || targetFound.pos === sourcePos) {
-        return;
-      }
-      const sourceNode = editor.state.doc.nodeAt(sourcePos);
-      if (!sourceNode) {
-        return;
-      }
-
-      const targetRect = targetFound.element.getBoundingClientRect();
-      const hasCoords =
-        typeof e.clientY === "number" &&
-        Number.isFinite(e.clientY) &&
-        targetRect.height > 0;
-      const insertAfter = hasCoords
-        ? e.clientY > targetRect.top + targetRect.height / 2
-        : sourcePos < targetFound.pos;
-      const rawInsertPos = insertAfter
-        ? targetFound.pos + targetFound.node.nodeSize
-        : targetFound.pos;
-
-      const tr = editor.state.tr;
-      tr.delete(sourcePos, sourcePos + sourceNode.nodeSize);
-      const mappedPos = tr.mapping.map(rawInsertPos);
-      tr.insert(mappedPos, sourceNode);
-      editor.view.dispatch(tr);
-      setHovered(null);
-    };
-
     const handleOutsideClick = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as globalThis.Node)) {
         setMenuOpen(false);
@@ -263,23 +342,17 @@ export function DragHandleMenu({
     };
 
     const handleMouseLeave = () => {
-      if (!menuOpen) {
+      if (!menuOpen && !dragSessionRef.current) {
         setHovered(null);
       }
     };
 
     container.addEventListener("mousemove", updateHoveredFromMouse);
     container.addEventListener("mouseleave", handleMouseLeave);
-    container.addEventListener("dragenter", handleDragOverCapture, { capture: true });
-    container.addEventListener("dragover", handleDragOverCapture, { capture: true });
-    container.addEventListener("drop", handleDropCapture, { capture: true });
     document.addEventListener("mousedown", handleOutsideClick);
     return () => {
       container.removeEventListener("mousemove", updateHoveredFromMouse);
       container.removeEventListener("mouseleave", handleMouseLeave);
-      container.removeEventListener("dragenter", handleDragOverCapture, { capture: true });
-      container.removeEventListener("dragover", handleDragOverCapture, { capture: true });
-      container.removeEventListener("drop", handleDropCapture, { capture: true });
       document.removeEventListener("mousedown", handleOutsideClick);
     };
   }, [containerRef, editor, updateHoveredFromMouse]);
@@ -507,79 +580,220 @@ export function DragHandleMenu({
 
   const allowTurnInto = canTurnIntoBlock(hovered.node);
 
+  const handleDragPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 || !editor || editor.isDestroyed || !editor.isEditable) {
+      return;
+    }
+    const container = containerRef.current;
+    if (!container) {
+      return;
+    }
+    e.preventDefault();
+    cancelDragSession();
+
+    const session: DragSession = {
+      sourcePos: hovered.pos,
+      sourceNode: hovered.node,
+      sourceElement: hovered.element,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+      label: formatDragLabel(hovered.node),
+      dropSlot: null,
+    };
+    dragSessionRef.current = session;
+
+    const handlePointerMove = (moveEvt: PointerEvent) => {
+      const current = dragSessionRef.current;
+      if (!current || editor.isDestroyed) {
+        return;
+      }
+      if (!current.moved) {
+        if (
+          Math.hypot(moveEvt.clientX - current.startX, moveEvt.clientY - current.startY) <
+          4
+        ) {
+          return;
+        }
+        current.moved = true;
+        setMenuOpen(false);
+        setShowTurnInto(false);
+        current.sourceElement.classList.add("mynotion-block-dragging");
+      }
+
+      const slot = computeDropSlot(editor, container, moveEvt.clientY);
+      current.dropSlot = slot;
+      if (slot) {
+        setDragVisual({
+          ...slot,
+          pointerX: moveEvt.clientX,
+          pointerY: moveEvt.clientY,
+          label: current.label,
+        });
+      }
+    };
+
+    const handlePointerUp = () => {
+      const current = dragSessionRef.current;
+      cancelDragSession();
+      suppressNextClickRef.current = true;
+      setTimeout(() => {
+        suppressNextClickRef.current = false;
+      }, 0);
+
+      if (!current) {
+        return;
+      }
+      if (!current.moved) {
+        setMenuOpen((prev) => !prev);
+        setShowTurnInto(false);
+        return;
+      }
+
+      const slot = current.dropSlot;
+      if (!slot || editor.isDestroyed) {
+        return;
+      }
+      const { sourcePos, sourceNode } = current;
+      if (
+        slot.targetPos === sourcePos ||
+        slot.targetPos === sourcePos + sourceNode.nodeSize
+      ) {
+        return;
+      }
+
+      const freshNode = editor.state.doc.nodeAt(sourcePos);
+      if (!freshNode) {
+        return;
+      }
+      const tr = editor.state.tr;
+      tr.delete(sourcePos, sourcePos + freshNode.nodeSize);
+      const mappedPos = tr.mapping.map(slot.targetPos);
+      tr.insert(mappedPos, freshNode);
+      editor.view.dispatch(tr);
+      setHovered(null);
+    };
+
+    const handleKeyDown = (keyEvt: KeyboardEvent) => {
+      if (keyEvt.key === "Escape" && dragSessionRef.current) {
+        keyEvt.preventDefault();
+        keyEvt.stopPropagation();
+        cancelDragSession();
+      }
+    };
+
+    const handlePointerCancel = () => {
+      cancelDragSession();
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerCancel);
+      window.removeEventListener("keydown", handleKeyDown, { capture: true });
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerCancel);
+    window.addEventListener("keydown", handleKeyDown, { capture: true });
+  };
+
   return (
-    <div
-      ref={menuRef}
-      style={{ top: Math.max(0, hovered.top), left: Math.max(0, hovered.left) }}
-      className="mynotion-drag-handle-gutter absolute z-30 flex items-center gap-0.5 select-none"
-    >
-      <button
-        type="button"
-        aria-label="Add block below"
-        title="Add block below"
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={handleAddBlock}
-        className="flex h-6 w-5 items-center justify-center rounded-md text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-      >
-        <Plus className="h-3.5 w-3.5" />
-      </button>
+    <>
+      {dragVisual && (
+        <>
+          <div
+            data-testid="block-drop-indicator"
+            aria-hidden="true"
+            style={{
+              top: dragVisual.lineTop - 1,
+              left: dragVisual.lineLeft,
+              width: dragVisual.lineWidth > 0 ? dragVisual.lineWidth : "100%",
+            }}
+            className="pointer-events-none absolute z-40 flex items-center"
+          >
+            <span className="-ml-1 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--mn-accent)]" />
+            <span className="h-[2px] w-full rounded-full bg-[var(--mn-accent)]" />
+          </div>
+          <div
+            aria-hidden="true"
+            style={{
+              position: "fixed",
+              left: dragVisual.pointerX + 12,
+              top: dragVisual.pointerY - 12,
+            }}
+            className="pointer-events-none z-50 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] px-2 py-0.5 text-[11px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] backdrop-blur-md"
+          >
+            {dragVisual.label}
+          </div>
+        </>
+      )}
 
-      <button
-        type="button"
-        draggable
-        aria-label="Block actions and drag handle"
-        title="Drag to move · Click for menu"
-        onDragStart={(e) => {
-          draggedPosRef.current = hovered.pos;
-          e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData(
-            "application/x-mynotion-block",
-            String(hovered.pos),
-          );
-          try {
-            const tr = editor.state.tr.setSelection(
-              NodeSelection.create(editor.state.doc, hovered.pos),
-            );
-            editor.view.dispatch(tr);
-          } catch {
-            // Non-selectable nodes still reorder cleanly via draggedPosRef.
-          }
+      <div
+        ref={menuRef}
+        style={{
+          top: Math.max(0, hovered.top),
+          left: hovered.left,
+          paddingRight: hovered.left < -38 ? 6 : 0,
         }}
-        onDragEnd={() => {
-          draggedPosRef.current = null;
-        }}
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={() => {
-          setMenuOpen((prev) => !prev);
-          setShowTurnInto(false);
-        }}
-        className="flex h-6 w-5 cursor-grab items-center justify-center rounded-md text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] active:cursor-grabbing"
+        className="mynotion-drag-handle-gutter absolute z-30 flex items-center gap-0.5 select-none"
       >
-        <GripVertical className="h-3.5 w-3.5" />
-      </button>
-
-      {menuOpen && (
-        <div
-          role="menu"
-          aria-label="Block actions menu"
-          className="absolute top-7 left-0 z-40 w-48 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+        <button
+          type="button"
+          aria-label="Add block below"
+          title="Add block below"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={handleAddBlock}
+          className="flex h-6 w-5 items-center justify-center rounded-md text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
         >
-          {allowTurnInto && (
-            <div className="relative">
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => setShowTurnInto((prev) => !prev)}
-                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <RefreshCw className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
-                  Turn into
-                </span>
-                <span className="text-[10px] text-[var(--mn-muted)]">▸</span>
-              </button>
-              {showTurnInto && (
-                <div className="absolute top-0 left-full ml-1.5 w-40 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+          <Plus className="h-3.5 w-3.5" />
+        </button>
+
+        <button
+          type="button"
+          aria-label="Block actions and drag handle"
+          title="Drag to move · Click for menu"
+          onPointerDown={handleDragPointerDown}
+          onClick={() => {
+            if (suppressNextClickRef.current) {
+              suppressNextClickRef.current = false;
+              return;
+            }
+            setMenuOpen((prev) => !prev);
+            setShowTurnInto(false);
+          }}
+          className="flex h-6 w-5 touch-none cursor-grab items-center justify-center rounded-md text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] active:cursor-grabbing"
+        >
+          <GripVertical className="h-3.5 w-3.5" />
+        </button>
+
+        {menuOpen && (
+          <div
+            role="menu"
+            aria-label="Block actions menu"
+            className="mn-animate-pop absolute top-7 left-0 z-40 w-48 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+          >
+            {allowTurnInto && (
+              <div className="relative">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => setShowTurnInto((prev) => !prev)}
+                  className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <RefreshCw className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+                    Turn into
+                  </span>
+                  <span className="text-[10px] text-[var(--mn-muted)]">▸</span>
+                </button>
+                {showTurnInto && (
+                  <div className="mn-animate-pop absolute top-0 left-full ml-1.5 w-40 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
                   {TURN_INTO_OPTIONS.map((opt) => (
                     <button
                       key={opt.id}
@@ -619,6 +833,7 @@ export function DragHandleMenu({
           <button
             type="button"
             role="menuitem"
+            title="Ask AI (Ctrl+J)"
             onClick={handleAskAi}
             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-[var(--mn-accent)] transition-colors hover:bg-[var(--mn-accent-soft)]"
           >
@@ -639,6 +854,7 @@ export function DragHandleMenu({
           </button>
         </div>
       )}
-    </div>
+      </div>
+    </>
   );
 }

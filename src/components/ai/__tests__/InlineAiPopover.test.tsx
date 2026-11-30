@@ -267,7 +267,7 @@ describe("InlineAiPopover & diff utils", () => {
     expect(editorInstance!.state.doc.textContent).toBe("Intro paragraph");
   });
 
-  it("wires /ai slash command inside WorkspaceLayout to InlineAiPopover end-to-end", async () => {
+  it("wires Ctrl+J shortcut inside WorkspaceLayout to InlineAiPopover end-to-end", async () => {
     vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
     vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
     vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
@@ -336,15 +336,11 @@ describe("InlineAiPopover & diff utils", () => {
 
     await act(async () => {
       const endPos = ed.state.doc.content.size;
-      ed.chain()
-        .focus(endPos)
-        .insertContent({ type: "paragraph", content: [{ type: "text", text: "/ai" }] })
-        .run();
+      ed.chain().focus(endPos).insertContent({ type: "paragraph" }).run();
     });
 
-    const askAiSlashItem = await screen.findByRole("button", { name: /Ask AI/i });
     await act(async () => {
-      fireEvent.click(askAiSlashItem);
+      fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
     });
 
     const dialog = await screen.findByRole("dialog", { name: "Inline AI assistant" });
@@ -629,13 +625,8 @@ describe("InlineAiPopover & diff utils", () => {
 
     await act(async () => {
       const endPos = ed.state.doc.content.size;
-      ed.chain()
-        .focus(endPos)
-        .insertContent({ type: "paragraph", content: [{ type: "text", text: "/ai" }] })
-        .run();
-    });
-    await act(async () => {
-      fireEvent.click(await screen.findByRole("button", { name: /Ask AI/i }));
+      ed.chain().focus(endPos).insertContent({ type: "paragraph" }).run();
+      fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
     });
     expect(
       await screen.findByRole("dialog", { name: "Inline AI assistant" }),

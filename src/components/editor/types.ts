@@ -41,7 +41,6 @@ export interface NotionEditorProps {
 }
 
 export type SlashMenuCategory =
-  | "AI"
   | "Basic"
   | "Media"
   | "Code & Math"
@@ -51,7 +50,6 @@ export type SlashMenuCategory =
 export interface SlashCommandContext {
   editor: Editor;
   range: Range;
-  onTriggerInlineAi?: (ctx: InlineAiTrigger) => void;
 }
 
 export interface SlashMenuItem {

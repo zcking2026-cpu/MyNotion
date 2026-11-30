@@ -1,17 +1,22 @@
-import type { Editor } from "@tiptap/core";
+import { Extension, type Editor } from "@tiptap/core";
 import { EditorState } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
 import "katex/dist/katex.min.css";
-import { FileText, Upload } from "lucide-react";
+import { FileText, Upload, Video as VideoIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  parseFrontmatter,
   parseMarkdownToTiptap,
   serializeTiptapToMarkdown,
 } from "../../lib/markdown";
 import {
   getFoldState,
+  importVaultAssetFromPath,
   isSafeAssetReference,
+  isTauriRuntime,
+  pickMediaFile,
   resolveSafeUploadImageExtension,
+  resolveSafeUploadVideoExtension,
   saveVaultAsset,
   setFoldState,
 } from "../../lib/tauri";
@@ -23,6 +28,7 @@ import {
   HEADING_FOLD_PLUGIN_KEY,
 } from "./extensions";
 import type { ImageEnhancedStorage } from "./extensions/ImageEnhanced";
+import type { VideoNodeStorage } from "./extensions/VideoNode";
 import type {
   WikilinkStorage,
   WikilinkSuggestionState,
@@ -60,6 +66,14 @@ function WikilinkSuggestPopover({
     left: 24,
     top: 80,
   });
+  const selectedBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!state?.active) {
+      return;
+    }
+    selectedBtnRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedIndex, state?.active, state?.items]);
 
   useEffect(() => {
     if (!state?.active || !state.clientRect) {
@@ -87,7 +101,7 @@ function WikilinkSuggestPopover({
       role="listbox"
       aria-label="Wikilink suggestions"
       style={{ position: "fixed", left: coords.left, top: coords.top }}
-      className="z-50 max-h-64 w-72 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+      className="mn-animate-pop z-50 max-h-64 w-72 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
     >
       {state.items.length === 0 ? (
         <div className="px-3 py-2 text-xs text-[var(--mn-muted)]">
@@ -97,6 +111,7 @@ function WikilinkSuggestPopover({
         state.items.map((item, idx) => (
           <button
             key={item.note.relPath}
+            ref={idx === selectedIndex ? selectedBtnRef : undefined}
             type="button"
             onMouseEnter={() => onSelectIndex(idx)}
             onMouseDown={(e) => e.preventDefault()}
@@ -178,6 +193,11 @@ export function NotionEditor({
   const [imageModalOpen, setImageModalOpen] = useState(false);
   const [imageUrlDraft, setImageUrlDraft] = useState("");
   const [imageUrlError, setImageUrlError] = useState<string | null>(null);
+  const [videoModalOpen, setVideoModalOpen] = useState(false);
+  const [videoUrlDraft, setVideoUrlDraft] = useState("");
+  const [videoUrlError, setVideoUrlError] = useState<string | null>(null);
+  const [videoImporting, setVideoImporting] = useState(false);
+  const videoFileInputRef = useRef<HTMLInputElement | null>(null);
   const [standaloneInlineAi, setStandaloneInlineAi] = useState<{
     trigger: InlineAiTrigger;
     anchorRect: { left: number; top: number; bottom: number } | null;
@@ -248,60 +268,95 @@ export function NotionEditor({
         }
         return false;
       },
-      onTriggerInlineAi: () => handleInlineAiTriggerRef.current,
       onRequestImageInsert: () => {
         setImageUrlError(null);
         setImageModalOpen(true);
       },
+      onRequestVideoInsert: () => {
+        setVideoUrlError(null);
+        setVideoImporting(false);
+        setVideoModalOpen(true);
+      },
     });
 
-    return createNotionExtensions({
-      getNotePath: () => notePathRef.current,
-      getVaultPath: () => vaultPathRef.current ?? null,
-      getNotesCatalog: () => notesCatalogRef.current,
-      onOpenWikilink: (target) => onOpenWikilinkRef.current?.(target),
-      onWikilinkSuggestionChange: (next) => {
-        setWikilinkState(next);
-        setWikilinkIndex(0);
+    const inlineAiShortcutExtension = Extension.create({
+      name: "inlineAiShortcut",
+      addKeyboardShortcuts() {
+        return {
+          "Mod-j": () => {
+            if (!this.editor.isEditable || this.editor.isDestroyed) {
+              return false;
+            }
+            const { from, to, empty } = this.editor.state.selection;
+            if (!empty) {
+              handleInlineAiTriggerRef.current({
+                selectionText: this.editor.state.doc.textBetween(from, to, "\n"),
+                range: { from, to },
+                mode: "selection",
+              });
+            } else {
+              handleInlineAiTriggerRef.current({
+                selectionText: "",
+                range: { from, to: from },
+                mode: "slash",
+              });
+            }
+            return true;
+          },
+        };
       },
-      onWikilinkSuggestionKeyDown: (event) => {
-        const current = wikilinkStateRef.current;
-        if (!current?.active || current.items.length === 0) {
-          return false;
-        }
-        if (event.key === "ArrowDown") {
-          event.preventDefault();
-          setWikilinkIndex((prev) => (prev + 1) % current.items.length);
-          return true;
-        }
-        if (event.key === "ArrowUp") {
-          event.preventDefault();
-          setWikilinkIndex(
-            (prev) => (prev - 1 + current.items.length) % current.items.length,
-          );
-          return true;
-        }
-        if (event.key === "Enter") {
-          event.preventDefault();
-          const item =
-            current.items[wikilinkIndexRef.current] ?? current.items[0];
-          if (item) {
-            current.selectItem(item);
-          }
-          return true;
-        }
-        return false;
-      },
-      getRenderDatabaseBlock: () => renderDatabaseBlockRef.current,
-      onFoldChange: (collapsedIds) => {
-        userToggledFoldForNoteRef.current = notePathRef.current;
-        void setFoldState(notePathRef.current, collapsedIds);
-      },
-      onHeadingsChange: (headings) => {
-        onHeadingsChangeRef.current?.(headings);
-      },
-      slashExtension,
     });
+
+    return [
+      ...createNotionExtensions({
+        getNotePath: () => notePathRef.current,
+        getVaultPath: () => vaultPathRef.current ?? null,
+        getNotesCatalog: () => notesCatalogRef.current,
+        onOpenWikilink: (target) => onOpenWikilinkRef.current?.(target),
+        onWikilinkSuggestionChange: (next) => {
+          setWikilinkState(next);
+          setWikilinkIndex(0);
+        },
+        onWikilinkSuggestionKeyDown: (event) => {
+          const current = wikilinkStateRef.current;
+          if (!current?.active || current.items.length === 0) {
+            return false;
+          }
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setWikilinkIndex((prev) => (prev + 1) % current.items.length);
+            return true;
+          }
+          if (event.key === "ArrowUp") {
+            event.preventDefault();
+            setWikilinkIndex(
+              (prev) => (prev - 1 + current.items.length) % current.items.length,
+            );
+            return true;
+          }
+          if (event.key === "Enter") {
+            event.preventDefault();
+            const item =
+              current.items[wikilinkIndexRef.current] ?? current.items[0];
+            if (item) {
+              current.selectItem(item);
+            }
+            return true;
+          }
+          return false;
+        },
+        getRenderDatabaseBlock: () => renderDatabaseBlockRef.current,
+        onFoldChange: (collapsedIds) => {
+          userToggledFoldForNoteRef.current = notePathRef.current;
+          void setFoldState(notePathRef.current, collapsedIds);
+        },
+        onHeadingsChange: (headings) => {
+          onHeadingsChangeRef.current?.(headings);
+        },
+        slashExtension,
+      }),
+      inlineAiShortcutExtension,
+    ];
   }, []);
 
   const editor = useEditor({
@@ -347,13 +402,17 @@ export function NotionEditor({
     storage.wikilink?.refreshAll();
   }, [editor, notesCatalog]);
 
-  // Refresh live image node views whenever vaultPath or notePath changes.
+  // Refresh live image and video node views whenever vaultPath or notePath changes.
   useEffect(() => {
     if (!editor || editor.isDestroyed) {
       return;
     }
-    const storage = editor.storage as unknown as { image?: ImageEnhancedStorage };
+    const storage = editor.storage as unknown as {
+      image?: ImageEnhancedStorage;
+      video?: VideoNodeStorage;
+    };
     storage.image?.refreshAll();
+    storage.video?.refreshAll();
   }, [editor, vaultPath, notePath]);
 
   // Sync note switches (with fresh EditorState/history) or external reloads (addToHistory: false).
@@ -362,7 +421,8 @@ export function NotionEditor({
       return;
     }
     const noteChanged = loadedNotePathRef.current !== notePath;
-    const rawChangedExternally = initialRaw !== lastEmittedRawRef.current;
+    const prevRaw = lastEmittedRawRef.current;
+    const rawChangedExternally = initialRaw !== prevRaw;
     if (!noteChanged && !rawChangedExternally) {
       return;
     }
@@ -380,7 +440,22 @@ export function NotionEditor({
       setImageModalOpen(false);
       setImageUrlDraft("");
       setImageUrlError(null);
+      setVideoModalOpen(false);
+      setVideoUrlDraft("");
+      setVideoUrlError(null);
+      setVideoImporting(false);
       setStandaloneInlineAi(null);
+    } else {
+      const prevParsed = parseFrontmatter(prevRaw);
+      const nextParsed = parseFrontmatter(initialRaw);
+      if (
+        nextParsed.body === prevParsed.body ||
+        (prevParsed.frontmatterRaw === null &&
+          nextParsed.body.replace(/^\r?\n/, "") ===
+            prevParsed.body.replace(/^\r?\n/, ""))
+      ) {
+        return;
+      }
     }
 
     isExternalSyncRef.current = true;
@@ -494,9 +569,120 @@ export function NotionEditor({
     }
   };
 
+  const handleInsertVideoUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = videoUrlDraft.trim();
+    if (!trimmed) {
+      setVideoUrlError("Enter a video URL or vault-relative path.");
+      return;
+    }
+    if (
+      /^data:/i.test(trimmed) ||
+      !isSafeAssetReference(trimmed, notePathRef.current)
+    ) {
+      setVideoUrlError(
+        "Only https://, http://, or vault-relative video paths are allowed.",
+      );
+      return;
+    }
+    if (editor) {
+      editor.chain().focus().setVideo({ src: trimmed }).run();
+    }
+    setVideoUrlDraft("");
+    setVideoUrlError(null);
+    setVideoModalOpen(false);
+  };
+
+  const handlePickLocalVideo = async () => {
+    if (!editor || videoImporting) {
+      return;
+    }
+    if (!isTauriRuntime()) {
+      videoFileInputRef.current?.click();
+      return;
+    }
+    const capturedNotePath = notePathRef.current;
+    setVideoImporting(true);
+    setVideoUrlError(null);
+    try {
+      const selectedPath = await pickMediaFile("video");
+      if (!selectedPath) {
+        return;
+      }
+      const saved = await importVaultAssetFromPath(capturedNotePath, selectedPath);
+      if (!editor.isDestroyed && notePathRef.current === capturedNotePath) {
+        editor.chain().focus().setVideo({ src: saved.markdown_rel_path }).run();
+      }
+      setVideoUrlDraft("");
+      setVideoModalOpen(false);
+    } catch (err) {
+      setVideoUrlError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVideoImporting(false);
+    }
+  };
+
+  const handleUploadVideoFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file || !editor) {
+      return;
+    }
+    const ext = resolveSafeUploadVideoExtension(file);
+    if (!ext) {
+      setVideoUrlError(
+        "Unsupported video type. Only MP4, WebM, MOV, M4V, OGG, and OGV are allowed.",
+      );
+      e.target.value = "";
+      return;
+    }
+    const capturedNotePath = notePathRef.current;
+    setVideoImporting(true);
+    setVideoUrlError(null);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const saved = await saveVaultAsset(capturedNotePath, bytes, ext);
+      if (!editor.isDestroyed && notePathRef.current === capturedNotePath) {
+        editor.chain().focus().setVideo({ src: saved.markdown_rel_path }).run();
+      }
+      setVideoUrlDraft("");
+      setVideoModalOpen(false);
+    } catch (err) {
+      setVideoUrlError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVideoImporting(false);
+      e.target.value = "";
+    }
+  };
+
   return (
     <div
       ref={containerRef}
+      onKeyDown={(e) => {
+        if (
+          !e.defaultPrevented &&
+          (e.ctrlKey || e.metaKey) &&
+          !e.shiftKey &&
+          !e.altKey &&
+          e.key.toLowerCase() === "j" &&
+          editor &&
+          !editor.isDestroyed &&
+          editor.isEditable
+        ) {
+          e.preventDefault();
+          const { from, to, empty } = editor.state.selection;
+          handleInlineAiTrigger(
+            empty
+              ? { selectionText: "", range: { from, to: from }, mode: "slash" }
+              : {
+                  selectionText: editor.state.doc.textBetween(from, to, "\n"),
+                  range: { from, to },
+                  mode: "selection",
+                },
+          );
+        }
+      }}
       className={`mynotion-editor-root relative w-full ${className}`}
     >
       <DragHandleMenu
@@ -514,7 +700,7 @@ export function NotionEditor({
 
       <EditorContent
         editor={editor}
-        className="mynotion-prose min-h-[320px] pl-12 pr-6 py-4 focus:outline-none"
+        className="mynotion-prose min-h-[320px] py-3 focus:outline-none"
       />
 
       <SlashMenu
@@ -554,8 +740,16 @@ export function NotionEditor({
       )}
 
       {imageModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-xs">
-          <div className="w-80 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-4 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-xs"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              setImageUrlError(null);
+              setImageModalOpen(false);
+            }
+          }}
+        >
+          <div className="mn-animate-pop w-80 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-4 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
             <h3 className="mb-2.5 text-sm font-semibold text-[var(--mn-text)]">
               Insert Image
             </h3>
@@ -603,6 +797,91 @@ export function NotionEditor({
                   <button
                     type="submit"
                     className="rounded-lg bg-[var(--mn-accent)] px-3 py-1 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
+                  >
+                    Embed
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {videoModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-xs"
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !videoImporting) {
+              setVideoUrlError(null);
+              setVideoModalOpen(false);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-label="Insert Video"
+            className="mn-animate-pop w-88 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-4 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+          >
+            <h3 className="mb-2.5 flex items-center gap-2 text-sm font-semibold text-[var(--mn-text)]">
+              <VideoIcon className="h-4 w-4 text-[var(--mn-muted)]" />
+              <span>Insert Video</span>
+            </h3>
+            <form onSubmit={handleInsertVideoUrl} className="space-y-2.5">
+              <input
+                type="text"
+                aria-label="Video URL or relative path"
+                placeholder="Paste video URL or relative path..."
+                value={videoUrlDraft}
+                disabled={videoImporting}
+                onChange={(e) => {
+                  setVideoUrlDraft(e.target.value);
+                  if (videoUrlError) {
+                    setVideoUrlError(null);
+                  }
+                }}
+                className="w-full rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1.5 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
+              />
+              {videoUrlError && (
+                <p role="alert" className="text-[11px] text-[#d70015] dark:text-[#ff453a]">
+                  {videoUrlError}
+                </p>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <button
+                    type="button"
+                    disabled={videoImporting}
+                    onClick={() => void handlePickLocalVideo()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
+                  >
+                    <Upload className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+                    <span>{videoImporting ? "Importing..." : "Choose Local Video..."}</span>
+                  </button>
+                  <input
+                    ref={videoFileInputRef}
+                    type="file"
+                    aria-label="Upload local video"
+                    accept="video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogg,.ogv"
+                    className="hidden"
+                    onChange={(e) => void handleUploadVideoFile(e)}
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={videoImporting}
+                    onClick={() => {
+                      setVideoUrlError(null);
+                      setVideoModalOpen(false);
+                    }}
+                    className="rounded-lg px-2.5 py-1 text-xs text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={videoImporting}
+                    className="rounded-lg bg-[var(--mn-accent)] px-3 py-1 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
                   >
                     Embed
                   </button>

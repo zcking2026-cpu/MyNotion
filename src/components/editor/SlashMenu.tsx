@@ -20,12 +20,12 @@ import {
   Pilcrow,
   Quote,
   Sigma,
-  Sparkles,
   Table as TableIcon,
+  Video,
   Workflow,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import type { InlineAiTrigger, SlashMenuCategory, SlashMenuItem } from "./types";
+import { useEffect, useRef, useState } from "react";
+import type { SlashMenuCategory, SlashMenuItem } from "./types";
 
 export const SLASH_MENU_PLUGIN_KEY = new PluginKey("mynotionSlashMenu");
 
@@ -41,28 +41,11 @@ export interface SlashMenuState {
 export interface ExtendedSlashContext {
   editor: Editor;
   range: Range;
-  onTriggerInlineAi?: (ctx: InlineAiTrigger) => void;
   onRequestImageInsert?: (range: Range) => void;
+  onRequestVideoInsert?: (range: Range) => void;
 }
 
 export const SLASH_ITEMS: SlashMenuItem[] = [
-  {
-    id: "ai",
-    label: "Ask AI",
-    description: "Write, continue, summarize, or generate code with AI",
-    category: "AI",
-    keywords: ["ai", "ask", "write", "generate", "assistant", "inline"],
-    iconName: "sparkles",
-    execute: ({ editor, range, onTriggerInlineAi }) => {
-      editor.chain().focus().deleteRange(range).run();
-      const pos = editor.state.selection.from;
-      onTriggerInlineAi?.({
-        selectionText: "",
-        range: { from: pos, to: pos },
-        mode: "slash",
-      });
-    },
-  },
   {
     id: "paragraph",
     label: "Text",
@@ -214,6 +197,17 @@ export const SLASH_ITEMS: SlashMenuItem[] = [
     },
   },
   {
+    id: "video",
+    label: "Video",
+    description: "Embed a local video or media URL",
+    category: "Media",
+    keywords: ["video", "mp4", "webm", "mov", "movie", "media"],
+    iconName: "video",
+    execute: ({ editor, range }) => {
+      editor.chain().focus().deleteRange(range).run();
+    },
+  },
+  {
     id: "bookmark",
     label: "Bookmark",
     description: "Embed a web link card with preview metadata",
@@ -343,8 +337,6 @@ export function filterSlashItems(query: string): SlashMenuItem[] {
 function renderSlashIcon(iconName: string) {
   const cls = "h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]";
   switch (iconName) {
-    case "sparkles":
-      return <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--mn-accent)]" />;
     case "pilcrow":
       return <Pilcrow className={cls} />;
     case "h1":
@@ -369,6 +361,8 @@ function renderSlashIcon(iconName: string) {
       return <Minus className={cls} />;
     case "image":
       return <ImageIcon className={cls} />;
+    case "video":
+      return <Video className={cls} />;
     case "bookmark":
       return <Bookmark className={cls} />;
     case "code":
@@ -393,8 +387,8 @@ function renderSlashIcon(iconName: string) {
 export interface CreateSlashExtensionOptions {
   onStateChange: (state: SlashMenuState | null) => void;
   onKeyDown: (event: KeyboardEvent) => boolean;
-  onTriggerInlineAi?: () => ((ctx: InlineAiTrigger) => void) | undefined;
   onRequestImageInsert?: () => void;
+  onRequestVideoInsert?: () => void;
 }
 
 export function createSlashCommandExtension(
@@ -438,10 +432,14 @@ export function createSlashCommandExtension(
               opts.onRequestImageInsert();
               return;
             }
+            if (item.id === "video" && opts.onRequestVideoInsert) {
+              editor.chain().focus().deleteRange(range).run();
+              opts.onRequestVideoInsert();
+              return;
+            }
             item.execute({
               editor,
               range,
-              onTriggerInlineAi: opts.onTriggerInlineAi?.(),
             });
           },
           render: () => ({
@@ -457,7 +455,6 @@ export function createSlashCommandExtension(
 }
 
 const CATEGORY_ORDER: SlashMenuCategory[] = [
-  "AI",
   "Basic",
   "Media",
   "Code & Math",
@@ -480,6 +477,14 @@ export function SlashMenu({
     left: 24,
     top: 80,
   });
+  const selectedBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!state?.active) {
+      return;
+    }
+    selectedBtnRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedIndex, state?.active, state?.items]);
 
   useEffect(() => {
     if (!state?.active || !state.clientRect) {
@@ -519,7 +524,7 @@ export function SlashMenu({
       role="listbox"
       aria-label="Slash command menu"
       style={{ position: "fixed", left: coords.left, top: coords.top }}
-      className="mynotion-slash-menu z-50 max-h-80 w-72 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+      className="mynotion-slash-menu mn-animate-pop z-50 max-h-80 w-72 overflow-y-auto rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
     >
       {state.items.length === 0 ? (
         <div className="px-3 py-2 text-xs text-[var(--mn-muted)]">
@@ -538,7 +543,10 @@ export function SlashMenu({
               return (
                 <button
                   key={item.id}
+                  ref={isSelected ? selectedBtnRef : undefined}
                   type="button"
+                  role="option"
+                  aria-selected={isSelected}
                   onMouseEnter={() => onSelectIndex(currentIdx)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => state.selectItem(item)}

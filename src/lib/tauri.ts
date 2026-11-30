@@ -1,7 +1,7 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   ApprovalPolicy,
   ToolApprovalRecord,
@@ -53,6 +53,31 @@ export interface WriteReceipt {
 export interface SavedAsset {
   asset_rel_path: string;
   markdown_rel_path: string;
+}
+
+export interface NoteVersionSummary {
+  id: number;
+  rel_path: string;
+  content_hash: string;
+  byte_len: number;
+  reason: string;
+  created_at: number;
+  preview: string;
+}
+
+export interface NoteVersionDetail {
+  summary: NoteVersionSummary;
+  content: string;
+}
+
+export type ExportFormat = "markdown_zip" | "html_zip";
+
+export interface ExportReceipt {
+  dest_path: string;
+  format: ExportFormat;
+  included_assets: string[];
+  missing_assets: string[];
+  total_bytes: number;
 }
 
 export interface FrontmatterFilter {
@@ -575,6 +600,147 @@ export async function saveVaultAsset(
     bytes: Array.isArray(bytes) ? bytes : Array.from(bytes),
     ext: cleanExt,
   });
+}
+
+/**
+ * Stream an image or video file from an OS path into Vault-root `assets/` without loading
+ * bytes into WebView JS memory, returning its Markdown-relative path.
+ */
+export async function importVaultAssetFromPath(
+  noteRelPath: string,
+  sourceAbsPath: string,
+): Promise<SavedAsset> {
+  if (!isTauriRuntime()) {
+    const ext =
+      sourceAbsPath
+        .split(/[\\/]/)
+        .pop()
+        ?.split(".")
+        .pop()
+        ?.replace(/^\.+/, "")
+        .toLowerCase() || "mp4";
+    const assetRel = `assets/local-${Date.now()}.${ext}`;
+    const depth = Math.max(0, noteRelPath.replace(/\\/g, "/").split("/").length - 1);
+    const prefix = "../".repeat(depth);
+    return {
+      asset_rel_path: assetRel,
+      markdown_rel_path: `${prefix}${assetRel}`,
+    };
+  }
+  return invoke<SavedAsset>("import_vault_asset_from_path", {
+    noteRelPath,
+    sourceAbsPath,
+  });
+}
+
+/**
+ * Export a Vault note and its referenced local media assets into a `.zip` bundle.
+ */
+export async function exportNoteBundle(
+  relPath: string,
+  format: ExportFormat,
+  destZipPath: string,
+): Promise<ExportReceipt> {
+  if (!isTauriRuntime()) {
+    return {
+      dest_path: destZipPath,
+      format,
+      included_assets: [],
+      missing_assets: [],
+      total_bytes: 0,
+    };
+  }
+  return invoke<ExportReceipt>("export_note_bundle", {
+    relPath,
+    format,
+    destZipPath,
+  });
+}
+
+/**
+ * List persisted version history summaries for a note, newest first.
+ */
+export async function listNoteVersions(
+  relPath: string,
+): Promise<NoteVersionSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<NoteVersionSummary[]>("list_note_versions", { relPath });
+}
+
+/**
+ * Fetch a single persisted version snapshot detail by `versionId`.
+ */
+export async function getNoteVersion(
+  versionId: number,
+): Promise<NoteVersionDetail | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<NoteVersionDetail | null>("get_note_version", { versionId });
+}
+
+/**
+ * Save a version snapshot for `relPath` from either an explicit in-memory buffer or disk.
+ */
+export async function saveNoteVersion(
+  relPath: string,
+  reason: string,
+  content?: string | null,
+): Promise<NoteVersionSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<NoteVersionSummary | null>("save_note_version", {
+    relPath,
+    reason,
+    content: content ?? null,
+  });
+}
+
+/**
+ * Snapshot current content as `"pre_restore"` and restore the chosen `versionId`.
+ */
+export async function restoreNoteVersion(
+  relPath: string,
+  versionId: number,
+): Promise<NoteFileContent> {
+  if (!isTauriRuntime()) {
+    return {
+      rel_path: relPath,
+      content: "",
+      hash: fallbackHash(""),
+      mtime_ms: Date.now(),
+    };
+  }
+  return invoke<NoteFileContent>("restore_note_version", {
+    relPath,
+    versionId,
+  });
+}
+
+/**
+ * Delete a specific persisted version snapshot by `versionId`.
+ */
+export async function deleteNoteVersion(versionId: number): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("delete_note_version", { versionId });
+}
+
+/**
+ * Persist the global per-note version retention limit (`5..=200`) and prune the active Vault.
+ */
+export async function setVersionRetentionLimit(
+  maxVersions: number,
+): Promise<number> {
+  const clamped = Math.max(5, Math.min(200, Math.round(maxVersions)));
+  if (!isTauriRuntime()) {
+    return clamped;
+  }
+  return invoke<number>("set_version_retention_limit", { maxVersions });
 }
 
 export async function searchNotes(query: SearchQuery): Promise<SearchHit[]> {
@@ -1279,6 +1445,55 @@ export async function pickVaultFolder(options?: {
   return typeof selected === "string" ? selected : null;
 }
 
+/**
+ * Open a native OS file picker for local video or image files, returning the chosen path.
+ */
+export async function pickMediaFile(
+  kind: "video" | "image",
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const filters =
+    kind === "video"
+      ? [
+          {
+            name: "Videos",
+            extensions: ["mp4", "webm", "mov", "m4v", "ogg", "ogv"],
+          },
+        ]
+      : [
+          {
+            name: "Images",
+            extensions: ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp"],
+          },
+        ];
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    title: kind === "video" ? "Select Video" : "Select Image",
+    filters,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+/**
+ * Open a native OS save dialog for `.zip` bundle exports.
+ */
+export async function pickExportZipPath(
+  defaultFilename: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const selected = await saveDialog({
+    defaultPath: defaultFilename,
+    title: "Export Note Bundle",
+    filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
 export async function listenVaultFsEvents(
   handler: (event: VaultWatchEvent) => void,
 ): Promise<() => void> {
@@ -1395,6 +1610,45 @@ export function resolveSafeUploadImageExtension(file: File): string | null {
     return nameExt;
   }
   if (mime.startsWith("image/") && nameExt && SAFE_UPLOAD_IMAGE_EXTS.has(nameExt)) {
+    return nameExt;
+  }
+  return null;
+}
+
+const SAFE_UPLOAD_VIDEO_MIME_MAP: Record<string, string> = {
+  "video/mp4": "mp4",
+  "video/webm": "webm",
+  "video/quicktime": "mov",
+  "video/x-m4v": "m4v",
+  "video/ogg": "ogg",
+  "application/ogg": "ogg",
+};
+
+const SAFE_UPLOAD_VIDEO_EXTS = new Set([
+  "mp4",
+  "webm",
+  "mov",
+  "m4v",
+  "ogg",
+  "ogv",
+]);
+
+/**
+ * Resolve a safe video extension for uploaded files in non-Tauri browser fallback mode.
+ */
+export function resolveSafeUploadVideoExtension(file: File): string | null {
+  const mime = file.type.trim().toLowerCase();
+  const nameExt = file.name.split(".").pop()?.trim().toLowerCase() ?? "";
+  if (mime && mime in SAFE_UPLOAD_VIDEO_MIME_MAP) {
+    if (nameExt && SAFE_UPLOAD_VIDEO_EXTS.has(nameExt)) {
+      return nameExt;
+    }
+    return SAFE_UPLOAD_VIDEO_MIME_MAP[mime];
+  }
+  if (!mime && nameExt && SAFE_UPLOAD_VIDEO_EXTS.has(nameExt)) {
+    return nameExt;
+  }
+  if (mime.startsWith("video/") && nameExt && SAFE_UPLOAD_VIDEO_EXTS.has(nameExt)) {
     return nameExt;
   }
   return null;

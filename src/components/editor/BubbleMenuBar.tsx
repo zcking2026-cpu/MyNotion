@@ -248,6 +248,7 @@ export function BubbleMenuBar({
           editor.isActive("codeBlock") ||
           editor.isActive("mathBlock") ||
           editor.isActive("mermaidBlock") ||
+          editor.isActive("video") ||
           editor.isActive("rawBlock")
         ) {
           return false;
@@ -255,9 +256,10 @@ export function BubbleMenuBar({
         return state.doc.textBetween(from, to).trim().length > 0;
       }}
     >
-      <div className="mynotion-bubble-menu relative flex flex-wrap items-center gap-0.5 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] px-1.5 py-1 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+      <div className="mynotion-bubble-menu mn-animate-pop relative flex flex-wrap items-center gap-0.5 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] px-1.5 py-1 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
         <button
           type="button"
+          title="Ask AI (Ctrl+J)"
           onMouseDown={(e) => e.preventDefault()}
           onClick={handleAskAi}
           className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium text-[var(--mn-accent)] transition-colors hover:bg-[var(--mn-accent-soft)]"
@@ -279,7 +281,7 @@ export function BubbleMenuBar({
             <ChevronDown className="h-3 w-3 text-[var(--mn-muted)]" />
           </button>
           {openMenu === "turnInto" && (
-            <div className="absolute top-full left-0 z-50 mt-1.5 w-36 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+            <div className="mn-animate-pop absolute top-full left-0 z-50 mt-1.5 w-36 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
               {[
                 { label: "Text", run: () => editor.chain().focus().setParagraph().run() },
                 { label: "Heading 1", run: () => editor.chain().focus().setHeading({ level: 1 }).run() },
@@ -391,7 +393,7 @@ export function BubbleMenuBar({
             <Palette className="h-3.5 w-3.5" />
           </button>
           {openMenu === "color" && (
-            <div className="absolute top-full left-0 z-50 mt-1.5 flex gap-1 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+            <div className="mn-animate-pop absolute top-full left-0 z-50 mt-1.5 flex gap-1 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
               {TEXT_COLORS.map((c) => (
                 <button
                   key={c.label}
@@ -431,7 +433,7 @@ export function BubbleMenuBar({
             <Highlighter className="h-3.5 w-3.5" />
           </button>
           {openMenu === "highlight" && (
-            <div className="absolute top-full left-0 z-50 mt-1.5 flex gap-1 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+            <div className="mn-animate-pop absolute top-full left-0 z-50 mt-1.5 flex gap-1 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
               {HIGHLIGHT_COLORS.map((c) => (
                 <button
                   key={c.label}
@@ -469,7 +471,7 @@ export function BubbleMenuBar({
             <LinkIcon className="h-3.5 w-3.5" />
           </button>
           {openMenu === "link" && (
-            <div className="absolute top-full right-0 z-50 mt-1.5 flex items-center gap-1 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
+            <div className="mn-animate-pop absolute top-full right-0 z-50 mt-1.5 flex items-center gap-1 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
               <input
                 type="url"
                 aria-label="Link URL"

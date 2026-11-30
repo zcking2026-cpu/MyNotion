@@ -526,4 +526,57 @@ describe("Bidirectional Markdown <-> Tiptap JSON engine", () => {
       marks: [{ type: "link", attrs: { href: "https://example.com/a" } }],
     });
   });
+
+  it("test_video_tag_roundtrip_preserves_src_width_and_title", () => {
+    const raw = [
+      "Intro paragraph.",
+      "",
+      '<video src="../assets/demo.mp4" controls width="640" title="Walkthrough"></video>',
+      "",
+      '<video src="assets/clip.webm" controls />',
+      "",
+      '<video controls><source src="assets/fallback.mp4" type="video/mp4"></video>',
+      "",
+    ].join("\n");
+
+    const parsed = parseMarkdownToTiptap(raw);
+    const videos = collectNodes(parsed.doc, (n) => n.type === NODE_TYPES.video);
+    expect(videos).toEqual([
+      {
+        type: "video",
+        attrs: {
+          src: "../assets/demo.mp4",
+          width: 640,
+          title: "Walkthrough",
+        },
+      },
+      {
+        type: "video",
+        attrs: {
+          src: "assets/clip.webm",
+          width: null,
+          title: null,
+        },
+      },
+    ]);
+
+    const rawBlocks = collectNodes(parsed.doc, (n) => n.type === NODE_TYPES.rawBlock);
+    expect(rawBlocks).toEqual([
+      {
+        type: "rawBlock",
+        attrs: {
+          raw: '<video controls><source src="assets/fallback.mp4" type="video/mp4"></video>',
+        },
+      },
+    ]);
+
+    const serialized = serializeTiptapToMarkdown(parsed.doc, raw);
+    expect(serialized).toContain(
+      '<video src="../assets/demo.mp4" controls width="640" title="Walkthrough"></video>',
+    );
+    expect(serialized).toContain('<video src="assets/clip.webm" controls></video>');
+
+    const reparsed = parseMarkdownToTiptap(serialized);
+    expect(reparsed.doc).toEqual(parsed.doc);
+  });
 });

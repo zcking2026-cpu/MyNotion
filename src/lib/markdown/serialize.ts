@@ -394,6 +394,30 @@ function serializeImageNode(node: JSONContent): string {
   return `![${escapedAlt}](${formattedSrc}${titlePart})`;
 }
 
+function serializeVideoNode(node: JSONContent): string {
+  const src = String(node.attrs?.src ?? "");
+  const title =
+    node.attrs?.title !== undefined && node.attrs?.title !== null
+      ? String(node.attrs.title)
+      : null;
+  const width =
+    typeof node.attrs?.width === "number" &&
+    Number.isFinite(node.attrs.width) &&
+    node.attrs.width > 0
+      ? Math.round(node.attrs.width)
+      : null;
+
+  let tag = `<video src="${escapeHtmlAttr(src)}" controls`;
+  if (width !== null) {
+    tag += ` width="${width}"`;
+  }
+  if (title !== null && title.length > 0) {
+    tag += ` title="${escapeHtmlAttr(title)}"`;
+  }
+  tag += "></video>";
+  return tag;
+}
+
 function isEmptyParagraph(node: JSONContent): boolean {
   return (
     node.type === "paragraph" &&
@@ -685,6 +709,9 @@ function serializeBlock(node: JSONContent): string {
 
     case "image":
       return serializeImageNode(node);
+
+    case "video":
+      return serializeVideoNode(node);
 
     case "rawBlock":
       return String(node.attrs?.raw ?? "");

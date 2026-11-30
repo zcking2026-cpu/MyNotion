@@ -50,6 +50,7 @@ const VOID_HTML_TAGS = new Set([
 ]);
 
 const ALLOWED_IMG_ATTRS = new Set(["src", "alt", "title", "width"]);
+const ALLOWED_VIDEO_ATTRS = new Set(["src", "width", "title", "controls"]);
 const ASCII_PUNCT_RE = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/;
 
 function isAlphaNum(ch: string | undefined): boolean {
@@ -198,6 +199,91 @@ function tryParseStandaloneImgTag(line: string): JSONContent | null {
       width,
     },
   };
+}
+
+function tryParseStandaloneVideoTag(line: string): JSONContent | null {
+  const trimmed = line.trim();
+  const match = trimmed.match(/^<video\b([\s\S]*?)(?:\/>|>\s*<\/video>)$/i);
+  if (!match) {
+    return null;
+  }
+  const attrStr = match[1];
+  const attrs: Record<string, string> = {};
+  const attrRe = /([a-zA-Z_:][\w:.-]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let consumedLength = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = attrRe.exec(attrStr)) !== null) {
+    const gap = attrStr.slice(consumedLength, m.index);
+    if (gap.trim() !== "") {
+      return null;
+    }
+    consumedLength = m.index + m[0].length;
+    const name = m[1].toLowerCase();
+    if (!ALLOWED_VIDEO_ATTRS.has(name)) {
+      return null;
+    }
+    const rawVal = m[2] ?? m[3] ?? m[4] ?? "";
+    attrs[name] = decodeBasicHtmlAttr(rawVal);
+  }
+
+  if (attrStr.slice(consumedLength).trim() !== "") {
+    return null;
+  }
+  if (!attrs.src) {
+    return null;
+  }
+
+  let width: number | null = null;
+  if (attrs.width !== undefined) {
+    const widthMatch = attrs.width.trim().match(/^(\d+)(?:px)?$/i);
+    if (!widthMatch) {
+      return null;
+    }
+    const parsedWidth = Number.parseInt(widthMatch[1], 10);
+    if (!Number.isFinite(parsedWidth) || parsedWidth <= 0) {
+      return null;
+    }
+    width = parsedWidth;
+  }
+
+  return {
+    type: "video",
+    attrs: {
+      src: attrs.src,
+      width,
+      title: attrs.title !== undefined && attrs.title.length > 0 ? attrs.title : null,
+    },
+  };
+}
+
+function parseStandaloneVideoBlock(
+  lines: string[],
+  startIdx: number,
+): { node: JSONContent; nextIdx: number } | null {
+  const single = tryParseStandaloneVideoTag(lines[startIdx]);
+  if (single) {
+    return { node: single, nextIdx: startIdx + 1 };
+  }
+  const firstTrimmed = lines[startIdx].trim();
+  if (!/^<video\b[^>]*>$/i.test(firstTrimmed)) {
+    return null;
+  }
+  for (let j = startIdx + 1; j < lines.length; j += 1) {
+    const lineTrimmed = lines[j].trim();
+    if (lineTrimmed === "") {
+      continue;
+    }
+    if (/^<\/video>$/i.test(lineTrimmed)) {
+      const node = tryParseStandaloneVideoTag(`${firstTrimmed}</video>`);
+      if (node) {
+        return { node, nextIdx: j + 1 };
+      }
+      return null;
+    }
+    return null;
+  }
+  return null;
 }
 
 function tryParseStandaloneMarkdownImage(line: string): JSONContent | null {
@@ -608,7 +694,11 @@ function startsBlockConstruct(lines: string[], idx: number): boolean {
   if (/^\s{0,3}\[[^\]]+\]:[ \t]+\S/.test(line)) {
     return true;
   }
-  if (tryParseStandaloneImgTag(line) || tryParseStandaloneMarkdownImage(line)) {
+  if (
+    tryParseStandaloneImgTag(line) ||
+    tryParseStandaloneMarkdownImage(line) ||
+    tryParseStandaloneVideoTag(line)
+  ) {
     return true;
   }
   if (isHtmlCommentStart(line) || isRawHtmlBlockStart(line)) {
@@ -1836,6 +1926,14 @@ export function parseBlocks(lines: string[]): JSONContent[] {
     if (mdImgNode) {
       blocks.push(mdImgNode);
       i += 1;
+      continue;
+    }
+
+    // 10b. Standalone video (<video src="..." controls></video>)
+    const videoBlock = parseStandaloneVideoBlock(lines, i);
+    if (videoBlock) {
+      blocks.push(videoBlock.node);
+      i = videoBlock.nextIdx;
       continue;
     }
 

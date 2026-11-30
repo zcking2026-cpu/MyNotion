@@ -1,0 +1,128 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import {
+  deleteNoteVersion,
+  exportNoteBundle,
+  getNoteVersion,
+  importVaultAssetFromPath,
+  listNoteVersions,
+  pickExportZipPath,
+  pickMediaFile,
+  restoreNoteVersion,
+  saveNoteVersion,
+  setVersionRetentionLimit,
+} from "../tauri";
+
+vi.mock("@tauri-apps/api/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tauri-apps/api/core")>();
+  return {
+    ...actual,
+    invoke: vi.fn(),
+  };
+});
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(),
+  save: vi.fn(),
+}));
+
+describe("Task 1 & 2 Tauri IPC wrappers", () => {
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    vi.clearAllMocks();
+  });
+
+  it("degrades safely outside Tauri runtime", async () => {
+    expect(await listNoteVersions("notes/a.md")).toEqual([]);
+    expect(await getNoteVersion(1)).toBeNull();
+    expect(await saveNoteVersion("notes/a.md", "manual", "hi")).toBeNull();
+    expect(await deleteNoteVersion(1)).toBeUndefined();
+    expect(await setVersionRetentionLimit(2)).toBe(5);
+    expect(await setVersionRetentionLimit(999)).toBe(200);
+    expect(await pickMediaFile("video")).toBeNull();
+    expect(await pickExportZipPath("demo.zip")).toBeNull();
+    const exported = await exportNoteBundle("notes/a.md", "markdown_zip", "D:/out.zip");
+    expect(exported.format).toBe("markdown_zip");
+    expect(exported.dest_path).toBe("D:/out.zip");
+    const imported = await importVaultAssetFromPath("notes/a.md", "C:/video.mp4");
+    expect(imported.markdown_rel_path).toMatch(/^\.\.\/assets\/.*\.mp4$/);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("invokes Tauri commands with camelCase parameter keys matching Rust commands", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    vi.mocked(invoke).mockResolvedValue(undefined);
+
+    await listNoteVersions("notes/a.md");
+    expect(invoke).toHaveBeenLastCalledWith("list_note_versions", {
+      relPath: "notes/a.md",
+    });
+
+    await getNoteVersion(42);
+    expect(invoke).toHaveBeenLastCalledWith("get_note_version", {
+      versionId: 42,
+    });
+
+    await saveNoteVersion("notes/a.md", "pre_ai");
+    expect(invoke).toHaveBeenLastCalledWith("save_note_version", {
+      relPath: "notes/a.md",
+      reason: "pre_ai",
+      content: null,
+    });
+
+    await saveNoteVersion("notes/a.md", "pre_reload", "draft");
+    expect(invoke).toHaveBeenLastCalledWith("save_note_version", {
+      relPath: "notes/a.md",
+      reason: "pre_reload",
+      content: "draft",
+    });
+
+    await restoreNoteVersion("notes/a.md", 42);
+    expect(invoke).toHaveBeenLastCalledWith("restore_note_version", {
+      relPath: "notes/a.md",
+      versionId: 42,
+    });
+
+    await deleteNoteVersion(42);
+    expect(invoke).toHaveBeenLastCalledWith("delete_note_version", {
+      versionId: 42,
+    });
+
+    await setVersionRetentionLimit(50);
+    expect(invoke).toHaveBeenLastCalledWith("set_version_retention_limit", {
+      maxVersions: 50,
+    });
+
+    await importVaultAssetFromPath("notes/a.md", "C:/clips/demo.mp4");
+    expect(invoke).toHaveBeenLastCalledWith("import_vault_asset_from_path", {
+      noteRelPath: "notes/a.md",
+      sourceAbsPath: "C:/clips/demo.mp4",
+    });
+
+    await exportNoteBundle("notes/a.md", "html_zip", "D:/export/demo.zip");
+    expect(invoke).toHaveBeenLastCalledWith("export_note_bundle", {
+      relPath: "notes/a.md",
+      format: "html_zip",
+      destZipPath: "D:/export/demo.zip",
+    });
+
+    vi.mocked(openDialog).mockResolvedValueOnce("C:/clips/demo.mp4");
+    expect(await pickMediaFile("video")).toBe("C:/clips/demo.mp4");
+    expect(openDialog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        multiple: false,
+        filters: [{ name: "Videos", extensions: ["mp4", "webm", "mov", "m4v", "ogg", "ogv"] }],
+      }),
+    );
+
+    vi.mocked(saveDialog).mockResolvedValueOnce("D:/export/demo.zip");
+    expect(await pickExportZipPath("demo.zip")).toBe("D:/export/demo.zip");
+    expect(saveDialog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        defaultPath: "demo.zip",
+        filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+      }),
+    );
+  });
+});
