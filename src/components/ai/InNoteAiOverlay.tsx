@@ -676,10 +676,12 @@ export function InNoteAiOverlay({
       setDiffHunks([]);
       setDiffStats(null);
       activeTargetRef.current = null;
+      editConversationRef.current = [];
+      lastEditTurnRef.current = null;
+      streamStartDocRef.current = null;
+      setHasRegenerableTurn(false);
       setStreamingText("");
       setIsFollowUpMode(false);
-      isAcceptingRef.current = false;
-      setIsAccepting(false);
       setEditNotice("文档已手动修改，AI 建议已重置");
     }
   }, [diffInvalidatedNonce]);
@@ -867,6 +869,37 @@ export function InNoteAiOverlay({
     onClose();
   }, [abortActiveStream, clearEditorDiff, onClose]);
 
+  // Allow Escape to close the overlay even when focus moved to ProseMirror while inspecting diffs.
+  useEffect(() => {
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key !== "Escape" ||
+        e.defaultPrevented ||
+        isAcceptingRef.current ||
+        isComposingRef.current ||
+        e.isComposing
+      ) {
+        return;
+      }
+      if (typeof document !== "undefined") {
+        const hasModalOrOtherDialog = Array.from(
+          document.querySelectorAll('[role="dialog"]'),
+        ).some(
+          (el) =>
+            el.getAttribute("aria-modal") === "true" ||
+            el.getAttribute("data-in-note-ai") !== "true",
+        );
+        if (hasModalOrOtherDialog) {
+          return;
+        }
+      }
+      e.preventDefault();
+      handleClose();
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [handleClose]);
+
   const handleModeSwitch = useCallback(
     (nextMode: InNoteAiMode) => {
       if (isAcceptingRef.current || nextMode === mode) {
@@ -949,6 +982,7 @@ export function InNoteAiOverlay({
         mode: "slash",
       };
       effectiveScope = "cursor";
+      setActiveTrigger(effectiveTrigger);
       setEditScope("cursor");
     }
 
@@ -1244,6 +1278,10 @@ export function InNoteAiOverlay({
                 const updated = [...discussMessagesRef.current, partialMsg];
                 discussMessagesRef.current = updated;
                 setDiscussMessages(updated);
+                onSaveDiscussSession?.({
+                  chatId: chatIdRef.current,
+                  messages: updated,
+                });
               }
               setStreamingDiscussText("");
               setStreamingDiscussReasoning("");
@@ -1500,17 +1538,36 @@ export function InNoteAiOverlay({
           // Ignore selection errors in headless environments
         }
 
-        setActiveTrigger({
-          selectionText: resolved.text,
-          range: node?.isTextblock
+        const isParagraphNode = Boolean(node && node.type.name === "paragraph");
+        if (isParagraphNode) {
+          setActiveTrigger({
+            selectionText: "",
+            range: { from: selFrom, to: selFrom },
+            mode: "slash",
+          });
+          setEditScope(
+            hasNonEmptyBlockAtPos(ed, selFrom) ? "paragraph" : "cursor",
+          );
+        } else {
+          const targetRange = node?.isTextblock
             ? { from: selFrom, to: selTo }
-            : { from: resolved.from, to: resolved.to },
-          mode:
-            (node?.isTextblock ? selFrom < selTo : resolved.from < resolved.to)
-              ? "selection"
-              : "slash",
-        });
-        setEditScope(nextScope);
+            : { from: resolved.from, to: resolved.to };
+          const hasNonEmptyTarget =
+            resolved.text.trim().length > 0 &&
+            targetRange.from < targetRange.to;
+          setActiveTrigger({
+            selectionText: hasNonEmptyTarget ? resolved.text : "",
+            range: targetRange,
+            mode: hasNonEmptyTarget ? "selection" : "slash",
+          });
+          setEditScope(
+            hasNonEmptyTarget
+              ? nextScope
+              : hasNonEmptyBlockAtPos(ed, targetRange.from)
+                ? "paragraph"
+                : "cursor",
+          );
+        }
         setHandoffBlockId(resolved.id);
       }
 
@@ -1607,10 +1664,12 @@ export function InNoteAiOverlay({
       onKeyDown={(e) => {
         if (
           e.key === "Escape" &&
+          !isAcceptingRef.current &&
           !isComposingRef.current &&
           !e.nativeEvent.isComposing
         ) {
           e.preventDefault();
+          e.stopPropagation();
           handleClose();
         }
       }}

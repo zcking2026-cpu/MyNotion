@@ -46,6 +46,7 @@ import {
   FolderDatabaseView,
 } from "../database/DatabaseView";
 import {
+  aiDiffDecorationPluginKey,
   clearAiDiffDecorations,
   clearEditorBlockAnchor,
   flashEditorBlockAnchor,
@@ -1647,8 +1648,11 @@ export function WorkspaceLayout({
               return false;
             }
             if (docBeforeAwait && editor.state.doc !== docBeforeAwait) {
-              clearAiDiffDecorations(editor);
-              setDiffInvalidatedNonce((prev) => prev + 1);
+              const pluginState = aiDiffDecorationPluginKey.getState(editor.state);
+              if (pluginState && pluginState.hunks.length > 0) {
+                clearAiDiffDecorations(editor);
+                setDiffInvalidatedNonce((prev) => prev + 1);
+              }
               return false;
             }
             const applied = applyInNoteDiffHunksToEditor(editor, hunks, {

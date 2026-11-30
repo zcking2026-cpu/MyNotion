@@ -8,14 +8,17 @@ import {
   createUnifiedDiff,
   parseUnifiedDiff,
 } from "../../../lib/ai/diff";
-import { applyInNoteDiffHunksToEditor } from "../../../lib/ai/inNoteDiff";
+import {
+  applyInNoteDiffHunksToEditor,
+  computeInNoteDiffHunks,
+  resolveEditTargetRange,
+} from "../../../lib/ai/inNoteDiff";
 import * as tauriApi from "../../../lib/tauri";
 import { useAiStore } from "../../../stores/aiStore";
 import { getTabEditor, useEditorStore } from "../../../stores/editorStore";
 import { useInNoteAiStore } from "../../../stores/inNoteAiStore";
 import { useVaultStore } from "../../../stores/vaultStore";
 import { aiDiffDecorationPluginKey } from "../../editor/extensions/AiDiffDecoration";
-import { applyInlineAiToEditor } from "../../editor/inlineAiApply";
 import { NotionEditor } from "../../editor/NotionEditor";
 import type { InlineAiTrigger } from "../../editor/types";
 import { WorkspaceLayout } from "../../workspace/WorkspaceLayout";
@@ -105,7 +108,7 @@ describe("InNoteAiOverlay & diff utils", () => {
     expect(wordChanges.some((c) => c.added && c.value === "new")).toBe(true);
   });
 
-  it("preserves outer list items and --- horizontal rules in inlineAiApply", async () => {
+  it("preserves outer list items and --- horizontal rules in applyInNoteDiffHunksToEditor", async () => {
     let editorInstance: Editor | null = null;
     const { rerender } = render(
       <NotionEditor
@@ -136,19 +139,25 @@ describe("InNoteAiOverlay & diff utils", () => {
     });
     expect(emptyNestedPos).not.toBeNull();
 
-    const trigger: InlineAiTrigger = {
-      selectionText: "",
-      range: { from: emptyNestedPos!, to: emptyNestedPos! },
-      mode: "slash",
-    };
+    const nestedTarget = resolveEditTargetRange(
+      editorInstance!,
+      {
+        selectionText: "",
+        range: { from: emptyNestedPos!, to: emptyNestedPos! },
+        mode: "slash",
+      },
+      "cursor",
+    );
+    const nestedDiff = computeInNoteDiffHunks(
+      editorInstance!,
+      nestedTarget,
+      "## Generated Section\n\nFollow-up body",
+    );
 
     await act(async () => {
-      applyInlineAiToEditor(
-        editorInstance!,
-        trigger,
-        "## Generated Section\n\nFollow-up body",
-        "replace",
-      );
+      applyInNoteDiffHunksToEditor(editorInstance!, nestedDiff.hunks, {
+        applyPendingAsAccepted: true,
+      });
     });
     expect(editorInstance!.state.doc.textContent).toContain("Existing item");
     expect(editorInstance!.state.doc.textContent).toContain("Generated Section");
@@ -174,13 +183,21 @@ describe("InNoteAiOverlay & diff utils", () => {
     const from = 1 + idx;
     const to = from + "REPLACE_ME".length;
 
+    const hrTarget = resolveEditTargetRange(
+      editorInstance!,
+      { selectionText: "REPLACE_ME", range: { from, to }, mode: "selection" },
+      "selection",
+    );
+    const hrDiff = computeInNoteDiffHunks(
+      editorInstance!,
+      hrTarget,
+      "---\nSection\n---",
+    );
+
     await act(async () => {
-      applyInlineAiToEditor(
-        editorInstance!,
-        { selectionText: "REPLACE_ME", range: { from, to }, mode: "selection" },
-        "---\nSection\n---",
-        "replace",
-      );
+      applyInNoteDiffHunksToEditor(editorInstance!, hrDiff.hunks, {
+        applyPendingAsAccepted: true,
+      });
     });
 
     const types = (editorInstance!.getJSON().content ?? []).map((n) => n.type);
@@ -686,6 +703,24 @@ describe("InNoteAiOverlay & diff utils", () => {
     const editInput = screen.getByLabelText("笔记修改指令") as HTMLInputElement;
     expect(editInput.value).toContain("第2段：缺少过渡");
 
+    // Visible scope pill 当前段落 is active (aria-pressed="true") and toggling 整篇笔记 <-> 当前段落 works
+    const paraPill = screen.getByRole("button", { name: /^当前段落$/i });
+    const wholePill = screen.getByRole("button", { name: /^整篇笔记$/i });
+    expect(paraPill.getAttribute("aria-pressed")).toBe("true");
+    expect(wholePill.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      fireEvent.click(wholePill);
+    });
+    expect(wholePill.getAttribute("aria-pressed")).toBe("true");
+    expect(paraPill.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      fireEvent.click(paraPill);
+    });
+    expect(paraPill.getAttribute("aria-pressed")).toBe("true");
+    expect(wholePill.getAttribute("aria-pressed")).toBe("false");
+
     // Editor selection now spans P2 content
     const { from, to } = editorInstance!.state.selection;
     expect(editorInstance!.state.doc.textBetween(from, to)).toBe("第2段原始正文");
@@ -1114,5 +1149,349 @@ describe("InNoteAiOverlay & diff utils", () => {
       expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
     });
     expect(aiDiffDecorationPluginKey.getState(ed.state)?.hunks.length ?? 0).toBe(0);
+  });
+
+  it("resets editConversationRef on manual-edit invalidation so next prompt sends fresh post-edit document text", async () => {
+    mockWorkspaceBaselineApis();
+    seedTestProvider("prov-fresh-ctx");
+
+    let callCount = 0;
+    const streamSpy = vi
+      .spyOn(tauriApi, "llmStreamChat")
+      .mockImplementation(async (req, onEvent) => {
+        callCount += 1;
+        const text =
+          callCount === 1 ? "First AI draft" : "Second AI draft after manual edit";
+        queueMicrotask(() => {
+          onEvent({ type: "text_delta", text });
+          onEvent({ type: "done", stop_reason: "stop" });
+        });
+        return req.stream_id ?? `ctx-${callCount}`;
+      });
+
+    useVaultStore.setState({
+      vaultPath: "D:/MockVault",
+      vaultHash: "hash-fresh-ctx",
+      openTabs: [
+        {
+          id: "tab-ctx",
+          relPath: "notes/ctx.md",
+          title: "Ctx",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "Initial paragraph\n",
+          savedContent: "Initial paragraph\n",
+          diskHash: "hc",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-ctx",
+      focusedPane: "primary",
+    });
+
+    render(<WorkspaceLayout />);
+    await waitFor(() => {
+      expect(getTabEditor("tab-ctx", "primary")).not.toBeNull();
+    });
+    const ed = getTabEditor("tab-ctx", "primary")!;
+
+    await act(async () => {
+      ed.chain().focus(1).run();
+      fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
+    });
+    await screen.findByRole("dialog", { name: "笔记 AI 助手" });
+
+    // Generate initial diff
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
+    });
+
+    // Manually edit the document while diff is open -> invalidates diff and clears editConversationRef
+    await act(async () => {
+      ed.chain().focus("end").insertContent(" EXTRA_USER_TEXT").run();
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/文档已手动修改，AI 建议已重置/)).toBeTruthy();
+    });
+
+    // Submit a new instruction -> must NOT send stale First AI draft as assistant history,
+    // and must include fresh post-edit EXTRA_USER_TEXT in the new single-turn prompt.
+    const editInput = screen.getByLabelText("笔记修改指令") as HTMLInputElement;
+    fireEvent.change(editInput, { target: { value: "根据最新内容润色" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "发送修改指令" }));
+    });
+
+    await waitFor(() => {
+      expect(streamSpy).toHaveBeenCalledTimes(2);
+    });
+    const secondReq = streamSpy.mock.calls[1]?.[0];
+    expect(secondReq?.messages).toHaveLength(1);
+    expect(secondReq?.messages[0]?.role).toBe("user");
+    expect(secondReq?.messages[0]?.content).toContain("EXTRA_USER_TEXT");
+    expect(secondReq?.messages[0]?.content).not.toContain("First AI draft");
+  });
+
+  it("keeps isAccepting locked during slow saveNoteVersion even if manual edit invalidates diff, releases cleanly on settle, and allows next generation", async () => {
+    mockWorkspaceBaselineApis();
+    seedTestProvider("prov-race");
+
+    let resolveSlowSave!: (val: tauriApi.NoteVersionSummary | null) => void;
+    const saveVersionSpy = vi
+      .spyOn(tauriApi, "saveNoteVersion")
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveSlowSave = resolve;
+          }),
+      );
+
+    let callIdx = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      callIdx += 1;
+      const text =
+        callIdx === 1
+          ? "Stale proposal before edit"
+          : "Fresh proposal after slow save settled";
+      queueMicrotask(() => {
+        onEvent({ type: "text_delta", text });
+        onEvent({ type: "done", stop_reason: "stop" });
+      });
+      return req.stream_id ?? `race-${callIdx}`;
+    });
+
+    useVaultStore.setState({
+      vaultPath: "D:/MockVault",
+      vaultHash: "hash-race",
+      openTabs: [
+        {
+          id: "tab-race",
+          relPath: "notes/race.md",
+          title: "Race",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "Original race paragraph\n",
+          savedContent: "Original race paragraph\n",
+          diskHash: "hr",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-race",
+      focusedPane: "primary",
+    });
+
+    render(<WorkspaceLayout />);
+    await waitFor(() => {
+      expect(getTabEditor("tab-race", "primary")).not.toBeNull();
+    });
+    const ed = getTabEditor("tab-race", "primary")!;
+
+    await act(async () => {
+      ed.chain().focus(1).run();
+      fireEvent.keyDown(ed.view.dom, { key: "j", ctrlKey: true });
+    });
+    await screen.findByRole("dialog", { name: "笔记 AI 助手" });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
+    });
+
+    // Click 采用全部修改 -> saveNoteVersion is now pending
+    fireEvent.click(screen.getByRole("button", { name: /^采用全部修改$/i }));
+    expect(saveVersionSpy).toHaveBeenCalledTimes(1);
+
+    // Manually edit doc WHILE saveNoteVersion is still pending
+    await act(async () => {
+      ed.chain().focus("end").insertContent(" MID_SAVE_EDIT").run();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/文档已手动修改，AI 建议已重置/)).toBeTruthy();
+    });
+
+    // Crucial: while saveNoteVersion is still pending, submit & presets MUST remain disabled (isAccepting still locked)
+    const editInputWhilePending = screen.getByLabelText("笔记修改指令") as HTMLInputElement;
+    expect(editInputWhilePending.disabled).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: /^扩写内容$/i }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Settle slow saveNoteVersion -> stale commit aborts cleanly, and isAccepting releases
+    await act(async () => {
+      resolveSlowSave(null);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        (screen.getByLabelText("笔记修改指令") as HTMLInputElement).disabled,
+      ).toBe(false);
+    });
+    expect(ed.getText()).toBe("Original race paragraph MID_SAVE_EDIT");
+    expect(ed.getText()).not.toContain("Stale proposal");
+
+    // Subsequent generation succeeds cleanly and commits with a fresh saveNoteVersion
+    saveVersionSpy.mockResolvedValueOnce(null);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^采用全部修改$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
+    });
+    expect(ed.getText()).toBe("Fresh proposal after slow save settled");
+  });
+
+  it("shows pressed 光标处 pill on 续写下文 from selection, closes via window Escape on ProseMirror focus, persists partial discuss on error, and resets standalone NotionEditor sessions", async () => {
+    seedTestProvider("prov-polish");
+
+    let streamSeq = 0;
+    vi.spyOn(tauriApi, "llmStreamChat").mockImplementation(async (req, onEvent) => {
+      streamSeq += 1;
+      if (streamSeq === 1) {
+        queueMicrotask(() => {
+          onEvent({ type: "text_delta", text: " continued text" });
+          onEvent({ type: "done", stop_reason: "stop" });
+        });
+      } else {
+        queueMicrotask(() => {
+          onEvent({ type: "text_delta", text: "Partial insight [[#P1|首段]]" });
+          onEvent({ type: "error", message: "Upstream reset" });
+        });
+      }
+      return req.stream_id ?? `pol-${streamSeq}`;
+    });
+
+    let editorInstance: Editor | null = null;
+    render(
+      <NotionEditor
+        notePath="notes/polish.md"
+        initialRaw={"Seed phrase\n"}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // 1. Standalone NotionEditor Ctrl+J opens InNoteAiOverlay and resets cleanly across triggers
+    await act(async () => {
+      editorInstance!.chain().focus().setTextSelection({ from: 1, to: 12 }).run();
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "j", ctrlKey: true });
+    });
+    await screen.findByRole("dialog", { name: "笔记 AI 助手" });
+    expect(
+      screen.getByRole("button", { name: /选中文本/i }).getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    // Run 续写下文 from selection -> switches activeTrigger/editScope so 光标处 pill is visible and pressed
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^续写下文$/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
+    });
+    const cursorPill = screen.getByRole("button", { name: /^光标处$/i });
+    expect(cursorPill.getAttribute("aria-pressed")).toBe("true");
+
+    // Re-triggering standalone Ctrl+J while focus is on ProseMirror resets via key={sessionId}
+    editorInstance!.view.dom.focus();
+    await act(async () => {
+      editorInstance!.chain().focus().setTextSelection({ from: 1, to: 12 }).run();
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "j", ctrlKey: true });
+    });
+    expect(screen.queryByRole("button", { name: /^采用全部修改$/i })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /选中文本/i }).getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    // 2. Pressing Escape when a modal [aria-modal="true"] is open does NOT close InNoteAiOverlay;
+    //    without a modal open, Escape on ProseMirror closes overlay and clears diff decorations.
+    const modalStub = document.createElement("div");
+    modalStub.setAttribute("role", "dialog");
+    modalStub.setAttribute("aria-modal", "true");
+    document.body.appendChild(modalStub);
+    try {
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "Escape" });
+      });
+      expect(screen.getByRole("dialog", { name: "笔记 AI 助手" })).toBeTruthy();
+    } finally {
+      modalStub.remove();
+    }
+
+    editorInstance!.view.dom.focus();
+    await act(async () => {
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "Escape" });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "笔记 AI 助手" })).toBeNull();
+    });
+    expect(
+      aiDiffDecorationPluginKey.getState(editorInstance!.state)?.hunks.length ?? 0,
+    ).toBe(0);
+
+    // 3. Discuss stream error with partial text calls onSaveDiscussSession
+    const onSaveDiscussSession = vi.fn();
+    render(
+      <InNoteAiOverlay
+        editor={editorInstance}
+        trigger={{ selectionText: "", range: { from: 1, to: 1 }, mode: "slash" }}
+        notePath="notes/polish.md"
+        initialMode="discuss"
+        onCommitDiff={vi.fn()}
+        onSaveDiscussSession={onSaveDiscussSession}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /找出段落问题/i }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Upstream reset");
+    });
+    expect(onSaveDiscussSession).toHaveBeenCalledTimes(1);
+    expect(onSaveDiscussSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messages: expect.arrayContaining([
+          expect.objectContaining({
+            role: "assistant",
+            text: "Partial insight [[#P1|首段]]",
+          }),
+        ]),
+      }),
+    );
   });
 });

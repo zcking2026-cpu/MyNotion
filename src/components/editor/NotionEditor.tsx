@@ -206,10 +206,12 @@ export function NotionEditor({
   const videoFileInputRef = useRef<HTMLInputElement | null>(null);
   const videoUrlInputRef = useRef<HTMLInputElement | null>(null);
   const [standaloneInlineAi, setStandaloneInlineAi] = useState<{
+    sessionId: number;
     trigger: InlineAiTrigger;
     anchorRect: { left: number; top: number; bottom: number } | null;
     noteContext: string;
   } | null>(null);
+  const standaloneAiSessionIdRef = useRef(0);
   const [standaloneDiffInvalidatedNonce, setStandaloneDiffInvalidatedNonce] =
     useState(0);
   const editorInstanceRef = useRef<Editor | null>(null);
@@ -228,7 +230,9 @@ export function NotionEditor({
       editorInstanceRef.current,
       ctx,
     );
+    const sessionId = ++standaloneAiSessionIdRef.current;
     setStandaloneInlineAi({
+      sessionId,
       trigger: ctx,
       anchorRect,
       noteContext,
@@ -793,6 +797,7 @@ export function NotionEditor({
 
       {standaloneInlineAi && editor && (
         <InNoteAiOverlay
+          key={standaloneInlineAi.sessionId}
           editor={editor}
           trigger={standaloneInlineAi.trigger}
           notePath={notePath}
