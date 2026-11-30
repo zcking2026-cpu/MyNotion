@@ -1538,7 +1538,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     expect(navBackSpy).toHaveBeenCalledTimes(2);
     expect(navForwardSpy).toHaveBeenCalledTimes(2);
 
-    // 6. Ctrl+J fallback opens InlineAiPopover outside ProseMirror & Accept saves pre_ai snapshot
+    // 6. Ctrl+J fallback opens InNoteAiOverlay outside ProseMirror & Accept saves pre_ai snapshot
     vi.useRealTimers();
     const titleInput = screen.getByLabelText("Page title");
     titleInput.focus();
@@ -1546,18 +1546,18 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       fireEvent.keyDown(titleInput, { key: "j", ctrlKey: true });
     });
     expect(
-      await screen.findByRole("dialog", { name: "Inline AI assistant" }),
+      await screen.findByRole("dialog", { name: "笔记 AI 助手" }),
     ).toBeTruthy();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^Write draft$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^续写下文$/i }));
     });
     await waitFor(() => {
-      expect(screen.getByText("AI output")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
     });
     const contentBeforeAccept = useVaultStore.getState().openTabs[0].content;
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^Insert$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^采用全部修改$/i }));
     });
     expect(saveVersionSpy).toHaveBeenCalledWith(
       "notes/demo.md",
@@ -1565,7 +1565,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       contentBeforeAccept,
     );
 
-    // 7. Ctrl+J does not reopen Inline AI when CommandPalette modal is open
+    // 7. Ctrl+J does not reopen InNoteAiOverlay when CommandPalette modal is open
     act(() => {
       useEditorStore.getState().setCommandPaletteOpen(true);
     });
@@ -1573,7 +1573,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       fireEvent.keyDown(window, { key: "j", ctrlKey: true });
     });
     expect(
-      screen.queryByRole("dialog", { name: "Inline AI assistant" }),
+      screen.queryByRole("dialog", { name: "笔记 AI 助手" }),
     ).toBeNull();
   });
 
@@ -1710,14 +1710,14 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       expect(screen.queryByRole("dialog")).toBeNull();
     });
 
-    // Guard C: Open InlineAiPopover ([role="dialog"]) blocks nav keys & mouse 3/4
+    // Guard C: Open InNoteAiOverlay ([role="dialog"]) blocks nav keys & mouse 3/4
     const titleInput = screen.getByLabelText("Page title");
     titleInput.focus();
     await act(async () => {
       fireEvent.keyDown(titleInput, { key: "j", ctrlKey: true });
     });
     expect(
-      await screen.findByRole("dialog", { name: "Inline AI assistant" }),
+      await screen.findByRole("dialog", { name: "笔记 AI 助手" }),
     ).toBeTruthy();
 
     fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
@@ -1727,7 +1727,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     expect(navBackSpy).not.toHaveBeenCalled();
     expect(navForwardSpy).not.toHaveBeenCalled();
 
-    // Rename currentTab.relPath while InlineAiPopover is open to prove live currentTab.relPath is used
+    // Rename currentTab.relPath while InNoteAiOverlay is open to prove live currentTab.relPath is used
     act(() => {
       useVaultStore.setState((s) => ({
         openTabs: s.openTabs.map((t) =>
@@ -1737,10 +1737,10 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^Write draft$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^扩写内容$/i }));
     });
     await waitFor(() => {
-      expect(screen.getByText("Updated AI text")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /^采用全部修改$/i })).toBeTruthy();
     });
 
     await waitFor(() => {
@@ -1750,8 +1750,8 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     const dispatchSpy = vi.spyOn(editor.view, "dispatch");
     const contentBeforeAccept = useVaultStore.getState().openTabs[0].content;
 
-    // Click Insert while saveNoteVersion is deferred
-    fireEvent.click(screen.getByRole("button", { name: /^Insert$/i }));
+    // Click 采用全部修改 while saveNoteVersion is deferred
+    fireEvent.click(screen.getByRole("button", { name: /^采用全部修改$/i }));
 
     expect(saveVersionSpy).toHaveBeenCalledTimes(1);
     expect(saveVersionSpy).toHaveBeenCalledWith(
@@ -1759,10 +1759,10 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       "pre_ai",
       contentBeforeAccept,
     );
-    // Editor dispatch & popover close must wait for saveNoteVersion to resolve first
+    // Editor dispatch & overlay close must wait for saveNoteVersion to resolve first
     expect(dispatchSpy).not.toHaveBeenCalled();
     expect(
-      screen.getByRole("dialog", { name: "Inline AI assistant" }),
+      screen.getByRole("dialog", { name: "笔记 AI 助手" }),
     ).toBeTruthy();
 
     await act(async () => {
@@ -1775,7 +1775,7 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       expect(dispatchSpy).toHaveBeenCalled();
       expect(editor.getText()).toContain("Updated AI text");
       expect(
-        screen.queryByRole("dialog", { name: "Inline AI assistant" }),
+        screen.queryByRole("dialog", { name: "笔记 AI 助手" }),
       ).toBeNull();
     });
   });

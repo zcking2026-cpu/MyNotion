@@ -1,15 +1,21 @@
 import { TextSelection } from "@tiptap/pm/state";
 import {
   AlertCircle,
+  ArrowLeft,
   Plus,
   Search,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ExternalToolExecutionOutput } from "../../lib/ai/agentLoop";
 import type { AppToolHost } from "../../lib/ai/appTools";
+import { applyInNoteDiffHunksToEditor } from "../../lib/ai/inNoteDiff";
+import { resolveAnchorBlockPos } from "../../lib/ai/noteAnchors";
 import type {
+  InNoteAiMode,
+  InNoteChatMessage,
   McpPromptItem,
   McpResourceItem,
   ToolDefinition,
@@ -26,18 +32,25 @@ import {
   registerTabEditor,
   useEditorStore,
 } from "../../stores/editorStore";
+import { useInNoteAiStore } from "../../stores/inNoteAiStore";
 import { useMcpStore } from "../../stores/mcpStore";
-import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
+import {
+  normalizeVaultPath,
+  type OpenNoteTab,
+  useVaultStore,
+} from "../../stores/vaultStore";
 import { AiWorkspaceView } from "../ai/AiWorkspaceView";
-import { InlineAiPopover } from "../ai/InlineAiPopover";
+import { InNoteAiOverlay } from "../ai/InNoteAiOverlay";
 import {
   EmbeddedDatabaseView,
   FolderDatabaseView,
 } from "../database/DatabaseView";
 import {
-  applyInlineAiToEditor,
-  extractInlineAiContext,
-} from "../editor/inlineAiApply";
+  clearAiDiffDecorations,
+  clearEditorBlockAnchor,
+  flashEditorBlockAnchor,
+} from "../editor/extensions";
+import { extractInlineAiContext } from "../editor/inlineAiApply";
 import {
   resolveWikilinkNote,
   splitWikilinkTarget,
@@ -91,6 +104,43 @@ interface InlineAiSession {
   noteContext: string;
   trigger: InlineAiTrigger;
   anchorRect: { left: number; top: number; bottom: number } | null;
+  initialMode: InNoteAiMode;
+  restoredChatId?: string | null;
+  restoredMessages?: InNoteChatMessage[] | null;
+}
+
+interface AnchorReturnChipState {
+  relPath: string;
+  tabId: string;
+  pane: "primary" | "split";
+  blockId: string;
+  chatId: string | null;
+}
+
+function hasBlockingDialogForNav(direction: "back" | "forward"): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+  if (dialogs.length === 0) {
+    return false;
+  }
+  const hasModalDialog = dialogs.some(
+    (el) => el.getAttribute("data-in-note-ai") !== "true",
+  );
+  if (hasModalDialog) {
+    return true;
+  }
+  if (direction === "forward") {
+    const vs = useVaultStore.getState();
+    if (
+      vs.navCurrent?.kind === "in_note_ai_chat" &&
+      vs.navForwardStack.length > 0
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function WorkspaceLayout({
@@ -122,6 +172,10 @@ export function WorkspaceLayout({
   const [inlineAiSession, setInlineAiSession] =
     useState<InlineAiSession | null>(null);
   const inlineAiSessionIdRef = useRef(0);
+  const [diffInvalidatedNonce, setDiffInvalidatedNonce] = useState(0);
+  const [editorReadyNonce, setEditorReadyNonce] = useState(0);
+  const [anchorReturnChip, setAnchorReturnChip] =
+    useState<AnchorReturnChipState | null>(null);
   const [addPropertyRequest, setAddPropertyRequest] = useState<{
     primary: { tabId: string; nonce: number } | null;
     split: { tabId: string; nonce: number } | null;
@@ -136,6 +190,21 @@ export function WorkspaceLayout({
   const notesCatalog = useVaultStore((s) => s.notesCatalog);
   const activeFolderView = useVaultStore((s) => s.activeFolderView);
   const aiHubOpen = useVaultStore((s) => s.aiHubOpen);
+  const pendingInNoteChatRestore = useVaultStore(
+    (s) => s.pendingInNoteChatRestore,
+  );
+  const clearPendingInNoteChatRestore = useVaultStore(
+    (s) => s.clearPendingInNoteChatRestore,
+  );
+  const pendingAnchorHighlight = useVaultStore(
+    (s) => s.pendingAnchorHighlight,
+  );
+  const clearPendingAnchorHighlight = useVaultStore(
+    (s) => s.clearPendingAnchorHighlight,
+  );
+  const jumpToNoteAnchorFromDiscuss = useVaultStore(
+    (s) => s.jumpToNoteAnchorFromDiscuss,
+  );
 
   const openNoteTab = useVaultStore((s) => s.openNoteTab);
   const openAiHub = useVaultStore((s) => s.openAiHub);
@@ -226,7 +295,15 @@ export function WorkspaceLayout({
 
   const closeInlineAiSession = useCallback(() => {
     inlineAiSessionIdRef.current += 1;
-    setInlineAiSession(null);
+    setInlineAiSession((prev) => {
+      if (prev) {
+        const ed = getTabEditor(prev.tabId, prev.pane);
+        if (ed && !ed.isDestroyed) {
+          clearAiDiffDecorations(ed);
+        }
+      }
+      return null;
+    });
   }, []);
 
   const handleTriggerInlineAi = useCallback(
@@ -238,15 +315,27 @@ export function WorkspaceLayout({
         tab.content,
       );
 
+      setAnchorReturnChip(null);
       const sessionId = ++inlineAiSessionIdRef.current;
-      setInlineAiSession({
-        sessionId,
-        tabId: tab.id,
-        pane,
-        notePath: tab.relPath,
-        noteContext,
-        trigger,
-        anchorRect,
+      setInlineAiSession((prev) => {
+        if (prev) {
+          const prevEd = getTabEditor(prev.tabId, prev.pane);
+          if (prevEd && !prevEd.isDestroyed) {
+            clearAiDiffDecorations(prevEd);
+          }
+        }
+        return {
+          sessionId,
+          tabId: tab.id,
+          pane,
+          notePath: tab.relPath,
+          noteContext,
+          trigger,
+          anchorRect,
+          initialMode: "edit",
+          restoredChatId: null,
+          restoredMessages: null,
+        };
       });
     },
     [],
@@ -310,18 +399,14 @@ export function WorkspaceLayout({
         !e.shiftKey &&
         !e.defaultPrevented &&
         !settingsOpen &&
-        !useEditorStore.getState().commandPaletteOpen &&
-        !(
-          typeof document !== "undefined" &&
-          document.querySelector('[role="dialog"]') !== null
-        )
+        !useEditorStore.getState().commandPaletteOpen
       ) {
-        if (e.key === "ArrowLeft") {
+        if (e.key === "ArrowLeft" && !hasBlockingDialogForNav("back")) {
           e.preventDefault();
           void navigateBack();
           return;
         }
-        if (e.key === "ArrowRight") {
+        if (e.key === "ArrowRight" && !hasBlockingDialogForNav("forward")) {
           e.preventDefault();
           void navigateForward();
           return;
@@ -489,8 +574,7 @@ export function WorkspaceLayout({
       if (
         settingsOpen ||
         useEditorStore.getState().commandPaletteOpen ||
-        (typeof document !== "undefined" &&
-          document.querySelector('[role="dialog"]') !== null)
+        hasBlockingDialogForNav(e.button === 3 ? "back" : "forward")
       ) {
         return;
       }
@@ -588,7 +672,7 @@ export function WorkspaceLayout({
     [createNote, notesCatalog, openNoteTab],
   );
 
-  // Close active Inline AI popover if its tab closes, vault switches, AI Hub opens, or folder Database view opens.
+  // Close active Inline AI overlay if its tab closes, vault switches, AI Hub opens, or folder Database view opens.
   useEffect(() => {
     if (!inlineAiSession) {
       return;
@@ -607,6 +691,247 @@ export function WorkspaceLayout({
     aiHubOpen,
     closeInlineAiSession,
     inlineAiSession,
+    splitTabId,
+    vaultPath,
+  ]);
+
+  // Consume pendingAnchorHighlight -> resolve block, scroll & flash highlight, show corner return chip.
+  useEffect(() => {
+    if (!pendingAnchorHighlight) {
+      return;
+    }
+    const state = useVaultStore.getState();
+    const inDbView =
+      Boolean(state.activeFolderView) &&
+      state.activeFolderView?.mode !== "documents";
+    if (!state.vaultPath || state.aiHubOpen || inDbView) {
+      return;
+    }
+
+    const targetNorm = normalizeVaultPath(
+      pendingAnchorHighlight.relPath,
+    ).toLowerCase();
+    const primary = state.openTabs.find((t) => t.id === state.activeTabId);
+    const split = state.openTabs.find((t) => t.id === state.splitTabId);
+    const candidates: Array<{
+      tab: OpenNoteTab | undefined;
+      pane: "primary" | "split";
+    }> =
+      state.focusedPane === "split"
+        ? [
+            { tab: split, pane: "split" },
+            { tab: primary, pane: "primary" },
+          ]
+        : [
+            { tab: primary, pane: "primary" },
+            { tab: split, pane: "split" },
+          ];
+    const match = candidates.find(
+      (c) =>
+        c.tab &&
+        !c.tab.isVirtual &&
+        normalizeVaultPath(c.tab.relPath).toLowerCase() === targetNorm,
+    );
+    if (!match?.tab) {
+      return;
+    }
+
+    const editor = getTabEditor(match.tab.id, match.pane);
+    if (!editor || editor.isDestroyed) {
+      return;
+    }
+
+    if (inlineAiSession) {
+      closeInlineAiSession();
+    }
+
+    const resolved = resolveAnchorBlockPos(
+      editor,
+      pendingAnchorHighlight.blockId,
+      pendingAnchorHighlight.snippet,
+    );
+    if (resolved) {
+      flashEditorBlockAnchor(editor, resolved);
+    }
+
+    const topBack = state.navBackStack.at(-1);
+    const chatIdFromBack =
+      topBack?.kind === "in_note_ai_chat" ? topBack.chatId : null;
+    const chatIdFromForwardTransition =
+      state.navCurrent?.kind === "in_note_ai_chat" &&
+      state.navForwardStack.some(
+        (e) =>
+          e.kind === "note" &&
+          e.anchorBlockId === pendingAnchorHighlight.blockId,
+      )
+        ? state.navCurrent.chatId
+        : null;
+    const resolvedChatId = chatIdFromBack ?? chatIdFromForwardTransition;
+    if (resolvedChatId) {
+      setAnchorReturnChip({
+        relPath: match.tab.relPath,
+        tabId: match.tab.id,
+        pane: match.pane,
+        blockId: resolved?.id ?? pendingAnchorHighlight.blockId,
+        chatId: resolvedChatId,
+      });
+    } else {
+      setAnchorReturnChip(null);
+    }
+
+    clearPendingAnchorHighlight();
+  }, [
+    activeFolderView,
+    activeTabId,
+    aiHubOpen,
+    clearPendingAnchorHighlight,
+    closeInlineAiSession,
+    editorReadyNonce,
+    focusedPane,
+    inlineAiSession,
+    openTabs,
+    pendingAnchorHighlight,
+    splitTabId,
+    vaultPath,
+  ]);
+
+  // Consume pendingInNoteChatRestore -> reopen InNoteAiOverlay in 对话模式 with exact saved messages.
+  useEffect(() => {
+    if (!pendingInNoteChatRestore) {
+      return;
+    }
+    const state = useVaultStore.getState();
+    const inDbView =
+      Boolean(state.activeFolderView) &&
+      state.activeFolderView?.mode !== "documents";
+    if (!state.vaultPath || state.aiHubOpen || inDbView) {
+      return;
+    }
+
+    const saved = useInNoteAiStore
+      .getState()
+      .getSession(pendingInNoteChatRestore.chatId);
+    if (!saved) {
+      setAnchorReturnChip(null);
+      clearPendingInNoteChatRestore();
+      return;
+    }
+
+    const targetNorm = normalizeVaultPath(
+      pendingInNoteChatRestore.relPath,
+    ).toLowerCase();
+    const primary = state.openTabs.find((t) => t.id === state.activeTabId);
+    const split = state.openTabs.find((t) => t.id === state.splitTabId);
+    const candidates: Array<{
+      tab: OpenNoteTab | undefined;
+      pane: "primary" | "split";
+    }> =
+      saved.pane === "split"
+        ? [
+            { tab: split, pane: "split" },
+            { tab: primary, pane: "primary" },
+          ]
+        : [
+            { tab: primary, pane: "primary" },
+            { tab: split, pane: "split" },
+          ];
+    const match = candidates.find(
+      (c) =>
+        c.tab &&
+        !c.tab.isVirtual &&
+        normalizeVaultPath(c.tab.relPath).toLowerCase() === targetNorm,
+    );
+    if (!match?.tab) {
+      return;
+    }
+
+    const editor = getTabEditor(match.tab.id, match.pane);
+    if (!editor || editor.isDestroyed) {
+      return;
+    }
+
+    clearPendingInNoteChatRestore();
+    setAnchorReturnChip(null);
+    clearEditorBlockAnchor(editor);
+
+    const { selection } = editor.state;
+    const trigger: InlineAiTrigger =
+      selection instanceof TextSelection && !selection.empty
+        ? {
+            selectionText: editor.state.doc.textBetween(
+              selection.from,
+              selection.to,
+              "\n",
+            ),
+            range: { from: selection.from, to: selection.to },
+            mode: "selection",
+          }
+        : {
+            selectionText: "",
+            range: { from: selection.from, to: selection.from },
+            mode: "slash",
+          };
+
+    const { anchorRect, noteContext } = extractInlineAiContext(
+      editor,
+      trigger,
+      match.tab.content,
+    );
+
+    const sessionId = ++inlineAiSessionIdRef.current;
+    setInlineAiSession({
+      sessionId,
+      tabId: match.tab.id,
+      pane: match.pane,
+      notePath: match.tab.relPath,
+      noteContext,
+      trigger,
+      anchorRect,
+      initialMode: "discuss",
+      restoredChatId: saved.chatId,
+      restoredMessages: saved.messages,
+    });
+  }, [
+    activeFolderView,
+    activeTabId,
+    aiHubOpen,
+    clearPendingInNoteChatRestore,
+    editorReadyNonce,
+    openTabs,
+    pendingInNoteChatRestore,
+    splitTabId,
+    vaultPath,
+  ]);
+
+  // Auto-hide corner return chip when switching notes, closing vault, opening AI Hub/DB view, or opening overlay.
+  useEffect(() => {
+    if (!anchorReturnChip) {
+      return;
+    }
+    const inDbView =
+      Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
+    if (!vaultPath || aiHubOpen || inDbView || inlineAiSession) {
+      setAnchorReturnChip(null);
+      return;
+    }
+    const currentTabId =
+      focusedPane === "split" && splitTabId ? splitTabId : activeTabId;
+    const currentTab = openTabs.find((t) => t.id === currentTabId);
+    if (
+      !currentTab ||
+      normalizeVaultPath(currentTab.relPath).toLowerCase() !==
+        normalizeVaultPath(anchorReturnChip.relPath).toLowerCase()
+    ) {
+      setAnchorReturnChip(null);
+    }
+  }, [
+    activeFolderView,
+    activeTabId,
+    aiHubOpen,
+    anchorReturnChip,
+    focusedPane,
+    inlineAiSession,
+    openTabs,
     splitTabId,
     vaultPath,
   ]);
@@ -1047,6 +1372,9 @@ export function WorkspaceLayout({
               handleTriggerInlineAi(tab, pane, trigger)
             }
             onHeadingsChange={(headings) => setHeadingsForTab(tab.id, headings)}
+            onAiDiffInvalidated={() =>
+              setDiffInvalidatedNonce((prev) => prev + 1)
+            }
             renderDatabaseBlock={
               renderDatabaseBlock ??
               ((configYaml, onChangeYaml) => (
@@ -1057,7 +1385,12 @@ export function WorkspaceLayout({
                 />
               ))
             }
-            onEditorReady={(editor) => registerTabEditor(tab.id, editor, pane)}
+            onEditorReady={(editor) => {
+              registerTabEditor(tab.id, editor, pane);
+              if (editor) {
+                setEditorReadyNonce((prev) => prev + 1);
+              }
+            }}
           />
         </div>
       </section>
@@ -1216,9 +1549,39 @@ export function WorkspaceLayout({
               </div>
             </main>
           ) : (
-            <main className="flex min-w-0 flex-1 divide-x divide-[var(--mn-border)] overflow-hidden">
+            <main className="relative flex min-w-0 flex-1 divide-x divide-[var(--mn-border)] overflow-hidden">
               {renderEditorPane(primaryTab, "primary")}
               {splitTab && renderEditorPane(splitTab, "split")}
+
+              {anchorReturnChip && !inlineAiSession && (
+                <div
+                  data-testid="anchor-return-chip"
+                  className="mn-animate-pop absolute right-5 bottom-5 z-30 inline-flex items-center overflow-hidden rounded-full border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] text-[11.5px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAnchorReturnChip(null);
+                      void navigateBack();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 transition-colors hover:bg-[var(--mn-hover)]"
+                  >
+                    <ArrowLeft
+                      className="h-3.5 w-3.5 text-[var(--mn-accent)]"
+                      strokeWidth={1.7}
+                    />
+                    <span>返回 AI 对话 · Alt+←</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="关闭返回提示"
+                    onClick={() => setAnchorReturnChip(null)}
+                    className="border-l border-[var(--mn-border)] px-2 py-1.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                  >
+                    <X className="h-3 w-3" strokeWidth={1.6} />
+                  </button>
+                </div>
+              )}
             </main>
           )}
 
@@ -1227,15 +1590,28 @@ export function WorkspaceLayout({
       </div>
 
       {inlineAiSession && (
-        <InlineAiPopover
+        <InNoteAiOverlay
           key={inlineAiSession.sessionId}
+          editor={getTabEditor(inlineAiSession.tabId, inlineAiSession.pane)}
           trigger={inlineAiSession.trigger}
           notePath={inlineAiSession.notePath}
           noteContext={inlineAiSession.noteContext}
           anchorRect={inlineAiSession.anchorRect}
-          onAccept={async (text, mode) => {
+          initialMode={inlineAiSession.initialMode}
+          restoredChatId={inlineAiSession.restoredChatId}
+          restoredMessages={inlineAiSession.restoredMessages}
+          diffInvalidatedNonce={diffInvalidatedNonce}
+          onCommitDiff={async (hunks, applyPendingAsAccepted) => {
             const capturedSession = inlineAiSession;
             const capturedSessionId = capturedSession.sessionId;
+            const preCommitEditor = getTabEditor(
+              capturedSession.tabId,
+              capturedSession.pane,
+            );
+            const docBeforeAwait =
+              preCommitEditor && !preCommitEditor.isDestroyed
+                ? preCommitEditor.state.doc
+                : null;
             const currentTab = useVaultStore
               .getState()
               .openTabs.find((t) => t.id === capturedSession.tabId);
@@ -1257,24 +1633,74 @@ export function WorkspaceLayout({
             if (
               inlineAiSessionIdRef.current !== capturedSessionId ||
               !postState.vaultPath ||
+              postState.aiHubOpen ||
               postIsDbView ||
               expectedActiveTabId !== capturedSession.tabId
             ) {
-              return;
+              return false;
             }
             const editor = getTabEditor(
               capturedSession.tabId,
               capturedSession.pane,
             );
-            if (editor && !editor.isDestroyed) {
-              applyInlineAiToEditor(
-                editor,
-                capturedSession.trigger,
-                text,
-                mode,
-              );
+            if (!editor || editor.isDestroyed) {
+              return false;
             }
+            if (docBeforeAwait && editor.state.doc !== docBeforeAwait) {
+              clearAiDiffDecorations(editor);
+              setDiffInvalidatedNonce((prev) => prev + 1);
+              return false;
+            }
+            const applied = applyInNoteDiffHunksToEditor(editor, hunks, {
+              applyPendingAsAccepted,
+            });
+            clearAiDiffDecorations(editor);
             closeInlineAiSession();
+            if (!editor.isDestroyed) {
+              editor.view.focus();
+            }
+            return applied;
+          }}
+          onSaveDiscussSession={({ chatId, messages, lastAnchorBlockId }) => {
+            const capturedSession = inlineAiSession;
+            const liveTab = useVaultStore
+              .getState()
+              .openTabs.find((t) => t.id === capturedSession.tabId);
+            const relPath = liveTab?.relPath ?? capturedSession.notePath;
+            useInNoteAiStore.getState().saveSession({
+              chatId,
+              relPath,
+              tabId: capturedSession.tabId,
+              pane: capturedSession.pane,
+              messages,
+              lastAnchorBlockId,
+              updatedAt: Date.now(),
+            });
+          }}
+          onJumpToAnchor={({ chatId, blockId, snippet, messages }) => {
+            const capturedSession = inlineAiSession;
+            const liveTab = useVaultStore
+              .getState()
+              .openTabs.find((t) => t.id === capturedSession.tabId);
+            const relPath = liveTab?.relPath ?? capturedSession.notePath;
+            useInNoteAiStore.getState().saveSession({
+              chatId,
+              relPath,
+              tabId: capturedSession.tabId,
+              pane: capturedSession.pane,
+              messages,
+              lastAnchorBlockId: blockId,
+              updatedAt: Date.now(),
+            });
+            closeInlineAiSession();
+            jumpToNoteAnchorFromDiscuss({
+              relPath,
+              tabId: capturedSession.tabId,
+              pane: capturedSession.pane,
+              chatId,
+              anchorBlockId: blockId,
+              anchorSnippet: snippet,
+            });
           }}
           onClose={() => {
             const capturedSession = inlineAiSession;

@@ -20,7 +20,8 @@ import {
   saveVaultAsset,
   setFoldState,
 } from "../../lib/tauri";
-import { InlineAiPopover } from "../ai/InlineAiPopover";
+import { applyInNoteDiffHunksToEditor } from "../../lib/ai/inNoteDiff";
+import { InNoteAiOverlay } from "../ai/InNoteAiOverlay";
 import { BubbleMenuBar } from "./BubbleMenuBar";
 import { DragHandleMenu } from "./DragHandleMenu";
 import {
@@ -36,10 +37,7 @@ import type {
   WikilinkStorage,
   WikilinkSuggestionState,
 } from "./extensions/WikilinkNode";
-import {
-  applyInlineAiToEditor,
-  extractInlineAiContext,
-} from "./inlineAiApply";
+import { extractInlineAiContext } from "./inlineAiApply";
 import {
   createSlashCommandExtension,
   SlashMenu,
@@ -212,6 +210,8 @@ export function NotionEditor({
     anchorRect: { left: number; top: number; bottom: number } | null;
     noteContext: string;
   } | null>(null);
+  const [standaloneDiffInvalidatedNonce, setStandaloneDiffInvalidatedNonce] =
+    useState(0);
   const editorInstanceRef = useRef<Editor | null>(null);
 
   slashStateRef.current = slashState;
@@ -368,6 +368,7 @@ export function NotionEditor({
           onHeadingsChangeRef.current?.(headings);
         },
         onAiDiffInvalidated: () => {
+          setStandaloneDiffInvalidatedNonce((n) => n + 1);
           onAiDiffInvalidatedRef.current?.();
         },
         slashExtension,
@@ -791,18 +792,17 @@ export function NotionEditor({
       />
 
       {standaloneInlineAi && editor && (
-        <InlineAiPopover
+        <InNoteAiOverlay
+          editor={editor}
           trigger={standaloneInlineAi.trigger}
           notePath={notePath}
           noteContext={standaloneInlineAi.noteContext}
           anchorRect={standaloneInlineAi.anchorRect}
-          onAccept={(text, mode) => {
-            applyInlineAiToEditor(
-              editor,
-              standaloneInlineAi.trigger,
-              text,
-              mode,
-            );
+          diffInvalidatedNonce={standaloneDiffInvalidatedNonce}
+          onCommitDiff={(hunks, applyPendingAsAccepted) => {
+            applyInNoteDiffHunksToEditor(editor, hunks, {
+              applyPendingAsAccepted,
+            });
             setStandaloneInlineAi(null);
           }}
           onClose={() => {
