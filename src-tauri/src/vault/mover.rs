@@ -1157,11 +1157,12 @@ fn note_stem(rel_path: &str) -> String {
 }
 
 fn strip_md_ext(rel_path: &str) -> &str {
-    if rel_path.len() > 3 && rel_path[rel_path.len() - 3..].eq_ignore_ascii_case(".md") {
-        &rel_path[..rel_path.len() - 3]
-    } else {
-        rel_path
+    if let Some(suffix_start) = rel_path.len().checked_sub(3) {
+        if suffix_start > 0 && rel_path.as_bytes()[suffix_start..].eq_ignore_ascii_case(b".md") {
+            return &rel_path[..suffix_start];
+        }
     }
+    rel_path
 }
 
 fn transform_non_fenced_lines(content: &str, mut transform: impl FnMut(&str) -> String) -> String {
@@ -2281,5 +2282,13 @@ Link by stem with alias: [[note|My Note]]
         let versions = db.list_note_versions("Docs/Guide.md").unwrap();
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].rel_path, "Docs/Guide.md");
+    }
+
+    #[test]
+    fn test_strip_md_ext_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(strip_md_ext("关于AI"), "关于AI");
+        assert_eq!(strip_md_ext("我的笔记1"), "我的笔记1");
+        assert_eq!(strip_md_ext("关于AI.MD"), "关于AI");
+        assert_eq!(strip_md_ext(".md"), ".md");
     }
 }

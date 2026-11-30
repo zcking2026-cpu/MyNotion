@@ -691,7 +691,11 @@ fn token_is_near_expiry(token: &StoredOAuthToken) -> bool {
 pub fn parse_www_authenticate(header_value: &str) -> WwwAuthenticateChallenge {
     let mut challenge = WwwAuthenticateChallenge::default();
     let trimmed = header_value.trim();
-    let rest = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bearer") {
+    let rest = if trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer"))
+    {
         trimmed[6..].trim()
     } else {
         trimmed
@@ -1505,5 +1509,12 @@ mod tests {
         let stored: StoredOAuthToken = serde_json::from_str(&stored_raw).unwrap();
         assert_eq!(stored.access_token, "access_v2");
         assert_eq!(stored.refresh_token.as_deref(), Some("refresh_v2"));
+    }
+
+    #[test]
+    fn test_parse_www_authenticate_handles_multibyte_prefix_without_panicking() {
+        // 'a' (1B) + '认' (3B) + '证' (3B): byte index 6 falls inside '证'
+        let challenge = parse_www_authenticate("a认证方案, scope=\"read\"");
+        assert_eq!(challenge.scope.as_deref(), Some("read"));
     }
 }

@@ -65,8 +65,9 @@ pub fn normalize_wikilink_target(raw_target: &str) -> String {
 }
 
 fn strip_md_extension_ci(path: &str) -> Option<&str> {
-    if path.len() > 3 && path[path.len() - 3..].eq_ignore_ascii_case(".md") {
-        Some(&path[..path.len() - 3])
+    let suffix_start = path.len().checked_sub(3)?;
+    if suffix_start > 0 && path.as_bytes()[suffix_start..].eq_ignore_ascii_case(b".md") {
+        Some(&path[..suffix_start])
     } else {
         None
     }
@@ -983,9 +984,14 @@ fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
     }
     let mut content = rest.trim();
     if let Some(pos) = content.rfind(|c: char| c != '#') {
-        let trailing = &content[pos + content[pos..].chars().next().map_or(0, char::len_utf8)..];
-        if trailing.chars().all(|c| c == '#') && content[..=pos].ends_with([' ', '\t']) {
-            content = content[..=pos].trim_end();
+        let end_of_char = pos + content[pos..].chars().next().map_or(0, char::len_utf8);
+        let before_hashes = &content[..end_of_char];
+        let trailing = &content[end_of_char..];
+        if !trailing.is_empty()
+            && trailing.chars().all(|c| c == '#')
+            && before_hashes.ends_with([' ', '\t'])
+        {
+            content = before_hashes.trim_end();
         }
     } else if content.chars().all(|c| c == '#') {
         content = "";
@@ -1407,5 +1413,58 @@ See [[target]] and [[dir/note|Alias]] for details. Also #backend inline tag.
         assert_eq!(fm["nan_val"], serde_json::Value::String(".nan".to_string()));
         assert_eq!(fm["leading_dot"], serde_json::Value::String(".5".to_string()));
         assert!(patched.ends_with("---\n\n# Numeric String Values\n\nBody.\n"));
+    }
+
+    #[test]
+    fn test_parse_atx_heading_handles_multibyte_cjk_emoji_and_closing_hashes_without_panicking() {
+        assert_eq!(
+            parse_atx_heading("# 当 AI 开始接手整项任务，我们该怎样判断它好不好用？"),
+            Some((1, "当 AI 开始接手整项任务，我们该怎样判断它好不好用？".to_string()))
+        );
+        assert_eq!(
+            parse_atx_heading("## 能读更多资料，也要找得准"),
+            Some((2, "能读更多资料，也要找得准".to_string()))
+        );
+        assert_eq!(
+            parse_atx_heading("## 中文标题带结尾井号 ##"),
+            Some((2, "中文标题带结尾井号".to_string()))
+        );
+        assert_eq!(
+            parse_atx_heading("### 标题后紧跟井号###"),
+            Some((3, "标题后紧跟井号###".to_string()))
+        );
+        assert_eq!(
+            parse_atx_heading("#### 🚀 Emoji 标题 🎉"),
+            Some((4, "🚀 Emoji 标题 🎉".to_string()))
+        );
+        assert_eq!(
+            parse_atx_heading("##### 制表符结尾\t###"),
+            Some((5, "制表符结尾".to_string()))
+        );
+        assert_eq!(parse_atx_heading("###### ###"), None);
+
+        let md = "---\ntitle: \"无标题\"\n---\n\n# 当 AI 开始接手整项任务，我们该怎样判断它好不好用？\n\n*2026 年 11 月 30 日*\n\n## 能读更多资料，也要找得准\n\n正文引用 [[架构设计]]、[[关于AI]]、[[我的笔记1|别名]] 与 [Kimi 官网](https://www.kimi.com/)。\n\n## 能调用工具，就要看完整的交付过程 ##\n";
+        let meta = extract_note_meta("无标题.md", md);
+        assert_eq!(meta.title, "无标题");
+        assert_eq!(meta.headings.len(), 3);
+        assert_eq!(meta.headings[0].level, 1);
+        assert_eq!(
+            meta.headings[0].text,
+            "当 AI 开始接手整项任务，我们该怎样判断它好不好用？"
+        );
+        assert_eq!(meta.headings[1].level, 2);
+        assert_eq!(meta.headings[1].text, "能读更多资料，也要找得准");
+        assert_eq!(meta.headings[2].level, 2);
+        assert_eq!(meta.headings[2].text, "能调用工具，就要看完整的交付过程");
+        assert_eq!(meta.wikilinks.len(), 3);
+        assert_eq!(meta.wikilinks[0].target, "架构设计");
+        assert_eq!(meta.wikilinks[1].target, "关于AI");
+        assert_eq!(meta.wikilinks[2].target, "我的笔记1");
+        assert_eq!(meta.wikilinks[2].alias.as_deref(), Some("别名"));
+
+        assert_eq!(normalize_wikilink_target("关于AI"), "关于AI");
+        assert_eq!(normalize_wikilink_target("我的笔记1"), "我的笔记1");
+        assert_eq!(normalize_wikilink_target("关于AI.MD"), "关于AI");
+        assert_eq!(normalize_wikilink_target(".md"), ".md");
     }
 }

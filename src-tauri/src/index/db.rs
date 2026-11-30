@@ -393,11 +393,12 @@ fn folder_and_stem(rel_path: &str) -> (String, String) {
 }
 
 fn strip_md_ext(rel_path: &str) -> String {
-    if rel_path.len() > 3 && rel_path[rel_path.len() - 3..].eq_ignore_ascii_case(".md") {
-        rel_path[..rel_path.len() - 3].to_string()
-    } else {
-        rel_path.to_string()
+    if let Some(suffix_start) = rel_path.len().checked_sub(3) {
+        if suffix_start > 0 && rel_path.as_bytes()[suffix_start..].eq_ignore_ascii_case(b".md") {
+            return rel_path[..suffix_start].to_string();
+        }
     }
+    rel_path.to_string()
 }
 
 /// Global AppData SQLite store (`global.sqlite`).
@@ -3547,5 +3548,30 @@ Quick scratchpad referencing [[notes/rust-async|Async Guide]].
             after_prune_all.iter().map(|v| v.id).collect::<Vec<_>>(),
             vec![v5.id]
         );
+    }
+
+    #[test]
+    fn test_strip_md_ext_and_reindex_handle_multibyte_cjk_headings_and_wikilinks() {
+        assert_eq!(strip_md_ext("关于AI"), "关于AI");
+        assert_eq!(strip_md_ext("我的笔记1"), "我的笔记1");
+        assert_eq!(strip_md_ext("关于AI.MD"), "关于AI");
+        assert_eq!(strip_md_ext(".md"), ".md");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = crate::vault::fs::VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        fs.write_note_atomic(
+            "无标题.md",
+            "---\ntitle: \"无标题\"\n---\n\n# 当 AI 开始接手整项任务，我们该怎样判断它好不好用？\n\n## 能读更多资料，也要找得准\n\n参见 [[关于AI]] 与 [[我的笔记1]]。\n",
+        )
+        .unwrap();
+        fs.write_note_atomic("关于AI.md", "# 关于AI\n\n测试正文。\n")
+            .unwrap();
+
+        let stats = db.reindex_all(&fs).unwrap();
+        assert_eq!(stats.indexed, 2);
+        let backlinks = db.get_backlinks("关于AI.md").unwrap();
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].source_rel_path, "无标题.md");
     }
 }
