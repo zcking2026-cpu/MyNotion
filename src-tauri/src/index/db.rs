@@ -280,6 +280,23 @@ pub struct ChatMessageRecord {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteVersionSummary {
+    pub id: i64,
+    pub rel_path: String,
+    pub content_hash: String,
+    pub byte_len: usize,
+    pub reason: String,
+    pub created_at: i64,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteVersionDetail {
+    pub summary: NoteVersionSummary,
+    pub content: String,
+}
+
 fn now_ms() -> i64 {
     i64::try_from(
         SystemTime::now()
@@ -292,6 +309,64 @@ fn now_ms() -> i64 {
 
 fn normalize_rel_path(path: &str) -> String {
     path.replace('\\', "/").trim_matches('/').to_string()
+}
+
+pub(crate) fn rel_paths_match(a: &str, b: &str) -> bool {
+    let na = normalize_rel_path(a);
+    let nb = normalize_rel_path(b);
+    #[cfg(windows)]
+    {
+        na.eq_ignore_ascii_case(&nb)
+    }
+    #[cfg(not(windows))]
+    {
+        na == nb
+    }
+}
+
+fn extract_version_preview(content: &str) -> String {
+    let (fm_raw, body, _) = crate::vault::parser::split_frontmatter(content);
+    let first_body_line = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    let candidate = if let Some(line) = first_body_line {
+        line.to_string()
+    } else if let Some(fm) = fm_raw {
+        let parsed = crate::vault::parser::parse_yaml_frontmatter_to_json(fm);
+        parsed
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                fm.lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    candidate.chars().take(100).collect()
+}
+
+fn row_to_version_detail(row: &rusqlite::Row<'_>) -> Result<NoteVersionDetail, rusqlite::Error> {
+    let content: String = row.get(2)?;
+    let byte_len_i64: i64 = row.get(4)?;
+    let preview = extract_version_preview(&content);
+    let summary = NoteVersionSummary {
+        id: row.get(0)?,
+        rel_path: row.get(1)?,
+        content_hash: row.get(3)?,
+        byte_len: usize::try_from(byte_len_i64).unwrap_or(0),
+        reason: row.get(5)?,
+        created_at: row.get(6)?,
+        preview,
+    };
+    Ok(NoteVersionDetail { summary, content })
 }
 
 fn normalize_folder_rel(folder: &str) -> String {
@@ -2044,6 +2119,267 @@ impl VaultDb {
         }
         Ok(())
     }
+
+    fn prune_note_versions_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        norm_rel: &str,
+        cap: usize,
+    ) -> Result<(), IndexError> {
+        let cap_i64 = i64::try_from(cap.clamp(1, 500)).unwrap_or(500);
+        tx.execute(
+            "DELETE FROM note_versions
+             WHERE rel_path = ?1
+               AND id NOT IN (
+                   SELECT id FROM note_versions
+                   WHERE rel_path = ?1
+                   ORDER BY created_at DESC, id DESC
+                   LIMIT ?2
+               )",
+            params![norm_rel, cap_i64],
+        )?;
+        Ok(())
+    }
+
+    fn insert_note_version_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        norm_rel: &str,
+        content: &str,
+        content_hash: &str,
+        reason: &str,
+        created_at: i64,
+        cap: usize,
+    ) -> Result<NoteVersionSummary, IndexError> {
+        let byte_len = content.len();
+        let byte_len_i64 = i64::try_from(byte_len).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO note_versions (
+                rel_path, content, content_hash, byte_len, reason, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                norm_rel,
+                content,
+                content_hash,
+                byte_len_i64,
+                reason,
+                created_at
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        Self::prune_note_versions_in_tx(tx, norm_rel, cap)?;
+        Ok(NoteVersionSummary {
+            id,
+            rel_path: norm_rel.to_string(),
+            content_hash: content_hash.to_string(),
+            byte_len,
+            reason: reason.to_string(),
+            created_at,
+            preview: extract_version_preview(content),
+        })
+    }
+
+    /// Persist a deduplicated version snapshot for `rel_path`, pruning oldest rows beyond `max_versions`.
+    pub fn save_note_version(
+        &self,
+        rel_path: &str,
+        content: &str,
+        content_hash: &str,
+        reason: &str,
+        max_versions: usize,
+    ) -> Result<Option<NoteVersionSummary>, IndexError> {
+        let norm_rel = normalize_rel_path(rel_path);
+        if norm_rel.is_empty() {
+            return Err(IndexError::Vault(VaultError::InvalidPath(
+                "note path cannot be empty".to_string(),
+            )));
+        }
+        let clean_reason = {
+            let trimmed = reason.trim();
+            if trimmed.is_empty() {
+                "manual"
+            } else {
+                trimmed
+            }
+        };
+        let cap = max_versions.clamp(1, 500);
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let latest_hash: Option<String> = tx
+            .query_row(
+                "SELECT content_hash FROM note_versions
+                 WHERE rel_path = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                params![norm_rel],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if latest_hash.as_deref() == Some(content_hash) {
+            return Ok(None);
+        }
+
+        let summary = Self::insert_note_version_in_tx(
+            &tx,
+            &norm_rel,
+            content,
+            content_hash,
+            clean_reason,
+            now_ms(),
+            cap,
+        )?;
+        tx.commit()?;
+        Ok(Some(summary))
+    }
+
+    /// Conditionally persist a `"checkpoint"` version for non-empty notes when no version exists
+    /// or `min_interval_ms` has elapsed since the latest version and `content_hash` differs.
+    pub fn maybe_save_checkpoint_version(
+        &self,
+        rel_path: &str,
+        content: &str,
+        content_hash: &str,
+        min_interval_ms: i64,
+        max_versions: usize,
+    ) -> Result<Option<NoteVersionSummary>, IndexError> {
+        let norm_rel = normalize_rel_path(rel_path);
+        if norm_rel.is_empty() {
+            return Err(IndexError::Vault(VaultError::InvalidPath(
+                "note path cannot be empty".to_string(),
+            )));
+        }
+        if content.trim().is_empty() {
+            return Ok(None);
+        }
+        let cap = max_versions.clamp(1, 500);
+        let min_interval = min_interval_ms.max(0);
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let latest: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT content_hash, created_at FROM note_versions
+                 WHERE rel_path = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                params![norm_rel],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+
+        let ts = now_ms();
+        if let Some((latest_hash, latest_created_at)) = latest {
+            if latest_hash == content_hash {
+                return Ok(None);
+            }
+            if ts.saturating_sub(latest_created_at) < min_interval {
+                return Ok(None);
+            }
+        }
+
+        let summary = Self::insert_note_version_in_tx(
+            &tx,
+            &norm_rel,
+            content,
+            content_hash,
+            "checkpoint",
+            ts,
+            cap,
+        )?;
+        tx.commit()?;
+        Ok(Some(summary))
+    }
+
+    /// List version summaries for `rel_path`, newest first.
+    pub fn list_note_versions(
+        &self,
+        rel_path: &str,
+    ) -> Result<Vec<NoteVersionSummary>, IndexError> {
+        let norm_rel = normalize_rel_path(rel_path);
+        if norm_rel.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, rel_path, content, content_hash, byte_len, reason, created_at
+             FROM note_versions
+             WHERE rel_path = ?1
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![norm_rel], |row| {
+                row_to_version_detail(row).map(|d| d.summary)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Fetch full version content and metadata by `version_id`.
+    pub fn get_note_version(
+        &self,
+        version_id: i64,
+    ) -> Result<Option<NoteVersionDetail>, IndexError> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT id, rel_path, content, content_hash, byte_len, reason, created_at
+             FROM note_versions
+             WHERE id = ?1",
+            params![version_id],
+            row_to_version_detail,
+        )
+        .optional()
+        .map_err(IndexError::from)
+    }
+
+    /// Delete a single version row by `version_id`.
+    pub fn delete_note_version(&self, version_id: i64) -> Result<(), IndexError> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM note_versions WHERE id = ?1", params![version_id])?;
+        Ok(())
+    }
+
+    /// Migrate persisted version history rows when a note is moved or renamed.
+    pub fn migrate_note_versions_path(
+        &self,
+        from_rel: &str,
+        to_rel: &str,
+    ) -> Result<(), IndexError> {
+        let norm_from = normalize_rel_path(from_rel);
+        let norm_to = normalize_rel_path(to_rel);
+        if norm_from.is_empty() || norm_to.is_empty() || norm_from == norm_to {
+            return Ok(());
+        }
+        let conn = self.lock_conn();
+        #[cfg(windows)]
+        conn.execute(
+            "UPDATE note_versions SET rel_path = ?2 WHERE lower(rel_path) = lower(?1)",
+            params![norm_from, norm_to],
+        )?;
+        #[cfg(not(windows))]
+        conn.execute(
+            "UPDATE note_versions SET rel_path = ?2 WHERE rel_path = ?1",
+            params![norm_from, norm_to],
+        )?;
+        Ok(())
+    }
+
+    /// Enforce `max_versions` FIFO retention cap across all notes in `note_versions`.
+    pub fn prune_all_note_versions(&self, max_versions: usize) -> Result<(), IndexError> {
+        let cap = max_versions.clamp(1, 500);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let paths: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT rel_path FROM note_versions")?;
+            let collected = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            collected
+        };
+        for rel_path in paths {
+            Self::prune_note_versions_in_tx(&tx, &rel_path, cap)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn build_fts_query(raw: &str) -> Option<String> {
@@ -2904,5 +3240,234 @@ Quick scratchpad referencing [[notes/rust-async|Async Guide]].
                 .as_deref(),
             Some(similar_schema)
         );
+    }
+
+    #[test]
+    fn test_note_versions_dedupe_fifo_cap_checkpoint_and_path_migration() {
+        let db = VaultDb::open_in_memory().unwrap();
+
+        // Save 4 distinct versions for "notes/a.md" with max_versions = 3
+        let v1 = db
+            .save_note_version("notes/a.md", "v1 body", "h1", "manual", 3)
+            .unwrap()
+            .expect("v1 saved");
+        assert_eq!(v1.rel_path, "notes/a.md");
+        assert_eq!(v1.byte_len, "v1 body".len());
+        assert_eq!(v1.preview, "v1 body");
+
+        let v2 = db
+            .save_note_version("notes/a.md", "v2 body", "h2", "manual", 3)
+            .unwrap()
+            .expect("v2 saved");
+        let v3 = db
+            .save_note_version("notes/a.md", "v3 body", "h3", "manual", 3)
+            .unwrap()
+            .expect("v3 saved");
+        let v4 = db
+            .save_note_version("notes/a.md", "v4 body", "h4", "manual", 3)
+            .unwrap()
+            .expect("v4 saved");
+
+        let list = db.list_note_versions("notes/a.md").unwrap();
+        assert_eq!(list.len(), 3);
+        // Newest first, oldest (v1) pruned
+        assert_eq!(
+            list.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![v4.id, v3.id, v2.id]
+        );
+        assert!(db.get_note_version(v1.id).unwrap().is_none());
+
+        // Consecutive identical content_hash is deduplicated (Ok(None), count unchanged)
+        let dup = db
+            .save_note_version("notes/a.md", "v4 body", "h4", "manual", 3)
+            .unwrap();
+        assert!(dup.is_none());
+        assert_eq!(db.list_note_versions("notes/a.md").unwrap().len(), 3);
+
+        // maybe_save_checkpoint_version: skips empty content
+        let empty_cp = db
+            .maybe_save_checkpoint_version("notes/cp.md", "   \n ", "h_empty", 180_000, 10)
+            .unwrap();
+        assert!(empty_cp.is_none());
+
+        // Saves first checkpoint when 0 versions exist for non-empty content
+        let cp1 = db
+            .maybe_save_checkpoint_version(
+                "notes/cp.md",
+                "---\ntitle: CP\n---\n\nFirst checkpoint line",
+                "h_cp1",
+                180_000,
+                10,
+            )
+            .unwrap()
+            .expect("initial checkpoint saved");
+        assert_eq!(cp1.reason, "checkpoint");
+        assert_eq!(cp1.preview, "First checkpoint line");
+
+        // Skips within 180_000ms interval even if hash changed
+        let cp_skipped = db
+            .maybe_save_checkpoint_version(
+                "notes/cp.md",
+                "---\ntitle: CP\n---\n\nSecond checkpoint line",
+                "h_cp2",
+                180_000,
+                10,
+            )
+            .unwrap();
+        assert!(cp_skipped.is_none());
+
+        // Backdate cp1 created_at by 180_001ms to simulate interval elapsed
+        {
+            let conn = db.lock_conn();
+            conn.execute(
+                "UPDATE note_versions SET created_at = created_at - 180001 WHERE id = ?1",
+                params![cp1.id],
+            )
+            .unwrap();
+        }
+        let cp2 = db
+            .maybe_save_checkpoint_version(
+                "notes/cp.md",
+                "---\ntitle: CP\n---\n\nSecond checkpoint line",
+                "h_cp2",
+                180_000,
+                10,
+            )
+            .unwrap()
+            .expect("checkpoint saved once interval passes");
+        assert_eq!(cp2.reason, "checkpoint");
+        assert_eq!(db.list_note_versions("notes/cp.md").unwrap().len(), 2);
+
+        // Migrate path moves all versions and empties old path
+        db.migrate_note_versions_path("notes/a.md", "docs/b.md")
+            .unwrap();
+        assert!(db.list_note_versions("notes/a.md").unwrap().is_empty());
+        let migrated = db.list_note_versions("docs/b.md").unwrap();
+        assert_eq!(migrated.len(), 3);
+        assert!(migrated.iter().all(|v| v.rel_path == "docs/b.md"));
+
+        // prune_all_note_versions(2) trims each note to at most 2 newest rows
+        db.prune_all_note_versions(2).unwrap();
+        let after_prune_b = db.list_note_versions("docs/b.md").unwrap();
+        assert_eq!(after_prune_b.len(), 2);
+        assert_eq!(
+            after_prune_b.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![v4.id, v3.id]
+        );
+        assert_eq!(db.list_note_versions("notes/cp.md").unwrap().len(), 2);
+
+        // delete_note_version deletes targeted row cleanly
+        db.delete_note_version(v3.id).unwrap();
+        let remaining_b = db.list_note_versions("docs/b.md").unwrap();
+        assert_eq!(remaining_b.len(), 1);
+        assert_eq!(remaining_b[0].id, v4.id);
+
+        // Preview truncates cleanly to 100 Unicode scalar chars without panic
+        let long_line = "中".repeat(120);
+        let long_v = db
+            .save_note_version(
+                "notes/unicode.md",
+                &format!("---\ntitle: Uni\n---\n\n{long_line}\nSecond"),
+                "h_uni",
+                "manual",
+                30,
+            )
+            .unwrap()
+            .expect("unicode version saved");
+        assert_eq!(long_v.preview.chars().count(), 100);
+    }
+
+    #[test]
+    fn test_vault_schema_v1_migrates_to_v2_without_losing_rows() {
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("index.sqlite");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE notes (
+                    rel_path TEXT PRIMARY KEY,
+                    file_stem TEXT NOT NULL,
+                    folder_rel TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    icon TEXT,
+                    frontmatter_json TEXT NOT NULL DEFAULT '{}',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    plain_text TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL,
+                    mtime_ms INTEGER NOT NULL,
+                    indexed_at INTEGER NOT NULL
+                );
+                CREATE VIRTUAL TABLE notes_fts USING fts5(
+                    rel_path UNINDEXED,
+                    title,
+                    tags,
+                    headings,
+                    plain_text,
+                    tokenize='unicode61'
+                );
+                CREATE TABLE headings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rel_path TEXT NOT NULL REFERENCES notes(rel_path) ON DELETE CASCADE,
+                    level INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    line_no INTEGER NOT NULL
+                );
+                CREATE TABLE folder_views (
+                    folder_rel TEXT PRIMARY KEY,
+                    schema_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO notes (
+                    rel_path, file_stem, folder_rel, title, icon,
+                    frontmatter_json, tags_json, plain_text, content_hash, mtime_ms, indexed_at
+                ) VALUES (
+                    'notes/legacy.md', 'legacy', 'notes', 'Legacy Note', NULL,
+                    '{}', '[\"rust\"]', 'calls write_note_atomic helper', 'h_legacy', 1000, 1000
+                );
+                INSERT INTO headings (rel_path, level, text, slug, line_no)
+                VALUES ('notes/legacy.md', 1, 'Legacy Heading', 'legacy-heading', 1);
+                INSERT INTO notes_fts (rel_path, title, tags, headings, plain_text)
+                VALUES ('notes/legacy.md', 'Legacy Note', 'rust', 'Legacy Heading', 'calls write_note_atomic helper');
+                INSERT INTO folder_views (folder_rel, schema_json, updated_at)
+                VALUES ('notes', '{\"view\":\"table\"}', 1000);
+                PRAGMA user_version = 1;
+                ",
+            )
+            .unwrap();
+        }
+
+        let db = VaultDb::open(&db_path).unwrap();
+        {
+            let conn = db.lock_conn();
+            let user_ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(user_ver, crate::index::schema::VAULT_SCHEMA_VERSION);
+        }
+
+        // Existing rows in notes and folder_views are preserved
+        assert_eq!(db.note_count().unwrap(), 1);
+        assert_eq!(
+            db.get_folder_view_schema("notes").unwrap().as_deref(),
+            Some(r#"{"view":"table"}"#)
+        );
+        // Rebuilt FTS5 supports underscore queries on migrated rows
+        let hits = db
+            .search_notes(SearchQuery {
+                text: Some("write_note_atomic".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rel_path, "notes/legacy.md");
+
+        // note_versions table is ready for inserts
+        let saved = db
+            .save_note_version("notes/legacy.md", "legacy body", "h_legacy", "manual", 30)
+            .unwrap();
+        assert!(saved.is_some());
     }
 }

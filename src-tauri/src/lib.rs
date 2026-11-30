@@ -78,14 +78,16 @@ impl Default for AppState {
 
 pub mod commands {
     use crate::ai::{
-        execute_vault_tool_with_deps, list_vault_tool_definitions as list_vault_tools_impl,
+        execute_vault_tool_with_max_versions, list_vault_tool_definitions as list_vault_tools_impl,
         revert_ai_snapshot_with_deps, VaultToolDefinition, VaultToolResult,
     };
     use crate::app_paths::{sha256_hex, AppPaths};
+    use crate::index::db::rel_paths_match;
     use crate::index::{
         ApprovalPolicy, BacklinkHit, ChatMessageRecord, ChatSessionRecord, DatabaseQuery,
-        DatabaseRow, DatabaseViewSchema, LlmProviderRecord, McpVaultOverrideRecord, RecentVault,
-        SearchHit, SearchQuery, TaskFilter, TaskItem, ToolApprovalRecord, VaultDb,
+        DatabaseRow, DatabaseViewSchema, GlobalDb, LlmProviderRecord, McpVaultOverrideRecord,
+        NoteVersionDetail, NoteVersionSummary, RecentVault, SearchHit, SearchQuery, TaskFilter,
+        TaskItem, ToolApprovalRecord, VaultDb,
     };
     use crate::llm::{
         delete_llm_provider_impl, list_llm_providers_impl, llm_abort_stream_impl,
@@ -96,6 +98,7 @@ pub mod commands {
         export_mcp_servers_json, McpCapabilitiesSnapshot, McpGetPromptResult,
         McpReadResourceResult, McpServerStatusInfo, McpToolCallResult,
     };
+    use crate::vault::fs::is_markdown_filename;
     use crate::vault::{
         apply_move_plan, extract_note_meta, fetch_bookmark_metadata as fetch_bookmark_impl,
         move_page_subtree as move_page_subtree_impl, patch_yaml_frontmatter, plan_move_or_rename,
@@ -109,6 +112,23 @@ pub mod commands {
     use std::path::PathBuf;
     use tauri::ipc::Channel;
     use tauri::{AppHandle, Emitter, Manager, State};
+
+    const VERSION_RETENTION_SETTING_KEY: &str = "versions.max_per_note";
+    const DEFAULT_MAX_VERSIONS: usize = 30;
+    const MIN_MAX_VERSIONS: usize = 5;
+    const MAX_MAX_VERSIONS: usize = 200;
+    const CHECKPOINT_MIN_INTERVAL_MS: i64 = 180_000;
+
+    /// Read the per-note version retention limit from `global.sqlite` (default 30, clamped 5..=200).
+    pub fn read_max_versions(global_db: &GlobalDb) -> usize {
+        global_db
+            .get_setting(VERSION_RETENTION_SETTING_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_VERSIONS)
+            .clamp(MIN_MAX_VERSIONS, MAX_MAX_VERSIONS)
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
     pub struct AppHealthInfo {
@@ -169,8 +189,8 @@ pub mod commands {
         active_fs(&state)?.read_note(&rel_path)
     }
 
-    /// Atomically write a Markdown note while suppressing self-write watcher echoes
-    /// and updating the SQLite + FTS5 index.
+    /// Atomically write a Markdown note while suppressing self-write watcher echoes,
+    /// updating the SQLite + FTS5 index, and recording periodic `"checkpoint"` snapshots.
     #[tauri::command]
     pub fn write_note_file(
         rel_path: String,
@@ -178,10 +198,84 @@ pub mod commands {
         state: State<'_, AppState>,
     ) -> Result<WriteReceipt, VaultError> {
         let (fs, db) = active_fs_and_db(&state)?;
-        let receipt = write_note_with_tracking(&fs, &state.self_writes, &rel_path, &content)?;
-        let meta = extract_note_meta(&receipt.rel_path, &content);
-        db.index_note(&meta, &receipt.hash, receipt.mtime_ms)?;
-        Ok(receipt)
+        write_note_file_with_deps(
+            &fs,
+            &db,
+            &state.self_writes,
+            &state.global_db,
+            &rel_path,
+            &content,
+        )
+    }
+
+    /// List version history summaries for a Vault note, newest first.
+    #[tauri::command]
+    pub fn list_note_versions(
+        rel_path: String,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<NoteVersionSummary>, VaultError> {
+        let (fs, db) = active_fs_and_db(&state)?;
+        list_note_versions_with_deps(&fs, &db, &rel_path)
+    }
+
+    /// Fetch full version content and metadata by `version_id`.
+    #[tauri::command]
+    pub fn get_note_version(
+        version_id: i64,
+        state: State<'_, AppState>,
+    ) -> Result<Option<NoteVersionDetail>, VaultError> {
+        Ok(active_db(&state)?.get_note_version(version_id)?)
+    }
+
+    /// Save a version snapshot for `rel_path` from either an explicit in-memory buffer or disk.
+    #[tauri::command]
+    pub fn save_note_version(
+        rel_path: String,
+        reason: String,
+        content: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<Option<NoteVersionSummary>, VaultError> {
+        let (fs, db) = active_fs_and_db(&state)?;
+        save_note_version_with_deps(&fs, &db, &state.global_db, &rel_path, &reason, content)
+    }
+
+    /// Snapshot current disk content as `"pre_restore"` and restore the chosen `version_id`
+    /// atomically with self-write tracking and SQLite re-index.
+    #[tauri::command]
+    pub fn restore_note_version(
+        rel_path: String,
+        version_id: i64,
+        state: State<'_, AppState>,
+    ) -> Result<NoteFileContent, VaultError> {
+        let (fs, db) = active_fs_and_db(&state)?;
+        restore_note_version_with_deps(
+            &fs,
+            &db,
+            &state.self_writes,
+            &state.global_db,
+            &rel_path,
+            version_id,
+        )
+    }
+
+    /// Delete a specific version snapshot by `version_id`.
+    #[tauri::command]
+    pub fn delete_note_version(
+        version_id: i64,
+        state: State<'_, AppState>,
+    ) -> Result<(), VaultError> {
+        active_db(&state)?.delete_note_version(version_id)?;
+        Ok(())
+    }
+
+    /// Persist the global per-note version retention cap (`5..=200`) and prune the active Vault.
+    #[tauri::command]
+    pub fn set_version_retention_limit(
+        max_versions: usize,
+        state: State<'_, AppState>,
+    ) -> Result<usize, VaultError> {
+        let maybe_db = active_db(&state).ok();
+        set_version_retention_limit_with_deps(&state.global_db, maybe_db.as_ref(), max_versions)
     }
 
     /// Create a new note inside `dir_rel` with a collision-safe filename from `title`
@@ -485,7 +579,8 @@ pub mod commands {
         state: State<'_, AppState>,
     ) -> Result<VaultToolResult, String> {
         let (fs, db) = active_fs_and_db(&state).map_err(|err| err.to_string())?;
-        execute_vault_tool_with_deps(
+        let max_versions = read_max_versions(&state.global_db);
+        execute_vault_tool_with_max_versions(
             &fs,
             &db,
             &state.self_writes,
@@ -493,6 +588,7 @@ pub mod commands {
             &name,
             args,
             preview_only,
+            max_versions,
         )
     }
 
@@ -1044,8 +1140,140 @@ pub mod commands {
                 db.index_note(&meta, &written.hash, written.mtime_ms)?;
             }
         }
+        db.migrate_note_versions_path(&receipt.from_rel, &receipt.to_rel)?;
 
         Ok(receipt)
+    }
+
+    fn validate_version_note_path(fs: &VaultFs, rel_path: &str) -> Result<String, VaultError> {
+        let (_, norm) = fs.resolve_safe(rel_path)?;
+        if norm.is_empty() || !is_markdown_filename(&norm) {
+            return Err(VaultError::InvalidPath(format!(
+                "note path must be a non-empty .md path: '{rel_path}'"
+            )));
+        }
+        Ok(norm)
+    }
+
+    pub fn write_note_file_with_deps(
+        fs: &VaultFs,
+        db: &VaultDb,
+        self_writes: &SelfWriteTracker,
+        global_db: &GlobalDb,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<WriteReceipt, VaultError> {
+        let receipt = write_note_with_tracking(fs, self_writes, rel_path, content)?;
+        let meta = extract_note_meta(&receipt.rel_path, content);
+        db.index_note(&meta, &receipt.hash, receipt.mtime_ms)?;
+        let max_versions = read_max_versions(global_db);
+        db.maybe_save_checkpoint_version(
+            &receipt.rel_path,
+            content,
+            &receipt.hash,
+            CHECKPOINT_MIN_INTERVAL_MS,
+            max_versions,
+        )?;
+        Ok(receipt)
+    }
+
+    pub fn list_note_versions_with_deps(
+        fs: &VaultFs,
+        db: &VaultDb,
+        rel_path: &str,
+    ) -> Result<Vec<NoteVersionSummary>, VaultError> {
+        let norm = validate_version_note_path(fs, rel_path)?;
+        Ok(db.list_note_versions(&norm)?)
+    }
+
+    pub fn save_note_version_with_deps(
+        fs: &VaultFs,
+        db: &VaultDb,
+        global_db: &GlobalDb,
+        rel_path: &str,
+        reason: &str,
+        content: Option<String>,
+    ) -> Result<Option<NoteVersionSummary>, VaultError> {
+        let norm = validate_version_note_path(fs, rel_path)?;
+        let clean_reason = reason.trim();
+        if clean_reason.is_empty() {
+            return Err(VaultError::InvalidPath(
+                "version reason cannot be empty".to_string(),
+            ));
+        }
+
+        let (final_rel, raw_content, hash) = match content {
+            Some(raw) => {
+                let hash = sha256_hex(raw.as_bytes());
+                (norm, raw, hash)
+            }
+            None => {
+                let note = fs.read_note(&norm)?;
+                (note.rel_path, note.content, note.hash)
+            }
+        };
+
+        let max_versions = read_max_versions(global_db);
+        Ok(db.save_note_version(&final_rel, &raw_content, &hash, clean_reason, max_versions)?)
+    }
+
+    pub fn restore_note_version_with_deps(
+        fs: &VaultFs,
+        db: &VaultDb,
+        self_writes: &SelfWriteTracker,
+        global_db: &GlobalDb,
+        rel_path: &str,
+        version_id: i64,
+    ) -> Result<NoteFileContent, VaultError> {
+        let norm = validate_version_note_path(fs, rel_path)?;
+        let detail = db
+            .get_note_version(version_id)?
+            .ok_or_else(|| VaultError::NotFound(format!("note version {version_id} not found")))?;
+        if !rel_paths_match(&detail.summary.rel_path, &norm) {
+            return Err(VaultError::InvalidPath(format!(
+                "version {version_id} belongs to '{}', not '{norm}'",
+                detail.summary.rel_path
+            )));
+        }
+
+        let max_versions = read_max_versions(global_db);
+        match fs.read_note(&norm) {
+            Ok(current_note) => {
+                db.save_note_version(
+                    &current_note.rel_path,
+                    &current_note.content,
+                    &current_note.hash,
+                    "pre_restore",
+                    max_versions,
+                )?;
+            }
+            Err(VaultError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+
+        let receipt = write_note_with_tracking(fs, self_writes, &norm, &detail.content)?;
+        let meta = extract_note_meta(&receipt.rel_path, &detail.content);
+        db.index_note(&meta, &receipt.hash, receipt.mtime_ms)?;
+
+        Ok(NoteFileContent {
+            rel_path: receipt.rel_path,
+            content: detail.content,
+            hash: receipt.hash,
+            mtime_ms: receipt.mtime_ms,
+        })
+    }
+
+    pub fn set_version_retention_limit_with_deps(
+        global_db: &GlobalDb,
+        active_vault_db: Option<&VaultDb>,
+        max_versions: usize,
+    ) -> Result<usize, VaultError> {
+        let clamped = max_versions.clamp(MIN_MAX_VERSIONS, MAX_MAX_VERSIONS);
+        global_db.set_setting(VERSION_RETENTION_SETTING_KEY, &clamped.to_string())?;
+        if let Some(db) = active_vault_db {
+            db.prune_all_note_versions(clamped)?;
+        }
+        Ok(clamped)
     }
 
     pub fn build_default_note_content(title: &str) -> String {
@@ -1070,17 +1298,19 @@ pub use commands::{
     app_health, apply_move_note, chat_append_message, chat_create_session, chat_delete_session,
     chat_list_messages, chat_list_sessions, chat_rename_session, chat_update_message,
     chat_update_session_provider, create_folder, create_note_file, create_starter_vault,
-    delete_llm_provider, delete_vault_entry, execute_vault_tool, extract_tasks,
-    fetch_bookmark_metadata, get_backlinks, get_fold_state, get_folder_view_schema,
-    get_global_setting, get_recent_vaults, get_tool_approval_policy, list_llm_providers,
+    delete_llm_provider, delete_note_version, delete_vault_entry, execute_vault_tool,
+    extract_tasks, fetch_bookmark_metadata, get_backlinks, get_fold_state,
+    get_folder_view_schema, get_global_setting, get_note_version, get_recent_vaults,
+    get_tool_approval_policy, list_llm_providers, list_note_versions,
     list_tool_approval_policies, list_vault_tool_definitions, list_vault_tree, llm_abort_stream,
     llm_stream_chat, llm_test_connection, mcp_call_tool, mcp_connect, mcp_disconnect,
     mcp_get_config_json, mcp_get_prompt, mcp_get_vault_overrides, mcp_list_capabilities,
     mcp_list_servers, mcp_oauth_login, mcp_oauth_logout, mcp_read_resource, mcp_save_config_json,
     mcp_set_vault_override, move_page_subtree, open_vault, patch_note_frontmatter, plan_move_note,
-    query_database_notes, read_note_file, revert_ai_snapshot, save_folder_view_schema,
-    save_llm_provider, save_vault_asset, search_notes, set_fold_state, set_global_setting,
-    set_tool_approval_policy, write_note_file, AppHealthInfo, VaultInfo,
+    query_database_notes, read_note_file, restore_note_version, revert_ai_snapshot,
+    save_folder_view_schema, save_llm_provider, save_note_version, save_vault_asset, search_notes,
+    set_fold_state, set_global_setting, set_tool_approval_policy, set_version_retention_limit,
+    write_note_file, AppHealthInfo, VaultInfo,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1100,6 +1330,12 @@ pub fn run() {
             commands::create_folder,
             commands::delete_vault_entry,
             commands::save_vault_asset,
+            commands::list_note_versions,
+            commands::get_note_version,
+            commands::save_note_version,
+            commands::restore_note_version,
+            commands::delete_note_version,
+            commands::set_version_retention_limit,
             commands::search_notes,
             commands::get_backlinks,
             commands::extract_tasks,
@@ -1211,6 +1447,15 @@ mod tests {
         fs.write_note_atomic("home.md", "Link [[sub/alpha]]\n")
             .unwrap();
         db.reindex_all(&fs).unwrap();
+        commands::save_note_version_with_deps(
+            &fs,
+            &db,
+            &state.global_db,
+            "sub/alpha.md",
+            "manual",
+            None,
+        )
+        .unwrap();
 
         let plan = plan_move_or_rename(&fs, &db, "sub/alpha.md", "alpha.md").unwrap();
         let receipt =
@@ -1223,6 +1468,8 @@ mod tests {
             .is_suppressed("alpha.md", &receipt.updated_files[0].hash));
         assert_eq!(db.get_backlinks("alpha.md").unwrap().len(), 1);
         assert!(db.get_backlinks("sub/alpha.md").unwrap().is_empty());
+        assert!(db.list_note_versions("sub/alpha.md").unwrap().is_empty());
+        assert_eq!(db.list_note_versions("alpha.md").unwrap().len(), 1);
 
         // Watcher event sync
         fs.write_note_atomic("external.md", "# External\n[[alpha]]\n")
@@ -1505,5 +1752,158 @@ mod tests {
         }
         assert_eq!(db.get_backlinks("Handbook.md").unwrap().len(), 2);
         assert!(db.get_backlinks("Guide.md").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_save_note_version_in_memory_and_restore_creates_pre_restore_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let app_dir = tmp.path().join("appdata");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        let state = AppState::new(AppPaths::new(app_dir));
+        let fs = VaultFs::open(vault_dir).unwrap();
+        let vault_data_dir = state.app_paths.ensure_vault_dir(fs.root()).unwrap();
+        let db = VaultDb::open(&vault_data_dir.join("index.sqlite")).unwrap();
+
+        fs.write_note_atomic("doc.md", "v1").unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        // Save "manual" version reading from disk (content = None)
+        let v1 = commands::save_note_version_with_deps(
+            &fs,
+            &db,
+            &state.global_db,
+            "doc.md",
+            "manual",
+            None,
+        )
+        .unwrap()
+        .expect("v1 saved");
+        assert_eq!(v1.reason, "manual");
+
+        // Overwrite disk with v2, then save "pre_reload" using in-memory buffer directly
+        fs.write_note_atomic("doc.md", "v2").unwrap();
+        let pre_reload = commands::save_note_version_with_deps(
+            &fs,
+            &db,
+            &state.global_db,
+            "doc.md",
+            "pre_reload",
+            Some("unsaved local draft".to_string()),
+        )
+        .unwrap()
+        .expect("pre_reload saved");
+        assert_eq!(pre_reload.reason, "pre_reload");
+        assert_eq!(pre_reload.byte_len, "unsaved local draft".len());
+
+        let list_before = commands::list_note_versions_with_deps(&fs, &db, "doc.md").unwrap();
+        assert_eq!(list_before.len(), 2);
+        let reload_detail = db.get_note_version(pre_reload.id).unwrap().unwrap();
+        assert_eq!(reload_detail.content, "unsaved local draft");
+
+        // Restore back to v1 -> disk becomes v1, self_writes suppresses echo, and "pre_restore" of v2 is captured
+        let restored = commands::restore_note_version_with_deps(
+            &fs,
+            &db,
+            &state.self_writes,
+            &state.global_db,
+            "doc.md",
+            v1.id,
+        )
+        .unwrap();
+        assert_eq!(restored.content, "v1");
+        assert_eq!(fs.read_note("doc.md").unwrap().content, "v1");
+        assert!(state.self_writes.is_suppressed("doc.md", &restored.hash));
+
+        let list_after = commands::list_note_versions_with_deps(&fs, &db, "doc.md").unwrap();
+        assert_eq!(list_after.len(), 3);
+        let pre_restore = &list_after[0];
+        assert_eq!(pre_restore.reason, "pre_restore");
+        let pre_restore_detail = db.get_note_version(pre_restore.id).unwrap().unwrap();
+        assert_eq!(pre_restore_detail.content, "v2");
+
+        // Sandbox validation & cross-note restore rejection
+        assert!(matches!(
+            commands::save_note_version_with_deps(&fs, &db, &state.global_db, "", "manual", None),
+            Err(VaultError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            commands::save_note_version_with_deps(
+                &fs,
+                &db,
+                &state.global_db,
+                "../escape.md",
+                "manual",
+                None
+            ),
+            Err(VaultError::PathEscape(_))
+        ));
+        assert!(matches!(
+            commands::save_note_version_with_deps(
+                &fs,
+                &db,
+                &state.global_db,
+                "notes/image.png",
+                "manual",
+                Some("data".to_string())
+            ),
+            Err(VaultError::InvalidPath(_))
+        ));
+
+        fs.write_note_atomic("other.md", "other content").unwrap();
+        assert!(matches!(
+            commands::restore_note_version_with_deps(
+                &fs,
+                &db,
+                &state.self_writes,
+                &state.global_db,
+                "other.md",
+                v1.id
+            ),
+            Err(VaultError::InvalidPath(_))
+        ));
+
+        // Checkpoint via write_note_file_with_deps + retention limit pruning
+        let receipt = commands::write_note_file_with_deps(
+            &fs,
+            &db,
+            &state.self_writes,
+            &state.global_db,
+            "other.md",
+            "other updated",
+        )
+        .unwrap();
+        assert!(state.self_writes.is_suppressed("other.md", &receipt.hash));
+        assert_eq!(
+            commands::list_note_versions_with_deps(&fs, &db, "other.md")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let limit =
+            commands::set_version_retention_limit_with_deps(&state.global_db, Some(&db), 2)
+                .unwrap();
+        assert_eq!(limit, 5); // clamped to 5..=200
+
+        // Add more versions to doc.md and prune down to 5
+        for idx in 1..=5 {
+            commands::save_note_version_with_deps(
+                &fs,
+                &db,
+                &state.global_db,
+                "doc.md",
+                "manual",
+                Some(format!("draft {idx}")),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            commands::list_note_versions_with_deps(&fs, &db, "doc.md")
+                .unwrap()
+                .len(),
+            5
+        );
     }
 }

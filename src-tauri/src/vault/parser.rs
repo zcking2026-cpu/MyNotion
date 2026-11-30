@@ -225,7 +225,7 @@ fn filename_stem(rel_path: &str) -> String {
         .to_string()
 }
 
-fn split_frontmatter(raw: &str) -> (Option<&str>, &str, usize) {
+pub(crate) fn split_frontmatter(raw: &str) -> (Option<&str>, &str, usize) {
     let input = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut offset = 0usize;
     let mut lines = input.split('\n');
@@ -258,7 +258,7 @@ fn split_frontmatter(raw: &str) -> (Option<&str>, &str, usize) {
 }
 
 #[allow(deprecated)]
-fn parse_yaml_frontmatter_to_json(fm_raw: &str) -> serde_json::Value {
+pub(crate) fn parse_yaml_frontmatter_to_json(fm_raw: &str) -> serde_json::Value {
     if fm_raw.trim().is_empty() {
         return serde_json::Value::Object(serde_json::Map::new());
     }

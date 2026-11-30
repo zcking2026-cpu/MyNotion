@@ -69,20 +69,64 @@ pub fn init_global_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+/// Rebuild FTS5 entries from already-indexed `notes` and `headings` rows when upgrading from v1.
+fn rebuild_fts_from_existing_notes(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut notes_stmt = conn.prepare(
+        "SELECT rel_path, title, tags_json, plain_text FROM notes",
+    )?;
+    let notes_rows: Vec<(String, String, String, String)> = notes_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(notes_stmt);
+
+    if notes_rows.is_empty() {
+        return Ok(());
+    }
+
+    let mut heading_stmt = conn.prepare(
+        "SELECT text FROM headings WHERE rel_path = ?1 ORDER BY line_no ASC, id ASC",
+    )?;
+    let mut insert_stmt = conn.prepare(
+        "INSERT INTO notes_fts (rel_path, title, tags, headings, plain_text)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+
+    for (rel_path, title, tags_json, plain_text) in notes_rows {
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        let tags_fts = tags.join(" ");
+        let headings: Vec<String> = heading_stmt
+            .query_map([&rel_path], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let headings_fts = headings.join(" ");
+        insert_stmt.execute(rusqlite::params![
+            rel_path,
+            title,
+            tags_fts,
+            headings_fts,
+            plain_text,
+        ])?;
+    }
+
+    Ok(())
+}
+
 /// Initialize the per-vault AppData SQLite + FTS5 schema (`index.sqlite`).
 pub fn init_vault_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     configure_connection(conn)?;
     let existing_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if existing_version > 0 && existing_version < VAULT_SCHEMA_VERSION {
-        conn.execute_batch(
-            "
-            DROP TABLE IF EXISTS notes_fts;
-            DELETE FROM notes;
-            ",
-        )?;
+    let rebuild_fts = existing_version > 0 && existing_version < VAULT_SCHEMA_VERSION;
+    if rebuild_fts {
+        conn.execute_batch("DROP TABLE IF EXISTS notes_fts;")?;
     }
 
-    conn.execute_batch(&format!(
+    conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS notes (
             rel_path TEXT PRIMARY KEY,
@@ -90,7 +134,7 @@ pub fn init_vault_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             folder_rel TEXT NOT NULL,
             title TEXT NOT NULL,
             icon TEXT,
-            frontmatter_json TEXT NOT NULL DEFAULT '{{}}',
+            frontmatter_json TEXT NOT NULL DEFAULT '{}',
             tags_json TEXT NOT NULL DEFAULT '[]',
             plain_text TEXT NOT NULL DEFAULT '',
             content_hash TEXT NOT NULL,
@@ -191,7 +235,24 @@ pub fn init_vault_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             updated_at INTEGER NOT NULL
         );
 
-        PRAGMA user_version = {VAULT_SCHEMA_VERSION};
-        "
-    ))
+        CREATE TABLE IF NOT EXISTS note_versions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rel_path TEXT NOT NULL,
+            content TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            byte_len INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_note_versions_path_time
+            ON note_versions(rel_path, created_at DESC, id DESC);
+        ",
+    )?;
+
+    if rebuild_fts {
+        rebuild_fts_from_existing_notes(conn)?;
+    }
+
+    conn.execute_batch(&format!("PRAGMA user_version = {VAULT_SCHEMA_VERSION};"))
 }

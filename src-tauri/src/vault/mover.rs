@@ -1128,6 +1128,10 @@ pub fn move_page_subtree(
         db.migrate_folder_view_prefix(&fd_ep.norm, &td_ep.norm)
             .map_err(|e| VaultError::Database(e.to_string()))?;
     }
+    for moved in &moved_notes {
+        db.migrate_note_versions_path(&moved.from_rel, &moved.receipt.rel_path)
+            .map_err(|e| VaultError::Database(e.to_string()))?;
+    }
 
     Ok(PageSubtreeMoveReceipt {
         moved_notes,
@@ -2232,5 +2236,50 @@ Link by stem with alias: [[note|My Note]]
         assert!(matches!(err, Err(VaultError::InvalidPath(_))));
         assert!(fs.read_note("Architecture/Child.md").is_ok());
         assert!(!fs.root().join("Target").exists());
+    }
+
+    #[test]
+    fn test_move_page_subtree_rewrites_video_src_and_migrates_note_versions() {
+        let tmp = tempdir().unwrap();
+        let fs = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = crate::vault::watcher::SelfWriteTracker::default();
+
+        let guide_content =
+            "---\ntitle: Guide\n---\n\n<video src=\"assets/demo.mp4\" controls></video>\n";
+        fs.write_note_atomic("Guide.md", guide_content).unwrap();
+        db.reindex_all(&fs).unwrap();
+        db.save_note_version(
+            "Guide.md",
+            guide_content,
+            &sha256_hex(guide_content.as_bytes()),
+            "manual",
+            30,
+        )
+        .unwrap();
+
+        move_page_subtree(
+            &fs,
+            &db,
+            &tracker,
+            &PageSubtreeMoveInput {
+                from_note_rel: Some("Guide.md".to_string()),
+                from_dir_rel: None,
+                to_note_rel: Some("Docs/Guide.md".to_string()),
+                to_dir_rel: None,
+                new_title: None,
+            },
+        )
+        .unwrap();
+
+        let moved = fs.read_note("Docs/Guide.md").unwrap();
+        assert!(moved
+            .content
+            .contains(r#"<video src="../assets/demo.mp4" controls></video>"#));
+
+        assert!(db.list_note_versions("Guide.md").unwrap().is_empty());
+        let versions = db.list_note_versions("Docs/Guide.md").unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].rel_path, "Docs/Guide.md");
     }
 }

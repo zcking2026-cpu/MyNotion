@@ -1,5 +1,5 @@
 use crate::ai::snapshots::{AiSnapshot, RevertAction, SnapshotStore};
-use crate::app_paths::canonical_vault_key;
+use crate::app_paths::{canonical_vault_key, sha256_hex};
 use crate::commands::{
     apply_move_with_tracking_and_index, build_default_note_content, write_note_with_tracking,
 };
@@ -279,10 +279,11 @@ pub fn default_policy_for_tool(tool_id: &str) -> ApprovalPolicy {
         .unwrap_or(ApprovalPolicy::Ask)
 }
 
-/// Dispatch any of the 10 built-in Vault AI tools against `VaultFs` and `VaultDb`.
-/// Enforces per-vault `ApprovalPolicy::Disabled`, validates all paths with `VaultFs::resolve_safe`,
-/// supports `preview_only: true` (unified diffs without disk writes) and `preview_only: false`
-/// (pre-write `AiSnapshot` capture + tracked atomic writes + SQLite re-index).
+/// Default per-note version cap used by standalone `execute_vault_tool_with_deps`.
+pub const DEFAULT_MAX_VERSIONS_PER_NOTE: usize = 30;
+
+/// Dispatch any of the 10 built-in Vault AI tools against `VaultFs` and `VaultDb`
+/// using the default per-note version retention cap (`30`).
 pub fn execute_vault_tool_with_deps(
     fs: &VaultFs,
     db: &VaultDb,
@@ -291,6 +292,33 @@ pub fn execute_vault_tool_with_deps(
     name: &str,
     args: Value,
     preview_only: bool,
+) -> Result<VaultToolResult, String> {
+    execute_vault_tool_with_max_versions(
+        fs,
+        db,
+        self_writes,
+        snapshots,
+        name,
+        args,
+        preview_only,
+        DEFAULT_MAX_VERSIONS_PER_NOTE,
+    )
+}
+
+/// Dispatch any of the 10 built-in Vault AI tools against `VaultFs` and `VaultDb`.
+/// Enforces per-vault `ApprovalPolicy::Disabled`, validates all paths with `VaultFs::resolve_safe`,
+/// supports `preview_only: true` (unified diffs without disk writes) and `preview_only: false`
+/// (pre-write `AiSnapshot` capture + `"pre_ai"` version snapshot + tracked atomic writes + SQLite re-index).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_vault_tool_with_max_versions(
+    fs: &VaultFs,
+    db: &VaultDb,
+    self_writes: &SelfWriteTracker,
+    snapshots: &SnapshotStore,
+    name: &str,
+    args: Value,
+    preview_only: bool,
+    max_versions: usize,
 ) -> Result<VaultToolResult, String> {
     let tool_name = name.trim();
     if tool_name.is_empty() {
@@ -321,10 +349,34 @@ pub fn execute_vault_tool_with_deps(
         "read_note" => run_read_note(fs, &obj),
         "extract_tasks" => run_extract_tasks(fs, db, &obj),
         "get_backlinks" => run_get_backlinks(fs, db, &obj),
-        "create_note" => run_create_note(fs, db, self_writes, snapshots, &obj, preview_only),
-        "edit_note" => run_edit_note(fs, db, self_writes, snapshots, &obj, preview_only),
+        "create_note" => run_create_note(
+            fs,
+            db,
+            self_writes,
+            snapshots,
+            &obj,
+            preview_only,
+            max_versions,
+        ),
+        "edit_note" => run_edit_note(
+            fs,
+            db,
+            self_writes,
+            snapshots,
+            &obj,
+            preview_only,
+            max_versions,
+        ),
         "move_or_rename_note" => run_move_or_rename_note(fs, db, self_writes, snapshots, &obj, preview_only),
-        "update_frontmatter" => run_update_frontmatter(fs, db, self_writes, snapshots, &obj, preview_only),
+        "update_frontmatter" => run_update_frontmatter(
+            fs,
+            db,
+            self_writes,
+            snapshots,
+            &obj,
+            preview_only,
+            max_versions,
+        ),
         "delete_note" => run_delete_note(fs, db, snapshots, &obj, preview_only),
         _ => Err(format!("unknown vault tool '{tool_name}'")),
     }?;
@@ -697,12 +749,26 @@ fn write_index_and_snapshot(
     content: &str,
     orig_bytes: Option<Vec<u8>>,
     diffs: Vec<FileDiffPreview>,
+    max_versions: usize,
 ) -> Result<VaultToolResult, String> {
     let receipt =
         write_note_with_tracking(fs, self_writes, rel_path, content).map_err(|e| e.to_string())?;
     let meta = extract_note_meta(&receipt.rel_path, content);
     db.index_note(&meta, &receipt.hash, receipt.mtime_ms)
         .map_err(|e| e.to_string())?;
+
+    if let Some(ref bytes) = orig_bytes {
+        if let Ok(old_text) = std::str::from_utf8(bytes) {
+            db.save_note_version(
+                &receipt.rel_path,
+                old_text,
+                &sha256_hex(bytes),
+                "pre_ai",
+                max_versions,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
 
     let revert_action = match orig_bytes {
         Some(bytes) => RevertAction::RestoreFile {
@@ -746,6 +812,7 @@ fn run_create_note(
     snapshots: &SnapshotStore,
     obj: &Map<String, Value>,
     preview_only: bool,
+    max_versions: usize,
 ) -> Result<VaultToolResult, String> {
     let overwrite = obj
         .get("overwrite")
@@ -854,6 +921,7 @@ fn run_create_note(
         &content,
         orig_bytes,
         diffs,
+        max_versions,
     )
 }
 
@@ -934,6 +1002,7 @@ fn run_edit_note(
     snapshots: &SnapshotStore,
     obj: &Map<String, Value>,
     preview_only: bool,
+    max_versions: usize,
 ) -> Result<VaultToolResult, String> {
     let raw_path = get_req_str(obj, "rel_path")?;
     let (abs, norm) = validate_note_rel_path(fs, raw_path)?;
@@ -1050,6 +1119,7 @@ fn run_edit_note(
         &updated,
         Some(orig_bytes),
         diffs,
+        max_versions,
     )
 }
 
@@ -1181,6 +1251,7 @@ fn run_update_frontmatter(
     snapshots: &SnapshotStore,
     obj: &Map<String, Value>,
     preview_only: bool,
+    max_versions: usize,
 ) -> Result<VaultToolResult, String> {
     let raw_path = get_req_str(obj, "rel_path")?;
     let (abs, norm) = validate_note_rel_path(fs, raw_path)?;
@@ -1246,6 +1317,7 @@ fn run_update_frontmatter(
         &patched,
         Some(orig_bytes),
         diffs,
+        max_versions,
     )
 }
 
@@ -1763,5 +1835,86 @@ mod tests {
             .unwrap()
             .content
             .contains("Ephemeral body"));
+    }
+
+    #[test]
+    fn test_vault_tool_edit_captures_pre_ai_version() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let fs = VaultFs::open(vault_dir).unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let tracker = SelfWriteTracker::default();
+        let snapshots = SnapshotStore::default();
+
+        let orig_content = "---\ntitle: Spec\n---\n\nOriginal paragraph.\n";
+        fs.write_note_atomic("notes/spec.md", orig_content).unwrap();
+        db.reindex_all(&fs).unwrap();
+
+        let applied = execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "edit_note",
+            json!({
+                "rel_path": "notes/spec.md",
+                "old_text": "Original paragraph.",
+                "new_text": "AI updated paragraph."
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(applied.applied);
+
+        let versions = db.list_note_versions("notes/spec.md").unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].reason, "pre_ai");
+        let detail = db.get_note_version(versions[0].id).unwrap().unwrap();
+        assert_eq!(detail.content, orig_content);
+
+        // New create_note has no prior bytes -> no pre_ai snapshot; overwrite=true captures pre_ai
+        execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "create_note",
+            json!({
+                "rel_path": "notes/brand_new.md",
+                "content": "Brand new v1\n"
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(db
+            .list_note_versions("notes/brand_new.md")
+            .unwrap()
+            .is_empty());
+
+        execute_vault_tool_with_deps(
+            &fs,
+            &db,
+            &tracker,
+            &snapshots,
+            "create_note",
+            json!({
+                "rel_path": "notes/brand_new.md",
+                "content": "Overwritten v2\n",
+                "overwrite": true
+            }),
+            false,
+        )
+        .unwrap();
+        let brand_new_versions = db.list_note_versions("notes/brand_new.md").unwrap();
+        assert_eq!(brand_new_versions.len(), 1);
+        assert_eq!(brand_new_versions[0].reason, "pre_ai");
+        assert_eq!(
+            db.get_note_version(brand_new_versions[0].id)
+                .unwrap()
+                .unwrap()
+                .content,
+            "Brand new v1\n"
+        );
     }
 }
