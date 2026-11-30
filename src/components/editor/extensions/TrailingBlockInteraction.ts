@@ -1,5 +1,7 @@
 import { Extension, type Editor } from "@tiptap/core";
+import type { Node as PMNode } from "@tiptap/pm/model";
 import { NodeSelection, TextSelection } from "@tiptap/pm/state";
+import { extractHeadingsWithFold, HEADING_FOLD_PLUGIN_KEY } from "./HeadingFold";
 
 export const BLOCK_ATOM_NODE_NAMES = new Set([
   "image",
@@ -78,6 +80,49 @@ export function insertOrFocusParagraphAfter(
   return true;
 }
 
+function findTrailingCoveringFoldIds(
+  doc: PMNode,
+  collapsedIds: Set<string>,
+): string[] {
+  if (collapsedIds.size === 0) {
+    return [];
+  }
+  const headings = extractHeadingsWithFold(doc, collapsedIds);
+  const coveringIds: string[] = [];
+  let minSeenLevelAfter = Number.POSITIVE_INFINITY;
+  for (let i = headings.length - 1; i >= 0; i -= 1) {
+    const heading = headings[i];
+    const coversEnd = heading.level < minSeenLevelAfter;
+    if (coversEnd && heading.collapsed) {
+      coveringIds.push(heading.id);
+    }
+    if (heading.level < minSeenLevelAfter) {
+      minSeenLevelAfter = heading.level;
+    }
+  }
+  return coveringIds;
+}
+
+function isAtomAtDocumentTrailingBoundary(
+  doc: PMNode,
+  selection: NodeSelection,
+): boolean {
+  const afterPos = selection.from + selection.node.nodeSize;
+  if (afterPos === doc.content.size) {
+    return true;
+  }
+  const { $from } = selection;
+  if (afterPos !== $from.end()) {
+    return false;
+  }
+  for (let d = $from.depth; d >= 1; d -= 1) {
+    if ($from.after(d) !== $from.end(d - 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function ensureTrailingParagraphAndFocus(editor: Editor): boolean {
   if (!editor || editor.isDestroyed || !editor.isEditable) {
     return false;
@@ -86,6 +131,10 @@ export function ensureTrailingParagraphAndFocus(editor: Editor): boolean {
   const { state, view } = editor;
   const { doc } = state;
   const lastChild = doc.lastChild;
+  const foldState = HEADING_FOLD_PLUGIN_KEY.getState(state);
+  const coveringFoldIds = foldState
+    ? findTrailingCoveringFoldIds(doc, foldState.collapsedIds)
+    : [];
 
   if (
     lastChild &&
@@ -96,6 +145,9 @@ export function ensureTrailingParagraphAndFocus(editor: Editor): boolean {
     const tr = state.tr
       .setSelection(TextSelection.create(doc, targetPos))
       .scrollIntoView();
+    if (coveringFoldIds.length > 0) {
+      tr.setMeta(HEADING_FOLD_PLUGIN_KEY, { unfoldIds: coveringFoldIds });
+    }
     view.dispatch(tr);
     view.focus();
     return true;
@@ -109,6 +161,9 @@ export function ensureTrailingParagraphAndFocus(editor: Editor): boolean {
   const oldEnd = doc.content.size;
   const tr = state.tr.insert(oldEnd, paragraphType.create());
   tr.setSelection(TextSelection.create(tr.doc, oldEnd + 1));
+  if (coveringFoldIds.length > 0) {
+    tr.setMeta(HEADING_FOLD_PLUGIN_KEY, { unfoldIds: coveringFoldIds });
+  }
   tr.scrollIntoView();
   view.dispatch(tr);
   view.focus();
@@ -142,10 +197,7 @@ export const TrailingBlockInteraction = Extension.create({
           selection instanceof NodeSelection &&
           BLOCK_ATOM_NODE_NAMES.has(selection.node.type.name)
         ) {
-          const afterPos = selection.from + selection.node.nodeSize;
-          const isLastInParent = afterPos === selection.$from.end();
-          const isAtDocEnd = afterPos === doc.content.size;
-          if (isLastInParent || isAtDocEnd) {
+          if (isAtomAtDocumentTrailingBoundary(doc, selection)) {
             return insertOrFocusParagraphAfter(
               this.editor,
               selection.from,

@@ -868,7 +868,7 @@ export function NotionEditor({
         data-testid="editor-trailing-click-zone"
         onMouseDown={handleTrailingZoneMouseDown}
         onClick={handleTrailingZoneClick}
-        className="min-h-[140px] w-full cursor-text"
+        className={`min-h-[140px] w-full ${readOnly ? "cursor-default" : "cursor-text"}`}
       />
 
       <SlashMenu

@@ -218,7 +218,7 @@ export const HeadingFold = Extension.create<HeadingFoldOptions>({
           }),
           apply: (tr, prev) => {
             const meta = tr.getMeta(HEADING_FOLD_PLUGIN_KEY) as
-              | { setIds?: string[]; toggleId?: string }
+              | { setIds?: string[]; toggleId?: string; unfoldIds?: string[] }
               | undefined;
 
             if (meta?.setIds !== undefined) {
@@ -226,6 +226,22 @@ export const HeadingFold = Extension.create<HeadingFoldOptions>({
                 collapsedIds: new Set(meta.setIds),
                 userTriggered: false,
               };
+            }
+
+            if (meta?.unfoldIds && meta.unfoldIds.length > 0) {
+              let changed = false;
+              const next = new Set(prev.collapsedIds);
+              for (const id of meta.unfoldIds) {
+                if (next.delete(id)) {
+                  changed = true;
+                }
+              }
+              if (changed) {
+                return {
+                  collapsedIds: next,
+                  userTriggered: true,
+                };
+              }
             }
 
             if (meta?.toggleId) {

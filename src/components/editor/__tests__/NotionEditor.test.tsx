@@ -3334,4 +3334,305 @@ describe("NotionEditor", () => {
     expect(editorInstance!.state.selection.$from.index(0)).toBe(2);
     expect(onContentChange).toHaveBeenCalledTimes(1);
   });
+
+  it("test_nested_atom_arrowdown_does_not_mutate_callout_when_following_block_exists", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const initialRaw = [
+      "> [!tip] Media Callout",
+      "> ![Nested](assets/nested.png)",
+      "",
+      "Paragraph after callout",
+      "",
+    ].join("\n");
+
+    render(
+      <NotionEditor
+        notePath="notes/nested-callout-arrowdown.md"
+        initialRaw={initialRaw}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+      expect(screen.getByText("Paragraph after callout")).toBeTruthy();
+    });
+
+    // Find the nested image position inside the callout
+    let nestedImagePos = -1;
+    editorInstance!.state.doc.descendants((node, pos) => {
+      if (node.type.name === "image") {
+        nestedImagePos = pos;
+        return false;
+      }
+      return true;
+    });
+    expect(nestedImagePos).toBeGreaterThan(0);
+
+    await act(async () => {
+      editorInstance!.commands.setNodeSelection(nestedImagePos);
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "ArrowDown" });
+    });
+
+    // Callout must NOT gain an extra trailing paragraph because "Paragraph after callout" follows
+    const json = editorInstance!.getJSON() as JSONContent;
+    expect((json.content ?? []).map((n) => n.type)).toEqual([
+      "callout",
+      "paragraph",
+    ]);
+    const calloutChildren = (json.content?.[0]?.content ?? []).map((n) => n.type);
+    expect(calloutChildren).toEqual(["image"]);
+    expect(onContentChange).not.toHaveBeenCalled();
+  });
+
+  it("test_typing_in_unfocused_image_caption_does_not_yank_drag_handle_to_block_zero", async () => {
+    let editorInstance: Editor | null = null;
+    const initialRaw = [
+      "Intro block zero",
+      "",
+      "![Initial](assets/pic.png)",
+      "",
+    ].join("\n");
+
+    const { container } = render(
+      <NotionEditor
+        notePath="notes/unfocused-caption-gutter.md"
+        initialRaw={initialRaw}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    const imgCaption = (await screen.findByLabelText(
+      "Image caption",
+    )) as HTMLInputElement;
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    const editorRoot = container.querySelector(
+      ".mynotion-editor-root",
+    ) as HTMLElement;
+    const introParaEl = screen.getByText("Intro block zero").closest("p") as HTMLElement;
+    const imageWrapper = container.querySelector('[data-type="image"]') as HTMLElement;
+    const imageRendererEl = imageWrapper.parentElement as HTMLElement;
+
+    vi.spyOn(editorRoot, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 0, 720, 600),
+    );
+    vi.spyOn(introParaEl, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 20, 640, 27),
+    );
+    vi.spyOn(imageRendererEl, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 140, 640, 200),
+    );
+    vi.spyOn(imageWrapper, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 140, 640, 200),
+    );
+
+    // Put ProseMirror selection on Block 0, then hover Image (Block 1) and focus Image caption input
+    await act(async () => {
+      editorInstance!.view.dispatch(
+        editorInstance!.state.tr.setSelection(
+          TextSelection.create(editorInstance!.state.doc, 2),
+        ),
+      );
+      fireEvent.mouseMove(imageWrapper);
+    });
+
+    const gutterEl = container.querySelector(
+      ".mynotion-drag-handle-gutter",
+    ) as HTMLElement;
+    expect(gutterEl).not.toBeNull();
+    const initialImageGutterTop = Number.parseFloat(gutterEl.style.top);
+    expect(initialImageGutterTop).toBeGreaterThanOrEqual(140);
+
+    // Focus caption input (so .ProseMirror is unfocused) and type -> updates doc attrs via transaction
+    await act(async () => {
+      imgCaption.focus();
+      fireEvent.blur(editorInstance!.view.dom);
+      fireEvent.change(imgCaption, { target: { value: "Updated caption" } });
+    });
+
+    // Gutter must stay pinned on Image block (~140px), NOT yanked up to Block 0 (~20px)
+    const afterCaptionGutterEl = container.querySelector(
+      ".mynotion-drag-handle-gutter",
+    ) as HTMLElement;
+    expect(afterCaptionGutterEl).not.toBeNull();
+    expect(Number.parseFloat(afterCaptionGutterEl.style.top)).toBe(
+      initialImageGutterTop,
+    );
+  });
+
+  it("test_trailing_click_zone_unfolds_trailing_folded_heading_and_focuses_visible_paragraph", async () => {
+    const setFoldSpy = vi
+      .spyOn(tauriApi, "setFoldState")
+      .mockResolvedValue(undefined);
+    vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+
+    let editorInstance: Editor | null = null;
+    const initialRaw = [
+      "## Section A",
+      "",
+      "Body inside A",
+      "",
+      "## Section B",
+      "",
+      "Hidden tail body",
+      "",
+    ].join("\n");
+
+    render(
+      <NotionEditor
+        notePath="notes/folded-tail.md"
+        initialRaw={initialRaw}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    const foldABtn = await screen.findByRole("button", {
+      name: /Toggle fold Section A/i,
+    });
+    const foldBBtn = await screen.findByRole("button", {
+      name: /Toggle fold Section B/i,
+    });
+
+    await act(async () => {
+      fireEvent.click(foldABtn);
+    });
+    await act(async () => {
+      fireEvent.click(foldBBtn);
+    });
+
+    expect(
+      screen.getByText("Body inside A").closest("p")?.classList.contains("hidden"),
+    ).toBe(true);
+    expect(
+      screen.getByText("Hidden tail body").closest("p")?.classList.contains("hidden"),
+    ).toBe(true);
+
+    setFoldSpy.mockClear();
+
+    const trailingZone = screen.getByTestId("editor-trailing-click-zone");
+    await act(async () => {
+      fireEvent.mouseDown(trailingZone, { button: 0 });
+      fireEvent.click(trailingZone);
+    });
+
+    // Trailing Section B unfolded cleanly while earlier Section A stays folded
+    expect(
+      screen.getByText("Hidden tail body").closest("p")?.classList.contains("hidden"),
+    ).toBe(false);
+    expect(
+      screen.getByText("Body inside A").closest("p")?.classList.contains("hidden"),
+    ).toBe(true);
+    expect(setFoldSpy).toHaveBeenCalledWith("notes/folded-tail.md", ["section-a"]);
+
+    // New trailing paragraph is visible and focused
+    const lastDomEl = editorInstance!.view.dom.lastElementChild as HTMLElement;
+    expect(lastDomEl.tagName).toBe("P");
+    expect(lastDomEl.classList.contains("hidden")).toBe(false);
+    expect(lastDomEl.getAttribute("data-folded-hidden")).toBeNull();
+    expect(editorInstance!.state.selection).toBeInstanceOf(TextSelection);
+    expect(editorInstance!.state.selection.$from.index(0)).toBe(
+      editorInstance!.state.doc.childCount - 1,
+    );
+    expect(document.activeElement).toBe(editorInstance!.view.dom);
+  });
+
+  it("test_blockquote_gutter_aligns_to_first_child_heading_and_readonly_trailing_zone_uses_default_cursor", async () => {
+    let editorInstance: Editor | null = null;
+    const initialRaw = [
+      "> # Quoted Heading",
+      ">",
+      "> Later quoted paragraph",
+      "",
+    ].join("\n");
+
+    const { container, rerender } = render(
+      <NotionEditor
+        notePath="notes/bq-align.md"
+        initialRaw={initialRaw}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+      expect(screen.getByText("Quoted Heading")).toBeTruthy();
+      expect(screen.getByText("Later quoted paragraph")).toBeTruthy();
+    });
+
+    const editorRoot = container.querySelector(
+      ".mynotion-editor-root",
+    ) as HTMLElement;
+    const blockquoteEl = container.querySelector("blockquote") as HTMLElement;
+    const h1El = blockquoteEl.querySelector("h1") as HTMLElement;
+    const pEl = blockquoteEl.querySelector("p") as HTMLElement;
+    expect(h1El).not.toBeNull();
+    expect(pEl).not.toBeNull();
+
+    h1El.style.fontSize = "26.4px";
+    h1El.style.lineHeight = "33px";
+    pEl.style.fontSize = "15.2px";
+    pEl.style.lineHeight = "27px";
+
+    vi.spyOn(editorRoot, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 0, 720, 600),
+    );
+    vi.spyOn(blockquoteEl, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(60, 100, 640, 90),
+    );
+    vi.spyOn(h1El, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(76, 100, 624, 33),
+    );
+    vi.spyOn(pEl, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(76, 150, 624, 27),
+    );
+
+    const bqNode = editorInstance!.state.doc.child(0);
+    const bqPos = computeBlockGutterPosition(
+      editorRoot,
+      blockquoteEl,
+      bqNode,
+      editorInstance!.view.dom,
+    );
+
+    // Aligned to <h1> (:first-child, top=100 + round((33-24)/2)=5 => 105), NOT later <p> (150 + 2 = 152)
+    expect(bqPos.top).toBe(105);
+
+    const trailingZone = screen.getByTestId("editor-trailing-click-zone");
+    expect(trailingZone.className).toContain("cursor-text");
+
+    rerender(
+      <NotionEditor
+        notePath="notes/bq-align.md"
+        initialRaw={initialRaw}
+        readOnly
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+    expect(screen.getByTestId("editor-trailing-click-zone").className).toContain(
+      "cursor-default",
+    );
+    expect(screen.getByTestId("editor-trailing-click-zone").className).not.toContain(
+      "cursor-text",
+    );
+  });
 });

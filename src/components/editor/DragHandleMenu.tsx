@@ -163,12 +163,34 @@ export function computeBlockGutterPosition(
     if (
       nodeName === "bulletList" ||
       nodeName === "orderedList" ||
-      nodeName === "taskList" ||
-      nodeName === "blockquote"
+      nodeName === "taskList"
     ) {
+      const firstItem = visualEl.querySelector<HTMLElement>(":scope > li");
       const firstLineEl =
-        visualEl.querySelector<HTMLElement>("li > p, li > div > p, li, p") ??
+        firstItem?.querySelector<HTMLElement>(
+          ":scope > p, :scope > div > p, :scope > h1, :scope > h2, :scope > h3",
+        ) ??
+        firstItem ??
         visualEl;
+      targetEl = firstLineEl;
+      if (firstLineEl !== visualEl) {
+        const firstLineRect = firstLineEl.getBoundingClientRect();
+        if (firstLineRect.height > 0) {
+          innerTopOffset = Math.max(0, firstLineRect.top - blockRect.top);
+        }
+      }
+    } else if (nodeName === "blockquote") {
+      const firstChild = visualEl.querySelector<HTMLElement>(
+        ":scope > :first-child",
+      );
+      const firstLineEl =
+        firstChild &&
+        (firstChild.matches(".react-renderer") ||
+          !firstChild.hasAttribute("data-node-view-wrapper"))
+          ? (firstChild.querySelector<HTMLElement>(
+              ":scope > [data-node-view-wrapper]",
+            ) ?? firstChild)
+          : (firstChild ?? visualEl);
       targetEl = firstLineEl;
       if (firstLineEl !== visualEl) {
         const firstLineRect = firstLineEl.getBoundingClientRect();
@@ -502,11 +524,18 @@ export function DragHandleMenu({
       return;
     }
 
-    const isEditorActive =
-      editor.isFocused ||
-      editor.view.hasFocus() ||
-      hoveredRef.current !== null;
-    if (!isEditorActive) {
+    const isProseMirrorFocused = () => {
+      const activeEl =
+        typeof document !== "undefined" ? document.activeElement : null;
+      const isFormControlFocused =
+        activeEl instanceof HTMLElement &&
+        activeEl.matches("input, textarea, select");
+      return (
+        !isFormControlFocused && (editor.isFocused || editor.view.hasFocus())
+      );
+    };
+
+    if (!isProseMirrorFocused() && hoveredRef.current === null) {
       return;
     }
 
@@ -520,37 +549,72 @@ export function DragHandleMenu({
       ) {
         return;
       }
-      const stillActive =
-        editor.isFocused ||
-        editor.view.hasFocus() ||
-        hoveredRef.current !== null;
-      if (!stillActive) {
-        return;
-      }
       const container = containerRef.current;
       if (!container) {
         return;
       }
-      const found = resolveTopLevelBlockAtSelection(editor);
-      if (!found) {
-        if (hoveredRef.current !== null) {
-          setHoveredSynced(null);
+
+      if (isProseMirrorFocused()) {
+        const found = resolveTopLevelBlockAtSelection(editor);
+        if (!found) {
+          if (hoveredRef.current !== null) {
+            setHoveredSynced(null);
+          }
+          return;
         }
+        const { top, left } = computeBlockGutterPosition(
+          container,
+          found.element,
+          found.node,
+          editor.view.dom,
+        );
+        setHoveredSynced({
+          pos: found.pos,
+          node: found.node,
+          element: found.element,
+          top,
+          left,
+        });
         return;
       }
-      const { top, left } = computeBlockGutterPosition(
-        container,
-        found.element,
-        found.node,
-        editor.view.dom,
-      );
-      setHoveredSynced({
-        pos: found.pos,
-        node: found.node,
-        element: found.element,
-        top,
-        left,
-      });
+
+      const currentHovered = hoveredRef.current;
+      if (!currentHovered) {
+        return;
+      }
+      if (
+        currentHovered.element.isConnected &&
+        editor.view.dom.contains(currentHovered.element)
+      ) {
+        const refreshed = resolveTopLevelBlockFromTarget(
+          editor,
+          currentHovered.element,
+        );
+        if (
+          !refreshed ||
+          refreshed.element.classList.contains("mynotion-folded-hidden") ||
+          refreshed.element.getAttribute("data-folded-hidden") === "true"
+        ) {
+          setHoveredSynced(null);
+          return;
+        }
+        const { top, left } = computeBlockGutterPosition(
+          container,
+          refreshed.element,
+          refreshed.node,
+          editor.view.dom,
+        );
+        setHoveredSynced({
+          pos: refreshed.pos,
+          node: refreshed.node,
+          element: refreshed.element,
+          top,
+          left,
+        });
+        return;
+      }
+
+      setHoveredSynced(null);
     };
 
     applySelectionPosition();
@@ -575,6 +639,7 @@ export function DragHandleMenu({
       ) {
         return;
       }
+      cancelPendingSyncRaf();
       const container = containerRef.current;
       if (!container) {
         return;
@@ -601,7 +666,7 @@ export function DragHandleMenu({
         left,
       });
     },
-    [editor, containerRef, setHoveredSynced],
+    [editor, containerRef, cancelPendingSyncRaf, setHoveredSynced],
   );
 
   useEffect(() => {
@@ -652,11 +717,23 @@ export function DragHandleMenu({
   }
 
   const handleAddBlock = () => {
-    const insertPos = hovered.pos + hovered.node.nodeSize;
-    const paragraphType = editor.state.schema.nodes.paragraph;
+    const { doc, schema } = editor.state;
+    const paragraphType = schema.nodes.paragraph;
     if (!paragraphType) {
       return;
     }
+    if (
+      hovered.pos < 0 ||
+      hovered.pos >= doc.content.size ||
+      doc.resolve(hovered.pos).depth !== 0
+    ) {
+      return;
+    }
+    const freshNode = doc.nodeAt(hovered.pos);
+    if (!freshNode) {
+      return;
+    }
+    const insertPos = hovered.pos + freshNode.nodeSize;
     menuOpenRef.current = false;
     setMenuOpen(false);
     setShowTurnInto(false);
