@@ -736,11 +736,14 @@ export async function deleteNoteVersion(versionId: number): Promise<void> {
 export async function setVersionRetentionLimit(
   maxVersions: number,
 ): Promise<number> {
-  const clamped = Math.max(5, Math.min(200, Math.round(maxVersions)));
+  const safeValue = Number.isFinite(maxVersions) ? maxVersions : 30;
+  const clamped = Math.max(5, Math.min(200, Math.round(safeValue)));
   if (!isTauriRuntime()) {
     return clamped;
   }
-  return invoke<number>("set_version_retention_limit", { maxVersions });
+  return invoke<number>("set_version_retention_limit", {
+    maxVersions: clamped,
+  });
 }
 
 export async function searchNotes(query: SearchQuery): Promise<SearchHit[]> {
@@ -1638,7 +1641,10 @@ const SAFE_UPLOAD_VIDEO_EXTS = new Set([
  */
 export function resolveSafeUploadVideoExtension(file: File): string | null {
   const mime = file.type.trim().toLowerCase();
-  const nameExt = file.name.split(".").pop()?.trim().toLowerCase() ?? "";
+  const hasDot = file.name.includes(".");
+  const nameExt = hasDot
+    ? file.name.split(".").pop()?.trim().toLowerCase() ?? ""
+    : "";
   if (mime && mime in SAFE_UPLOAD_VIDEO_MIME_MAP) {
     if (nameExt && SAFE_UPLOAD_VIDEO_EXTS.has(nameExt)) {
       return nameExt;

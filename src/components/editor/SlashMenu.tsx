@@ -428,12 +428,12 @@ export function createSlashCommandExtension(
           items: ({ query }) => filterSlashItems(query),
           command: ({ editor, range, props: item }) => {
             if (item.id === "image" && opts.onRequestImageInsert) {
-              editor.chain().focus().deleteRange(range).run();
+              editor.chain().deleteRange(range).run();
               opts.onRequestImageInsert();
               return;
             }
             if (item.id === "video" && opts.onRequestVideoInsert) {
-              editor.chain().focus().deleteRange(range).run();
+              editor.chain().deleteRange(range).run();
               opts.onRequestVideoInsert();
               return;
             }

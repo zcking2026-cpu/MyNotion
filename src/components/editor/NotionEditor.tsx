@@ -1,5 +1,5 @@
 import { Extension, type Editor } from "@tiptap/core";
-import { EditorState } from "@tiptap/pm/state";
+import { EditorState, TextSelection } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
 import "katex/dist/katex.min.css";
 import { FileText, Upload, Video as VideoIcon } from "lucide-react";
@@ -198,6 +198,7 @@ export function NotionEditor({
   const [videoUrlError, setVideoUrlError] = useState<string | null>(null);
   const [videoImporting, setVideoImporting] = useState(false);
   const videoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const videoUrlInputRef = useRef<HTMLInputElement | null>(null);
   const [standaloneInlineAi, setStandaloneInlineAi] = useState<{
     trigger: InlineAiTrigger;
     anchorRect: { left: number; top: number; bottom: number } | null;
@@ -287,17 +288,22 @@ export function NotionEditor({
             if (!this.editor.isEditable || this.editor.isDestroyed) {
               return false;
             }
-            const { from, to, empty } = this.editor.state.selection;
-            if (!empty) {
+            const { selection } = this.editor.state;
+            if (selection instanceof TextSelection && !selection.empty) {
               handleInlineAiTriggerRef.current({
-                selectionText: this.editor.state.doc.textBetween(from, to, "\n"),
-                range: { from, to },
+                selectionText: this.editor.state.doc.textBetween(
+                  selection.from,
+                  selection.to,
+                  "\n",
+                ),
+                range: { from: selection.from, to: selection.to },
                 mode: "selection",
               });
             } else {
+              const pos = selection.from;
               handleInlineAiTriggerRef.current({
                 selectionText: "",
-                range: { from, to: from },
+                range: { from: pos, to: pos },
                 mode: "slash",
               });
             }
@@ -415,6 +421,17 @@ export function NotionEditor({
     storage.video?.refreshAll();
   }, [editor, vaultPath, notePath]);
 
+  useEffect(() => {
+    if (!videoModalOpen) {
+      return;
+    }
+    videoUrlInputRef.current?.focus();
+    const rafId = requestAnimationFrame(() => {
+      videoUrlInputRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [videoModalOpen]);
+
   // Sync note switches (with fresh EditorState/history) or external reloads (addToHistory: false).
   useEffect(() => {
     if (!editor || editor.isDestroyed) {
@@ -450,7 +467,7 @@ export function NotionEditor({
       const nextParsed = parseFrontmatter(initialRaw);
       if (
         nextParsed.body === prevParsed.body ||
-        (prevParsed.frontmatterRaw === null &&
+        ((prevParsed.frontmatterRaw === null || nextParsed.frontmatterRaw === null) &&
           nextParsed.body.replace(/^\r?\n/, "") ===
             prevParsed.body.replace(/^\r?\n/, ""))
       ) {
@@ -661,6 +678,12 @@ export function NotionEditor({
       ref={containerRef}
       onKeyDown={(e) => {
         if (
+          e.target instanceof Element &&
+          e.target.closest('[role="dialog"], input, textarea') !== null
+        ) {
+          return;
+        }
+        if (
           !e.defaultPrevented &&
           (e.ctrlKey || e.metaKey) &&
           !e.shiftKey &&
@@ -671,16 +694,25 @@ export function NotionEditor({
           editor.isEditable
         ) {
           e.preventDefault();
-          const { from, to, empty } = editor.state.selection;
-          handleInlineAiTrigger(
-            empty
-              ? { selectionText: "", range: { from, to: from }, mode: "slash" }
-              : {
-                  selectionText: editor.state.doc.textBetween(from, to, "\n"),
-                  range: { from, to },
-                  mode: "selection",
-                },
-          );
+          const { selection } = editor.state;
+          if (selection instanceof TextSelection && !selection.empty) {
+            handleInlineAiTrigger({
+              selectionText: editor.state.doc.textBetween(
+                selection.from,
+                selection.to,
+                "\n",
+              ),
+              range: { from: selection.from, to: selection.to },
+              mode: "selection",
+            });
+          } else {
+            const pos = selection.from;
+            handleInlineAiTrigger({
+              selectionText: "",
+              range: { from: pos, to: pos },
+              mode: "slash",
+            });
+          }
         }
       }}
       className={`mynotion-editor-root relative w-full ${className}`}
@@ -812,6 +844,7 @@ export function NotionEditor({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-xs"
           onKeyDown={(e) => {
             if (e.key === "Escape" && !videoImporting) {
+              setVideoUrlDraft("");
               setVideoUrlError(null);
               setVideoModalOpen(false);
             }
@@ -828,7 +861,9 @@ export function NotionEditor({
             </h3>
             <form onSubmit={handleInsertVideoUrl} className="space-y-2.5">
               <input
+                ref={videoUrlInputRef}
                 type="text"
+                autoFocus
                 aria-label="Video URL or relative path"
                 placeholder="Paste video URL or relative path..."
                 value={videoUrlDraft}
@@ -871,6 +906,7 @@ export function NotionEditor({
                     type="button"
                     disabled={videoImporting}
                     onClick={() => {
+                      setVideoUrlDraft("");
                       setVideoUrlError(null);
                       setVideoModalOpen(false);
                     }}

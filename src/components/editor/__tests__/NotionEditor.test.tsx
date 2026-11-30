@@ -1624,6 +1624,23 @@ describe("NotionEditor", () => {
     });
     const docBefore = editorInstance!.state.doc;
 
+    const strippedFmRaw = "Body paragraph stays intact.\n";
+    rerender(
+      <NotionEditor
+        notePath="notes/align.md"
+        initialRaw={strippedFmRaw}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    expect(editorInstance!.state.doc).toBe(docBefore);
+    expect(editorInstance!.state.selection.from).toBe(2);
+    expect(editorInstance!.state.selection.to).toBe(6);
+    expect(onContentChange).not.toHaveBeenCalled();
+
     const updatedFmRaw = [
       "---",
       'title: "Updated Title"',
@@ -2037,5 +2054,237 @@ describe("NotionEditor", () => {
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
+  });
+
+  it("test_pointer_drag_blur_and_stale_doc_abort_cleanly", async () => {
+    const onContentChange = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    const { rerender } = render(
+      <NotionEditor
+        notePath="notes/blur-dnd.md"
+        initialRaw={"First block\n\nSecond block\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    const firstEl = (await screen.findByText("First block")).closest("p")!;
+    const secondEl = screen.getByText("Second block").closest("p")!;
+
+    vi.spyOn(firstEl, "getBoundingClientRect").mockReturnValue({
+      top: 20,
+      bottom: 60,
+      left: 56,
+      right: 600,
+      width: 544,
+      height: 40,
+      x: 56,
+      y: 20,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(secondEl, "getBoundingClientRect").mockReturnValue({
+      top: 72,
+      bottom: 112,
+      left: 56,
+      right: 600,
+      width: 544,
+      height: 40,
+      x: 56,
+      y: 72,
+      toJSON: () => ({}),
+    });
+
+    await act(async () => {
+      fireEvent.mouseMove(firstEl);
+    });
+    const dragHandle = await screen.findByRole("button", {
+      name: /Block actions and drag handle/i,
+    });
+
+    // Window blur mid-drag cancels cleanly and clears indicator + opacity class
+    await act(async () => {
+      fireEvent.pointerDown(dragHandle, { button: 0, clientX: 20, clientY: 30 });
+      fireEvent.pointerMove(window, { clientX: 20, clientY: 105 });
+    });
+    expect(screen.getByTestId("block-drop-indicator")).toBeTruthy();
+    expect(firstEl.classList.contains("mynotion-block-dragging")).toBe(true);
+
+    await act(async () => {
+      fireEvent.blur(window);
+    });
+    expect(screen.queryByTestId("block-drop-indicator")).toBeNull();
+    expect(firstEl.classList.contains("mynotion-block-dragging")).toBe(false);
+    expect(onContentChange).not.toHaveBeenCalled();
+
+    // External document replacement mid-drag prevents stale pointerUp move
+    await act(async () => {
+      fireEvent.pointerDown(dragHandle, { button: 0, clientX: 20, clientY: 30 });
+      fireEvent.pointerMove(window, { clientX: 20, clientY: 105 });
+    });
+
+    rerender(
+      <NotionEditor
+        notePath="notes/blur-dnd.md"
+        initialRaw={"Replaced First\n\nReplaced Second\n"}
+        onContentChange={onContentChange}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.pointerUp(window, { clientX: 20, clientY: 105 });
+    });
+
+    const texts = ((editorInstance!.getJSON() as JSONContent).content ?? []).map((n) =>
+      (n.content ?? []).map((c) => c.text ?? "").join(""),
+    );
+    expect(texts).toEqual(["Replaced First", "Replaced Second"]);
+    expect(onContentChange).not.toHaveBeenCalled();
+  });
+
+  it("test_alt_arrow_handles_multi_block_selection_and_container_blocks", async () => {
+    let editorInstance: Editor | null = null;
+    const initialRaw = [
+      "- Bullet one",
+      "- Bullet two",
+      "",
+      "Tail paragraph",
+      "",
+    ].join("\n");
+
+    render(
+      <NotionEditor
+        notePath="notes/multi-move.md"
+        initialRaw={initialRaw}
+        onContentChange={vi.fn()}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // Multi-block selection spanning from inside the bulletList into the trailing paragraph
+    const docSize = editorInstance!.state.doc.content.size;
+    await act(async () => {
+      editorInstance!
+        .chain()
+        .focus()
+        .setTextSelection({ from: 3, to: docSize - 2 })
+        .run();
+      fireEvent.keyDown(editorInstance!.view.dom, {
+        key: "ArrowDown",
+        altKey: true,
+      });
+    });
+
+    const topTypesAfterDown = (
+      (editorInstance!.getJSON() as JSONContent).content ?? []
+    ).map((n) => n.type);
+    expect(topTypesAfterDown).toEqual(["paragraph", "bulletList"]);
+
+    await act(async () => {
+      fireEvent.keyDown(editorInstance!.view.dom, {
+        key: "ArrowUp",
+        altKey: true,
+      });
+    });
+
+    const topTypesAfterUp = (
+      (editorInstance!.getJSON() as JSONContent).content ?? []
+    ).map((n) => n.type);
+    expect(topTypesAfterUp).toEqual(["bulletList", "paragraph"]);
+  });
+
+  it("test_ctrl_j_on_node_selection_uses_slash_mode_and_ignores_dialog_inputs", async () => {
+    const onTriggerInlineAi = vi.fn();
+    let editorInstance: Editor | null = null;
+
+    render(
+      <NotionEditor
+        notePath="notes/ctrl-j-node.md"
+        initialRaw={'<video src="assets/demo.mp4" controls></video>\n'}
+        onContentChange={vi.fn()}
+        onTriggerInlineAi={onTriggerInlineAi}
+        onEditorReady={(ed) => {
+          editorInstance = ed;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(editorInstance).not.toBeNull();
+    });
+
+    // NodeSelection on VideoNode must trigger slash (insert) mode, not selection replacement
+    await act(async () => {
+      editorInstance!.commands.setNodeSelection(0);
+      fireEvent.keyDown(editorInstance!.view.dom, { key: "j", ctrlKey: true });
+    });
+
+    expect(onTriggerInlineAi).toHaveBeenCalledTimes(1);
+    expect(onTriggerInlineAi).toHaveBeenLastCalledWith({
+      selectionText: "",
+      range: { from: 0, to: 0 },
+      mode: "slash",
+    });
+
+    onTriggerInlineAi.mockClear();
+
+    // Open Insert Video modal, verify URL input is focused and Escape clears draft & ignores Ctrl+J
+    await act(async () => {
+      editorInstance!
+        .chain()
+        .focus("end")
+        .insertContent({ type: "paragraph", content: [{ type: "text", text: "/video" }] })
+        .run();
+    });
+    const videoOpt = await screen.findByRole("option", { name: /^Video/i });
+    await act(async () => {
+      fireEvent.click(videoOpt);
+    });
+
+    const urlInput = (await screen.findByLabelText(
+      "Video URL or relative path",
+    )) as HTMLInputElement;
+    await waitFor(() => {
+      expect(document.activeElement).toBe(urlInput);
+    });
+
+    await act(async () => {
+      fireEvent.change(urlInput, { target: { value: "https://example.com/a.mp4" } });
+      fireEvent.keyDown(urlInput, { key: "j", ctrlKey: true });
+    });
+    expect(onTriggerInlineAi).not.toHaveBeenCalled();
+
+    // Escape closes modal and clears draft when reopened
+    await act(async () => {
+      fireEvent.keyDown(urlInput, { key: "Escape" });
+    });
+    expect(screen.queryByRole("dialog", { name: "Insert Video" })).toBeNull();
+
+    await act(async () => {
+      editorInstance!
+        .chain()
+        .focus("end")
+        .insertContent({ type: "paragraph", content: [{ type: "text", text: "/video" }] })
+        .run();
+    });
+    const videoOptAgain = await screen.findByRole("option", { name: /^Video/i });
+    await act(async () => {
+      fireEvent.click(videoOptAgain);
+    });
+    expect(
+      ((await screen.findByLabelText("Video URL or relative path")) as HTMLInputElement)
+        .value,
+    ).toBe("");
   });
 });

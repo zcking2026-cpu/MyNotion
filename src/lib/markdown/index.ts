@@ -51,5 +51,6 @@ export {
   type TextNode,
   type TiptapMark,
   type ToggleNode,
+  type VideoNode,
   type WikilinkNode,
 } from "./types";

@@ -9,6 +9,7 @@ import {
   listNoteVersions,
   pickExportZipPath,
   pickMediaFile,
+  resolveSafeUploadVideoExtension,
   restoreNoteVersion,
   saveNoteVersion,
   setVersionRetentionLimit,
@@ -124,5 +125,41 @@ describe("Task 1 & 2 Tauri IPC wrappers", () => {
         filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
       }),
     );
+  });
+
+  it("clamps setVersionRetentionLimit in Tauri mode for floats, low, high, and NaN", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    vi.mocked(invoke).mockImplementation(async (_cmd, args) => {
+      const payload = args as { maxVersions: number };
+      return payload.maxVersions;
+    });
+
+    expect(await setVersionRetentionLimit(25.5)).toBe(26);
+    expect(invoke).toHaveBeenLastCalledWith("set_version_retention_limit", {
+      maxVersions: 26,
+    });
+
+    expect(await setVersionRetentionLimit(2)).toBe(5);
+    expect(invoke).toHaveBeenLastCalledWith("set_version_retention_limit", {
+      maxVersions: 5,
+    });
+
+    expect(await setVersionRetentionLimit(999)).toBe(200);
+    expect(invoke).toHaveBeenLastCalledWith("set_version_retention_limit", {
+      maxVersions: 200,
+    });
+
+    expect(await setVersionRetentionLimit(Number.NaN)).toBe(30);
+    expect(invoke).toHaveBeenLastCalledWith("set_version_retention_limit", {
+      maxVersions: 30,
+    });
+  });
+
+  it("resolveSafeUploadVideoExtension rejects extensionless filenames without MIME", () => {
+    const extensionless = new File(["bytes"], "mp4", { type: "" });
+    expect(resolveSafeUploadVideoExtension(extensionless)).toBeNull();
+
+    const validMp4 = new File(["bytes"], "clip.mp4", { type: "" });
+    expect(resolveSafeUploadVideoExtension(validMp4)).toBe("mp4");
   });
 });

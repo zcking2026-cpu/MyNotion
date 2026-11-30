@@ -129,9 +129,28 @@ function swapTopLevelBlock(editor: Editor, direction: -1 | 1): boolean {
   if (selection instanceof NodeSelection) {
     tr.setSelection(NodeSelection.create(tr.doc, newBlockPos));
   } else {
-    tr.setSelection(
-      TextSelection.create(tr.doc, newBlockPos + relFrom, newBlockPos + relTo),
+    const maxPos = newBlockPos + currentNode.nodeSize;
+    const clampedFrom = Math.max(
+      newBlockPos,
+      Math.min(maxPos, newBlockPos + relFrom),
     );
+    const clampedTo = Math.max(
+      newBlockPos,
+      Math.min(maxPos, newBlockPos + relTo),
+    );
+    const nearFrom = TextSelection.near(
+      tr.doc.resolve(clampedFrom),
+      clampedFrom >= maxPos ? -1 : 1,
+    );
+    const nearTo = TextSelection.near(
+      tr.doc.resolve(clampedTo),
+      clampedTo >= maxPos ? -1 : 1,
+    );
+    if (nearFrom instanceof TextSelection && nearTo instanceof TextSelection) {
+      tr.setSelection(TextSelection.between(nearFrom.$from, nearTo.$to));
+    } else {
+      tr.setSelection(nearFrom);
+    }
   }
   tr.scrollIntoView();
   view.dispatch(tr);

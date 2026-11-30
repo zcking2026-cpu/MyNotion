@@ -591,6 +591,14 @@ export function DragHandleMenu({
     e.preventDefault();
     cancelDragSession();
 
+    const handleEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      handleEl.setPointerCapture?.(pointerId);
+    } catch {
+      // Ignore pointer capture failures in synthetic test environments.
+    }
+
     const session: DragSession = {
       sourcePos: hovered.pos,
       sourceNode: hovered.node,
@@ -662,8 +670,16 @@ export function DragHandleMenu({
         return;
       }
 
+      if (
+        sourcePos < 0 ||
+        sourcePos >= editor.state.doc.content.size ||
+        editor.state.doc.resolve(sourcePos).depth !== 0
+      ) {
+        return;
+      }
+
       const freshNode = editor.state.doc.nodeAt(sourcePos);
-      if (!freshNode) {
+      if (!freshNode || freshNode !== sourceNode) {
         return;
       }
       const tr = editor.state.tr;
@@ -686,10 +702,20 @@ export function DragHandleMenu({
       cancelDragSession();
     };
 
+    const handleWindowBlur = () => {
+      cancelDragSession();
+    };
+
     const cleanup = () => {
+      try {
+        handleEl.releasePointerCapture?.(pointerId);
+      } catch {
+        // Ignore release failures if capture was already released.
+      }
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("pointerup", handlePointerUp);
       window.removeEventListener("pointercancel", handlePointerCancel);
+      window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
       if (dragCleanupRef.current === cleanup) {
         dragCleanupRef.current = null;
@@ -700,6 +726,7 @@ export function DragHandleMenu({
     window.addEventListener("pointermove", handlePointerMove);
     window.addEventListener("pointerup", handlePointerUp);
     window.addEventListener("pointercancel", handlePointerCancel);
+    window.addEventListener("blur", handleWindowBlur);
     window.addEventListener("keydown", handleKeyDown, { capture: true });
   };
 
