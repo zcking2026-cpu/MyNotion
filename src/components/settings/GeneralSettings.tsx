@@ -3,11 +3,17 @@ import { useRef } from "react";
 import { useEditorStore } from "../../stores/editorStore";
 import { useVaultStore } from "../../stores/vaultStore";
 
+const VERSION_RETENTION_OPTIONS = [10, 30, 50, 100] as const;
+
 export function GeneralSettings() {
   const theme = useEditorStore((s) => s.theme);
   const setTheme = useEditorStore((s) => s.setTheme);
   const tabsEnabled = useEditorStore((s) => s.tabsEnabled);
   const setTabsEnabled = useEditorStore((s) => s.setTabsEnabled);
+  const versionRetentionLimit = useEditorStore((s) => s.versionRetentionLimit);
+  const setVersionRetentionLimit = useEditorStore(
+    (s) => s.setVersionRetentionLimit,
+  );
 
   const togglingTabsRef = useRef(false);
 
@@ -115,6 +121,44 @@ export function GeneralSettings() {
               }`}
             />
           </button>
+        </div>
+
+        {/* Version History Limit Row */}
+        <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="text-[13px] font-medium text-[var(--mn-text)]">
+              Version History Limit
+            </div>
+            <p className="text-xs leading-relaxed text-[var(--mn-muted)]">
+              Maximum deduplicated snapshots retained per note in local AppData
+              (default 30).
+            </p>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Version History Limit"
+            className="inline-flex shrink-0 items-center rounded-lg border border-[var(--mn-border)] bg-[var(--mn-sidebar)] p-0.5"
+          >
+            {VERSION_RETENTION_OPTIONS.map((limit) => {
+              const selected = versionRetentionLimit === limit;
+              return (
+                <button
+                  key={limit}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => void setVersionRetentionLimit(limit)}
+                  className={`min-w-[40px] rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors duration-150 active:scale-[0.98] ${
+                    selected
+                      ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] ring-1 ring-[var(--mn-border)]"
+                      : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
+                  }`}
+                >
+                  {limit}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

@@ -17,8 +17,54 @@ describe("SettingsModal & GeneralSettings", () => {
       rightDrawerOpen: false,
       rightAiPanelOpen: false,
       commandPaletteOpen: false,
+      versionRetentionLimit: 30,
     });
     useEditorStore.getState().clearToast();
+  });
+
+  it("test_version_retention_limit_selector_persists_cap", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const setLimitSpy = vi
+      .spyOn(tauriApi, "setVersionRetentionLimit")
+      .mockImplementation(async (n) => n);
+
+    render(<SettingsModal open={true} initialTab="general" onClose={vi.fn()} />);
+
+    const limitGroup = screen.getByRole("group", {
+      name: "Version History Limit",
+    });
+    expect(limitGroup).toBeTruthy();
+
+    const btn10 = screen.getByRole("button", { name: "10" });
+    const btn30 = screen.getByRole("button", { name: "30" });
+    const btn50 = screen.getByRole("button", { name: "50" });
+    const btn100 = screen.getByRole("button", { name: "100" });
+
+    expect(btn30.getAttribute("aria-pressed")).toBe("true");
+    expect(btn50.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      fireEvent.click(btn50);
+    });
+
+    expect(setLimitSpy).toHaveBeenCalledWith(50);
+    expect(useEditorStore.getState().versionRetentionLimit).toBe(50);
+    expect(btn50.getAttribute("aria-pressed")).toBe("true");
+    expect(btn30.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      fireEvent.click(btn10);
+    });
+    expect(setLimitSpy).toHaveBeenCalledWith(10);
+    expect(useEditorStore.getState().versionRetentionLimit).toBe(10);
+    expect(btn10.getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => {
+      fireEvent.click(btn100);
+    });
+    expect(setLimitSpy).toHaveBeenCalledWith(100);
+    expect(useEditorStore.getState().versionRetentionLimit).toBe(100);
+    expect(btn100.getAttribute("aria-pressed")).toBe("true");
   });
 
   it("test_navigation_tabs_switch_persists_setting_and_collapses_tabs_safely", async () => {

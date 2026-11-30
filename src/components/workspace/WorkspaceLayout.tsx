@@ -44,14 +44,17 @@ import {
   type InlineAiTrigger,
   NotionEditor,
 } from "../editor/NotionEditor";
+import type { PageTreeNode } from "../../lib/pageTree";
 import { SettingsModal, type SettingsTabId } from "../settings/SettingsModal";
 import { CommandPalette } from "./CommandPalette";
 import { ConflictBanner } from "./ConflictBanner";
+import { ExportModal } from "./ExportModal";
 import { OutlineBacklinksDrawer } from "./OutlineBacklinksDrawer";
 import { PageHeader } from "./PageHeader";
 import { PropertiesBar } from "./PropertiesBar";
 import { Sidebar } from "./Sidebar";
 import { TabBar } from "./TabBar";
+import { VersionHistoryModal } from "./VersionHistoryModal";
 
 export interface WorkspaceLayoutProps {
   renderFolderDatabaseView?: (folderRel: string) => ReactNode;
@@ -104,6 +107,15 @@ export function WorkspaceLayout({
 }: WorkspaceLayoutProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
+  const [historyTarget, setHistoryTarget] = useState<{
+    noteRelPath: string;
+    tabId: string | null;
+  } | null>(null);
+  const [exportTarget, setExportTarget] = useState<{
+    noteRelPath: string;
+    noteTitle: string;
+    tabId: string | null;
+  } | null>(null);
   const [inlineAiSession, setInlineAiSession] =
     useState<InlineAiSession | null>(null);
   const [addPropertyRequest, setAddPropertyRequest] = useState<{
@@ -490,6 +502,108 @@ export function WorkspaceLayout({
 
   const primaryTab = openTabs.find((t) => t.id === activeTabId) ?? null;
   const splitTab = openTabs.find((t) => t.id === splitTabId) ?? null;
+  const isDbView =
+    Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
+  const focusedTab =
+    focusedPane === "split" && splitTab ? splitTab : primaryTab;
+  const activeNoteTab =
+    !isDbView && focusedTab && !focusedTab.isVirtual ? focusedTab : null;
+
+  const liveHistoryTab = historyTarget
+    ? (openTabs.find(
+        (t) =>
+          !t.isVirtual &&
+          ((historyTarget.tabId && t.id === historyTarget.tabId) ||
+            t.relPath.toLowerCase() === historyTarget.noteRelPath.toLowerCase()),
+      ) ?? null)
+    : null;
+
+  const liveExportTab = exportTarget
+    ? (openTabs.find(
+        (t) =>
+          !t.isVirtual &&
+          ((exportTarget.tabId && t.id === exportTarget.tabId) ||
+            t.relPath.toLowerCase() === exportTarget.noteRelPath.toLowerCase()),
+      ) ?? null)
+    : null;
+
+  useEffect(() => {
+    if (!vaultPath) {
+      setHistoryTarget(null);
+      setExportTarget(null);
+    }
+  }, [vaultPath]);
+
+  const handleOpenHistoryForTab = useCallback(
+    (tab?: OpenNoteTab | null) => {
+      const target = tab ?? activeNoteTab;
+      if (!target || target.isVirtual) {
+        return;
+      }
+      setHistoryTarget({ noteRelPath: target.relPath, tabId: target.id });
+      onOpenHistory?.();
+    },
+    [activeNoteTab, onOpenHistory],
+  );
+
+  const handleOpenHistoryForNode = useCallback(
+    (node: PageTreeNode) => {
+      if (!node.noteRelPath) {
+        return;
+      }
+      const matchingTab = useVaultStore
+        .getState()
+        .openTabs.find(
+          (t) =>
+            !t.isVirtual &&
+            t.relPath.toLowerCase() === node.noteRelPath!.toLowerCase(),
+        );
+      setHistoryTarget({
+        noteRelPath: matchingTab?.relPath ?? node.noteRelPath,
+        tabId: matchingTab?.id ?? null,
+      });
+      onOpenHistory?.();
+    },
+    [onOpenHistory],
+  );
+
+  const handleOpenExportForTab = useCallback(
+    (tab?: OpenNoteTab | null) => {
+      const target = tab ?? activeNoteTab;
+      if (!target || target.isVirtual) {
+        return;
+      }
+      setExportTarget({
+        noteRelPath: target.relPath,
+        noteTitle: target.title,
+        tabId: target.id,
+      });
+      onRequestExport?.();
+    },
+    [activeNoteTab, onRequestExport],
+  );
+
+  const handleOpenExportForNode = useCallback(
+    (node: PageTreeNode) => {
+      if (!node.noteRelPath) {
+        return;
+      }
+      const matchingTab = useVaultStore
+        .getState()
+        .openTabs.find(
+          (t) =>
+            !t.isVirtual &&
+            t.relPath.toLowerCase() === node.noteRelPath!.toLowerCase(),
+        );
+      setExportTarget({
+        noteRelPath: matchingTab?.relPath ?? node.noteRelPath,
+        noteTitle: matchingTab?.title ?? node.title,
+        tabId: matchingTab?.id ?? null,
+      });
+      onRequestExport?.();
+    },
+    [onRequestExport],
+  );
 
   useEffect(() => {
     setAddPropertyRequest((prev) => {
@@ -568,7 +682,7 @@ export function WorkspaceLayout({
           key={`hdr:${pane}:${tab.id}`}
           tab={tab}
           pane={pane}
-          onRequestExport={onRequestExport}
+          onRequestExport={() => handleOpenExportForTab(tab)}
           onRequestAddProperty={() =>
             setAddPropertyRequest((prev) => ({
               ...prev,
@@ -621,10 +735,16 @@ export function WorkspaceLayout({
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--mn-bg)] text-[var(--mn-text)]">
-      {sidebarOpen && <Sidebar onOpenSettings={() => handleOpenSettings("general")} />}
+      {sidebarOpen && (
+        <Sidebar
+          onOpenSettings={() => handleOpenSettings("general")}
+          onOpenHistory={handleOpenHistoryForNode}
+          onOpenExport={handleOpenExportForNode}
+        />
+      )}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TabBar hasAiPanel={true} onOpenHistory={onOpenHistory} />
+        <TabBar hasAiPanel={true} onOpenHistory={() => handleOpenHistoryForTab()} />
 
         {statusToast && (
           <div
@@ -786,14 +906,32 @@ export function WorkspaceLayout({
 
       <CommandPalette
         onOpenSettings={() => handleOpenSettings("general")}
-        onOpenHistory={onOpenHistory}
-        onOpenExport={onRequestExport}
+        onOpenHistory={
+          activeNoteTab ? () => handleOpenHistoryForTab(activeNoteTab) : undefined
+        }
+        onOpenExport={
+          activeNoteTab ? () => handleOpenExportForTab(activeNoteTab) : undefined
+        }
       />
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         initialTab={settingsTab}
         renderMcpTab={renderMcpSettingsTab}
+      />
+      <VersionHistoryModal
+        open={historyTarget !== null}
+        noteRelPath={liveHistoryTab?.relPath ?? historyTarget?.noteRelPath ?? null}
+        tabId={liveHistoryTab?.id ?? historyTarget?.tabId ?? null}
+        currentContent={liveHistoryTab?.content ?? null}
+        onClose={() => setHistoryTarget(null)}
+      />
+      <ExportModal
+        open={exportTarget !== null}
+        noteRelPath={liveExportTab?.relPath ?? exportTarget?.noteRelPath ?? null}
+        noteTitle={liveExportTab?.title ?? exportTarget?.noteTitle ?? null}
+        tabId={liveExportTab?.id ?? exportTarget?.tabId ?? null}
+        onClose={() => setExportTarget(null)}
       />
     </div>
   );

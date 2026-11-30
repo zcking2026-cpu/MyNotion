@@ -3,6 +3,8 @@ import {
   ChevronDown,
   ChevronRight,
   Columns2,
+  Download,
+  History,
   Kanban,
   Moon,
   MoreHorizontal,
@@ -31,6 +33,8 @@ import { noteStemFromPath, useVaultStore } from "../../stores/vaultStore";
 
 export interface SidebarProps {
   onOpenSettings?: () => void;
+  onOpenHistory?: (node: PageTreeNode) => void;
+  onOpenExport?: (node: PageTreeNode) => void;
 }
 
 function reportSidebarError(err: unknown): void {
@@ -49,7 +53,11 @@ function flattenPageNodes(nodes: PageTreeNode[]): PageTreeNode[] {
   return result;
 }
 
-export function Sidebar({ onOpenSettings }: SidebarProps) {
+export function Sidebar({
+  onOpenSettings,
+  onOpenHistory,
+  onOpenExport,
+}: SidebarProps) {
   const vaultPath = useVaultStore((s) => s.vaultPath);
   const tree = useVaultStore((s) => s.tree);
   const notesCatalog = useVaultStore((s) => s.notesCatalog);
@@ -580,6 +588,39 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
               <Pencil className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
               <span>Rename</span>
             </button>
+
+            {node.noteRelPath !== null && (onOpenHistory || onOpenExport) && (
+              <>
+                {onOpenHistory && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuNodeId(null);
+                      onOpenHistory(node);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
+                  >
+                    <History className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+                    <span>Version History</span>
+                  </button>
+                )}
+                {onOpenExport && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuNodeId(null);
+                      onOpenExport(node);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
+                  >
+                    <Download className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+                    <span>Export Note...</span>
+                  </button>
+                )}
+              </>
+            )}
 
             <div className="my-1 h-px bg-[var(--mn-border)]" />
 
