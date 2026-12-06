@@ -61,6 +61,8 @@ pub enum VaultError {
     Database(String),
     #[error("no vault is currently open")]
     NoActiveVault,
+    #[error("VaultMismatch: {0}")]
+    VaultMismatch(String),
     #[error("file watcher error: {0}")]
     Watcher(String),
     #[error("failed to move entry to system trash: {0}")]
@@ -463,7 +465,26 @@ impl VaultFs {
                 ))
             })?;
 
-        let mut src_file = std::fs::File::open(source_abs_path)?;
+        let src_file = std::fs::File::open(source_abs_path)?;
+        self.import_opened_asset_file(&note_norm, src_file, &clean_ext)
+    }
+
+    /// Stream an already-opened, validated media file handle into Vault-root `assets/`
+    /// with 64 KiB SHA-256 deduplication and atomic staging.
+    pub(crate) fn import_opened_asset_file(
+        &self,
+        note_rel_path: &str,
+        mut src_file: std::fs::File,
+        clean_ext: &str,
+    ) -> Result<SavedAsset, VaultError> {
+        let (_, note_norm) = self.resolve_non_empty(note_rel_path)?;
+        let clean_ext = clean_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !is_allowed_asset_extension(&clean_ext) {
+            return Err(VaultError::InvalidPath(format!(
+                "unsupported media asset extension: {clean_ext}"
+            )));
+        }
+
         let (full_hash_hex, source_len) = stream_sha256_and_len(&mut src_file)?;
         let short_hash = &full_hash_hex[..12];
 
@@ -914,7 +935,7 @@ pub fn is_markdown_filename(name: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
-fn metadata_mtime_ms(meta: &std::fs::Metadata) -> i64 {
+pub(crate) fn metadata_mtime_ms(meta: &std::fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())

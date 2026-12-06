@@ -12,9 +12,13 @@ use index::{GlobalDb, IndexError, VaultDb};
 use llm::StreamRegistry;
 use mcp::McpManager;
 use secrets::SecretStore;
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
-use vault::{SelfWriteTracker, VaultError, VaultFs, VaultWatcher};
+use vault::{
+    ExternalFileRegistry, OpenDeliveryState, SelfWriteTracker, VaultError, VaultFs, VaultWatcher,
+};
 
 impl From<IndexError> for VaultError {
     fn from(err: IndexError) -> Self {
@@ -43,6 +47,8 @@ pub struct AppState {
     pub mcp: McpManager,
     pub active_vault: Mutex<Option<ActiveVault>>,
     pub self_writes: Arc<SelfWriteTracker>,
+    pub open_delivery: Mutex<OpenDeliveryState>,
+    pub external_files: Arc<ExternalFileRegistry>,
 }
 
 impl AppState {
@@ -61,6 +67,8 @@ impl AppState {
             mcp,
             active_vault: Mutex::new(None),
             self_writes: Arc::new(SelfWriteTracker::default()),
+            open_delivery: Mutex::new(OpenDeliveryState::default()),
+            external_files: Arc::new(ExternalFileRegistry::new()),
         })
     }
 
@@ -81,7 +89,7 @@ pub mod commands {
         execute_vault_tool_with_max_versions, list_vault_tool_definitions as list_vault_tools_impl,
         revert_ai_snapshot_with_deps, VaultToolDefinition, VaultToolResult,
     };
-    use crate::app_paths::{sha256_hex, AppPaths};
+    use crate::app_paths::{sha256_hex, strip_windows_verbatim, AppPaths};
     use crate::index::db::rel_paths_match;
     use crate::index::{
         ApprovalPolicy, BacklinkHit, ChatMessageRecord, ChatSessionRecord, DatabaseQuery,
@@ -101,18 +109,23 @@ pub mod commands {
     use crate::vault::fs::is_markdown_filename;
     use crate::vault::{
         apply_move_plan, export_note_bundle as export_note_bundle_impl, extract_note_meta,
-        fetch_bookmark_metadata as fetch_bookmark_impl, move_page_subtree as move_page_subtree_impl,
-        patch_yaml_frontmatter, plan_move_or_rename, BookmarkError, BookmarkMetadata, ExportFormat,
-        ExportReceipt, MovePlan, MoveReceipt, NoteFileContent, PageSubtreeMoveInput,
-        PageSubtreeMoveReceipt, SavedAsset, SelfWriteTracker, VaultError, VaultFs, VaultTreeNode,
-        VaultWatchEvent, VaultWatcher, WriteReceipt,
+        fetch_bookmark_metadata as fetch_bookmark_impl, ingest_os_markdown_paths,
+        is_external_markdown_extension, is_safe_raster_image_extension,
+        move_page_subtree as move_page_subtree_impl, patch_yaml_frontmatter, plan_move_or_rename,
+        BookmarkError, BookmarkMetadata, ExportFormat, ExportReceipt, ExternalMarkdownFile,
+        ExternalWriteMode, ExternalWriteOutcome, ImportedExternalNote, MarkdownOpenTarget,
+        MovePlan, MoveReceipt, NoteFileContent, PageSubtreeMoveInput, PageSubtreeMoveReceipt,
+        RegisterOpenListenerResult, SavedAsset, SelfWriteTracker, VaultError, VaultFs,
+        VaultPromotionList, VaultTreeNode, VaultWatchEvent, VaultWatcher, WriteReceipt,
     };
     use crate::{ActiveVault, AppState};
     use serde::Serialize;
     use std::collections::HashMap;
+    use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use tauri::ipc::Channel;
     use tauri::{AppHandle, Emitter, Manager, State};
+    use tauri_plugin_dialog::DialogExt;
 
     const VERSION_RETENTION_SETTING_KEY: &str = "versions.max_per_note";
     const DEFAULT_MAX_VERSIONS: usize = 30;
@@ -181,13 +194,273 @@ pub mod commands {
         active_fs(&state)?.list_tree()
     }
 
-    /// Read a UTF-8 Markdown note from the active Vault.
+    /// Read a UTF-8 Markdown note from the active Vault, optionally verifying
+    /// `expected_vault_hash` while holding the `ActiveVault` lock.
     #[tauri::command]
     pub fn read_note_file(
         rel_path: String,
+        expected_vault_hash: Option<String>,
         state: State<'_, AppState>,
     ) -> Result<NoteFileContent, VaultError> {
-        active_fs(&state)?.read_note(&rel_path)
+        read_note_file_with_state(&state, &rel_path, expected_vault_hash.as_deref())
+    }
+
+    pub fn read_note_file_with_state(
+        state: &AppState,
+        rel_path: &str,
+        expected_vault_hash: Option<&str>,
+    ) -> Result<NoteFileContent, VaultError> {
+        active_fs_matching_hash(state, expected_vault_hash)?.read_note(rel_path)
+    }
+
+    /// Register a frontend open-request listener generation and replay pending unacknowledged
+    /// envelopes non-destructively.
+    #[tauri::command]
+    pub fn register_open_listener(
+        subscription_gen: u64,
+        state: State<'_, AppState>,
+    ) -> RegisterOpenListenerResult {
+        state
+            .open_delivery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_listener(subscription_gen)
+    }
+
+    /// Acknowledge processed `"app:open-markdown"` envelopes for the active `listener_id`.
+    #[tauri::command]
+    pub fn ack_open_requests(
+        listener_id: u64,
+        request_ids: Vec<u64>,
+        state: State<'_, AppState>,
+    ) {
+        state
+            .open_delivery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ack_requests(listener_id, &request_ids);
+    }
+
+    /// Unregister a frontend open-request listener generation safely.
+    #[tauri::command]
+    pub fn unregister_open_listener(subscription_gen: u64, state: State<'_, AppState>) {
+        state
+            .open_delivery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unregister_listener(subscription_gen);
+    }
+
+    pub fn close_vault_with_state(state: &AppState) {
+        let mut guard = state
+            .active_vault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+        state.self_writes.clear();
+    }
+
+    /// Close the active Vault (stopping its watcher and closing DB handles) while keeping
+    /// open standalone external grants and the external watcher intact.
+    #[tauri::command]
+    pub fn close_vault(state: State<'_, AppState>) {
+        close_vault_with_state(&state);
+    }
+
+    /// List open standalone external `.md` grants that fall inside the active Vault
+    /// without revoking any grant.
+    #[tauri::command]
+    pub fn list_vault_promotion_candidates(
+        state: State<'_, AppState>,
+    ) -> Result<VaultPromotionList, VaultError> {
+        let (root, vault_hash) = active_vault_root_and_hash(&state)
+            .ok_or(VaultError::NoActiveVault)?;
+        Ok(state
+            .external_files
+            .list_promotion_candidates(&root, &vault_hash))
+    }
+
+    /// Open a native OS multi-select Markdown file picker and ingest chosen `.md`/`.markdown` files.
+    #[tauri::command]
+    pub async fn pick_and_open_markdown_files(
+        app: AppHandle,
+        state: State<'_, AppState>,
+    ) -> Result<Vec<MarkdownOpenTarget>, VaultError> {
+        let registry = state.external_files.clone();
+        let active_info = active_vault_root_and_hash(&state);
+        tokio::task::spawn_blocking(move || {
+            let Some(selected) = app
+                .dialog()
+                .file()
+                .add_filter("Markdown Files", &["md", "markdown"])
+                .blocking_pick_files()
+            else {
+                return Ok(Vec::new());
+            };
+            let raw_paths: Vec<OsString> = selected
+                .into_iter()
+                .filter_map(|fp| fp.into_path().ok().map(PathBuf::into_os_string))
+                .collect();
+            ingest_os_markdown_paths(
+                &registry,
+                active_info.as_ref().map(|(r, h)| (r.as_path(), h.as_str())),
+                &raw_paths,
+                None,
+            )
+        })
+        .await
+        .map_err(|err| VaultError::Io(std::io::Error::other(err.to_string())))?
+    }
+
+    /// Read a granted standalone external Markdown file via handle-bound validation and ensure
+    /// its parent directory is watched.
+    #[tauri::command]
+    pub fn read_external_markdown(
+        external_id: String,
+        state: State<'_, AppState>,
+    ) -> Result<ExternalMarkdownFile, VaultError> {
+        state.external_files.read_external_markdown(&external_id)
+    }
+
+    /// Atomically write or restore a granted standalone external Markdown file under explicit
+    /// `Normal` / `KeepMine` / `Restore` commit semantics.
+    #[tauri::command]
+    pub fn write_external_markdown(
+        external_id: String,
+        content: String,
+        mode: ExternalWriteMode,
+        state: State<'_, AppState>,
+    ) -> Result<ExternalWriteOutcome, VaultError> {
+        state
+            .external_files
+            .write_external_markdown(&external_id, &content, mode)
+    }
+
+    /// Revoke an open standalone external grant and unwatch its parent directory if unused.
+    #[tauri::command]
+    pub fn close_external_markdown(external_id: String, state: State<'_, AppState>) {
+        state.external_files.revoke_grant(&external_id);
+    }
+
+    /// Validate a relative media asset under a granted external `.md` file's parent directory,
+    /// allow ONLY that single file in Tauri's asset protocol scope, and return its canonical path.
+    #[tauri::command]
+    pub fn resolve_external_media_asset(
+        external_id: String,
+        rel_src: String,
+        app: AppHandle,
+        state: State<'_, AppState>,
+    ) -> Result<String, VaultError> {
+        let final_asset_path = state
+            .external_files
+            .resolve_external_media_path(&external_id, &rel_src)?;
+        allow_external_asset_file(&app, &final_asset_path)?;
+        Ok(final_asset_path.to_string_lossy().to_string())
+    }
+
+    /// Import a granted standalone external Markdown file (or `content_override`) and its safe
+    /// relative media into the active Vault while verifying `expected_vault_hash` under lock.
+    #[tauri::command]
+    pub async fn import_external_markdown_to_vault(
+        external_id: String,
+        expected_vault_hash: String,
+        target_folder_rel: String,
+        content_override: Option<String>,
+        state: State<'_, AppState>,
+    ) -> Result<ImportedExternalNote, VaultError> {
+        import_external_markdown_to_vault_with_state(
+            &state,
+            &external_id,
+            &expected_vault_hash,
+            &target_folder_rel,
+            content_override,
+        )
+        .await
+    }
+
+    pub async fn import_external_markdown_to_vault_with_state(
+        state: &AppState,
+        external_id: &str,
+        expected_vault_hash: &str,
+        target_folder_rel: &str,
+        content_override: Option<String>,
+    ) -> Result<ImportedExternalNote, VaultError> {
+        let (fs, db, vault_hash) = active_fs_and_db_matching_hash(state, expected_vault_hash)?;
+        let registry = state.external_files.clone();
+        let self_writes = state.self_writes.clone();
+        let ext_id = external_id.to_string();
+        let folder_rel = target_folder_rel.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            registry.import_to_vault(
+                &ext_id,
+                &fs,
+                &db,
+                &self_writes,
+                &vault_hash,
+                &folder_rel,
+                content_override.as_deref(),
+            )
+        })
+        .await
+        .map_err(|err| VaultError::Io(std::io::Error::other(err.to_string())))?
+    }
+
+    pub fn ingest_and_deliver_markdown_paths<R: tauri::Runtime>(
+        state: &AppState,
+        app: &AppHandle<R>,
+        raw_paths: &[OsString],
+        base_cwd: Option<&Path>,
+    ) -> Result<Vec<MarkdownOpenTarget>, VaultError> {
+        let active_info = active_vault_root_and_hash(state);
+        let targets = ingest_os_markdown_paths(
+            &state.external_files,
+            active_info.as_ref().map(|(r, h)| (r.as_path(), h.as_str())),
+            raw_paths,
+            base_cwd,
+        )?;
+        if !targets.is_empty() {
+            let queued = {
+                let mut delivery = state
+                    .open_delivery
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                delivery.enqueue(targets.clone())
+            };
+            if let Some((envelope, true)) = queued {
+                let _ = app.emit("app:open-markdown", envelope);
+            }
+        }
+        Ok(targets)
+    }
+
+    pub fn classify_drag_drop_paths(paths: &[PathBuf]) -> (Vec<OsString>, Vec<String>) {
+        let md_paths: Vec<OsString> = paths
+            .iter()
+            .filter(|p| {
+                is_external_markdown_extension(p)
+                    && std::fs::metadata(p).is_ok_and(|m| m.is_file())
+            })
+            .map(|p| p.as_os_str().to_os_string())
+            .collect();
+        if !md_paths.is_empty() {
+            return (md_paths, Vec::new());
+        }
+
+        let mut media_paths = Vec::new();
+        for p in paths {
+            if !is_safe_raster_image_extension(p) {
+                continue;
+            }
+            if !std::fs::metadata(p).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(p) {
+                let clean = strip_windows_verbatim(&canon);
+                media_paths.push(clean.to_string_lossy().to_string());
+            }
+        }
+        (Vec::new(), media_paths)
     }
 
     /// Atomically write a Markdown note while suppressing self-write watcher echoes,
@@ -1038,6 +1311,82 @@ pub mod commands {
             .ok_or(VaultError::NoActiveVault)
     }
 
+    fn active_fs_matching_hash(
+        state: &AppState,
+        expected_vault_hash: Option<&str>,
+    ) -> Result<VaultFs, VaultError> {
+        let guard = state
+            .active_vault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (guard.as_ref(), expected_vault_hash) {
+            (None, Some(expected)) => Err(VaultError::VaultMismatch(format!(
+                "expected vault hash '{expected}', but no vault is active"
+            ))),
+            (None, None) => Err(VaultError::NoActiveVault),
+            (Some(active), Some(expected)) => {
+                let actual = AppPaths::vault_hash(active.fs.root());
+                if actual != expected {
+                    return Err(VaultError::VaultMismatch(format!(
+                        "expected vault hash '{expected}', active vault is '{actual}'"
+                    )));
+                }
+                Ok(active.fs.clone())
+            }
+            (Some(active), None) => Ok(active.fs.clone()),
+        }
+    }
+
+    fn active_fs_and_db_matching_hash(
+        state: &AppState,
+        expected_vault_hash: &str,
+    ) -> Result<(VaultFs, VaultDb, String), VaultError> {
+        let guard = state
+            .active_vault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return Err(VaultError::VaultMismatch(format!(
+                "expected vault hash '{expected_vault_hash}', but no vault is active"
+            )));
+        };
+        let actual = AppPaths::vault_hash(active.fs.root());
+        if actual != expected_vault_hash {
+            return Err(VaultError::VaultMismatch(format!(
+                "expected vault hash '{expected_vault_hash}', active vault is '{actual}'"
+            )));
+        }
+        Ok((active.fs.clone(), active.db.clone(), actual))
+    }
+
+    fn active_vault_root_and_hash(state: &AppState) -> Option<(PathBuf, String)> {
+        let guard = state
+            .active_vault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_ref().map(|active| {
+            (
+                active.fs.root().to_path_buf(),
+                AppPaths::vault_hash(active.fs.root()),
+            )
+        })
+    }
+
+    /// Grant Tauri's asset protocol dynamic read access to a single external media file.
+    pub fn allow_external_asset_file<R: tauri::Runtime>(
+        app: &AppHandle<R>,
+        final_asset_path: &std::path::Path,
+    ) -> Result<(), VaultError> {
+        app.asset_protocol_scope()
+            .allow_file(final_asset_path)
+            .map_err(|err| {
+                VaultError::Io(std::io::Error::other(format!(
+                    "failed to grant external asset protocol scope for {}: {err}",
+                    final_asset_path.display()
+                )))
+            })
+    }
+
     /// Grant Tauri's asset protocol dynamic read access to `vault_root` recursively.
     /// Note: Tauri 2.13's `Scope::forbid_directory` permanently overrides any later `allow_directory`
     /// with no `unforbid`/`clear` API, so previously opened vaults are intentionally not forbidden
@@ -1056,9 +1405,9 @@ pub mod commands {
             })
     }
 
-    fn activate_vault(
+    pub fn activate_vault<R: tauri::Runtime>(
         state: &AppState,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         fs: VaultFs,
     ) -> Result<VaultInfo, VaultError> {
         let mut guard = state
@@ -1346,34 +1695,133 @@ pub mod commands {
 }
 
 pub use commands::{
-    app_health, apply_move_note, chat_append_message, chat_create_session, chat_delete_session,
-    chat_list_messages, chat_list_sessions, chat_rename_session, chat_update_message,
-    chat_update_session_provider, create_folder, create_note_file, create_starter_vault,
-    delete_llm_provider, delete_note_version, delete_vault_entry, execute_vault_tool,
-    export_note_bundle, extract_tasks, fetch_bookmark_metadata, get_backlinks, get_fold_state,
-    get_folder_view_schema, get_global_setting, get_note_version, get_recent_vaults,
-    get_tool_approval_policy, import_vault_asset_from_path, list_llm_providers, list_note_versions,
-    list_tool_approval_policies, list_vault_tool_definitions, list_vault_tree, llm_abort_stream,
-    llm_stream_chat, llm_test_connection, mcp_call_tool, mcp_connect, mcp_disconnect,
-    mcp_get_config_json, mcp_get_prompt, mcp_get_vault_overrides, mcp_list_capabilities,
-    mcp_list_servers, mcp_oauth_login, mcp_oauth_logout, mcp_read_resource, mcp_save_config_json,
-    mcp_set_vault_override, move_page_subtree, open_vault, patch_note_frontmatter, plan_move_note,
-    query_database_notes, read_note_file, restore_note_version, revert_ai_snapshot,
-    save_folder_view_schema, save_llm_provider, save_note_version, save_vault_asset, search_notes,
-    set_fold_state, set_global_setting, set_tool_approval_policy, set_version_retention_limit,
-    web_fetch, web_search, write_note_file, AppHealthInfo, VaultInfo,
+    ack_open_requests, app_health, apply_move_note, chat_append_message, chat_create_session,
+    chat_delete_session, chat_list_messages, chat_list_sessions, chat_rename_session,
+    chat_update_message, chat_update_session_provider, close_external_markdown, close_vault,
+    create_folder, create_note_file, create_starter_vault, delete_llm_provider,
+    delete_note_version, delete_vault_entry, execute_vault_tool, export_note_bundle, extract_tasks,
+    fetch_bookmark_metadata, get_backlinks, get_fold_state, get_folder_view_schema,
+    get_global_setting, get_note_version, get_recent_vaults, get_tool_approval_policy,
+    import_external_markdown_to_vault, import_vault_asset_from_path, list_llm_providers,
+    list_note_versions, list_tool_approval_policies, list_vault_promotion_candidates,
+    list_vault_tool_definitions, list_vault_tree, llm_abort_stream, llm_stream_chat,
+    llm_test_connection, mcp_call_tool, mcp_connect, mcp_disconnect, mcp_get_config_json,
+    mcp_get_prompt, mcp_get_vault_overrides, mcp_list_capabilities, mcp_list_servers,
+    mcp_oauth_login, mcp_oauth_logout, mcp_read_resource, mcp_save_config_json,
+    mcp_set_vault_override, move_page_subtree, open_vault, patch_note_frontmatter,
+    pick_and_open_markdown_files, plan_move_note, query_database_notes, read_external_markdown,
+    read_note_file, register_open_listener, resolve_external_media_asset, restore_note_version,
+    revert_ai_snapshot, save_folder_view_schema, save_llm_provider, save_note_version,
+    save_vault_asset, search_notes, set_fold_state, set_global_setting, set_tool_approval_policy,
+    set_version_retention_limit, unregister_open_listener, web_fetch, web_search,
+    write_external_markdown, write_note_file, AppHealthInfo, VaultInfo,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use tauri::Emitter;
+
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            let state = app.state::<AppState>();
+            let raw_paths: Vec<OsString> = argv.into_iter().skip(1).map(OsString::from).collect();
+            if !raw_paths.is_empty() {
+                let cwd_path = PathBuf::from(cwd);
+                let _ = commands::ingest_and_deliver_markdown_paths(
+                    &state,
+                    app,
+                    &raw_paths,
+                    Some(cwd_path.as_path()),
+                );
+            }
+        }))
         .manage(AppState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let state = app.state::<AppState>();
+            let ext_emit_handle = app.handle().clone();
+            state.external_files.set_event_handler(Arc::new(move |ev| {
+                let _ = ext_emit_handle.emit("external:fs-event", ev);
+            }));
+
+            let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+            if !raw_args.is_empty() {
+                let cwd = std::env::current_dir().ok();
+                let _ = commands::ingest_and_deliver_markdown_paths(
+                    &state,
+                    app.handle(),
+                    &raw_args,
+                    cwd.as_deref(),
+                );
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(drag_event) = event {
+                let app_handle = window.app_handle();
+                match drag_event {
+                    tauri::DragDropEvent::Enter { paths, .. } => {
+                        let count = paths
+                            .iter()
+                            .filter(|p| {
+                                crate::vault::is_external_markdown_extension(p)
+                                    && std::fs::metadata(p).is_ok_and(|m| m.is_file())
+                            })
+                            .count();
+                        let _ = app_handle.emit(
+                            "app:md-drag-state",
+                            crate::vault::MdDragState {
+                                dragging: count > 0,
+                                count,
+                            },
+                        );
+                    }
+                    tauri::DragDropEvent::Over { .. } => {}
+                    tauri::DragDropEvent::Leave => {
+                        let _ = app_handle.emit(
+                            "app:md-drag-state",
+                            crate::vault::MdDragState {
+                                dragging: false,
+                                count: 0,
+                            },
+                        );
+                    }
+                    tauri::DragDropEvent::Drop { paths, .. } => {
+                        let _ = app_handle.emit(
+                            "app:md-drag-state",
+                            crate::vault::MdDragState {
+                                dragging: false,
+                                count: 0,
+                            },
+                        );
+                        let (md_paths, media_paths) = commands::classify_drag_drop_paths(paths);
+                        if !md_paths.is_empty() {
+                            let state = app_handle.state::<AppState>();
+                            let _ = commands::ingest_and_deliver_markdown_paths(
+                                &state,
+                                app_handle,
+                                &md_paths,
+                                None,
+                            );
+                        } else if !media_paths.is_empty() {
+                            let _ = app_handle.emit("app:drop-media-files", media_paths);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::app_health,
             commands::open_vault,
             commands::create_starter_vault,
+            commands::close_vault,
             commands::list_vault_tree,
             commands::read_note_file,
             commands::write_note_file,
@@ -1395,6 +1843,16 @@ pub fn run() {
             commands::plan_move_note,
             commands::apply_move_note,
             commands::move_page_subtree,
+            commands::register_open_listener,
+            commands::ack_open_requests,
+            commands::unregister_open_listener,
+            commands::list_vault_promotion_candidates,
+            commands::pick_and_open_markdown_files,
+            commands::read_external_markdown,
+            commands::write_external_markdown,
+            commands::close_external_markdown,
+            commands::resolve_external_media_asset,
+            commands::import_external_markdown_to_vault,
             commands::fetch_bookmark_metadata,
             commands::web_search,
             commands::web_fetch,
@@ -1960,5 +2418,129 @@ mod tests {
                 .len(),
             5
         );
+    }
+
+    #[test]
+    fn test_read_note_file_expected_vault_hash_and_close_vault_keeps_external_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_a_dir = tmp.path().join("vault_a");
+        let vault_b_dir = tmp.path().join("vault_b");
+        let ext_dir = tmp.path().join("external");
+        let app_dir = tmp.path().join("appdata");
+        std::fs::create_dir_all(&vault_a_dir).unwrap();
+        std::fs::create_dir_all(&vault_b_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let state = AppState::new(AppPaths::new(app_dir));
+        let fs_a = VaultFs::open(vault_a_dir).unwrap();
+        fs_a.write_note_atomic("a.md", "# Vault A Note").unwrap();
+        let fs_b = VaultFs::open(vault_b_dir).unwrap();
+        fs_b.write_note_atomic("b.md", "# Vault B Note").unwrap();
+
+        let ext_file = ext_dir.join("standalone.markdown");
+        std::fs::write(&ext_file, "# External Standalone").unwrap();
+        let ext_img_a = ext_dir.join("a.png");
+        let ext_img_b = ext_dir.join("b.png");
+        std::fs::write(&ext_img_a, b"PNG_A").unwrap();
+        std::fs::write(&ext_img_b, b"PNG_B").unwrap();
+
+        let ext_targets = crate::vault::ingest_os_markdown_paths(
+            &state.external_files,
+            None,
+            &[ext_file.as_os_str().to_os_string()],
+            None,
+        )
+        .unwrap();
+        let ext_id = match &ext_targets[0] {
+            crate::vault::MarkdownOpenTarget::ExternalFile { external_id, .. } => {
+                external_id.clone()
+            }
+            other => panic!("expected ExternalFile, got {other:?}"),
+        };
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::generate_context!())
+            .expect("mock tauri app should build");
+
+        let info_a = commands::activate_vault(&state, app.handle(), fs_a).unwrap();
+        let hash_b = AppPaths::vault_hash(fs_b.root());
+
+        // Matching expected_vault_hash & None both succeed
+        let note_ok =
+            commands::read_note_file_with_state(&state, "a.md", Some(&info_a.vault_hash))
+                .unwrap();
+        assert_eq!(note_ok.content, "# Vault A Note");
+        assert_eq!(
+            commands::read_note_file_with_state(&state, "a.md", None)
+                .unwrap()
+                .content,
+            "# Vault A Note"
+        );
+
+        // Mismatched expected_vault_hash fails with VaultMismatch
+        assert!(matches!(
+            commands::read_note_file_with_state(&state, "a.md", Some(&hash_b)),
+            Err(VaultError::VaultMismatch(_))
+        ));
+
+        // import_external_markdown_to_vault rejects mismatched vault hash under ActiveVault lock
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let import_err = rt.block_on(commands::import_external_markdown_to_vault_with_state(
+            &state,
+            &ext_id,
+            &hash_b,
+            "",
+            None,
+        ));
+        assert!(matches!(import_err, Err(VaultError::VaultMismatch(_))));
+
+        // Single-file asset protocol scope allows ONLY the resolved file, NOT its siblings
+        let resolved_img = state
+            .external_files
+            .resolve_external_media_path(&ext_id, "./a.png")
+            .unwrap();
+        commands::allow_external_asset_file(app.handle(), &resolved_img).unwrap();
+        assert!(app.asset_protocol_scope().is_allowed(&ext_img_a));
+        assert!(!app.asset_protocol_scope().is_allowed(&ext_img_b));
+
+        // close_vault drops ActiveVault & clears Vault self_writes, while keeping external grants alive
+        state.self_writes.record("a.md", "dummy-hash");
+        commands::close_vault_with_state(&state);
+        assert!(matches!(
+            commands::read_note_file_with_state(&state, "a.md", None),
+            Err(VaultError::NoActiveVault)
+        ));
+        assert!(matches!(
+            commands::read_note_file_with_state(&state, "a.md", Some(&info_a.vault_hash)),
+            Err(VaultError::VaultMismatch(_))
+        ));
+        assert!(!state.self_writes.is_suppressed("a.md", "dummy-hash"));
+        assert_eq!(
+            state
+                .external_files
+                .read_external_markdown(&ext_id)
+                .unwrap()
+                .content,
+            "# External Standalone"
+        );
+
+        // Mixed drag-drop prefers Markdown; media-only emits safe raster images
+        let (md_only, media_none) = commands::classify_drag_drop_paths(&[
+            ext_file.clone(),
+            ext_img_a.clone(),
+            ext_dir.join("ignored.svg"),
+        ]);
+        assert_eq!(md_only.len(), 1);
+        assert!(media_none.is_empty());
+
+        let (md_none, media_only) = commands::classify_drag_drop_paths(&[
+            ext_img_a,
+            ext_dir.join("ignored.svg"),
+        ]);
+        assert!(md_none.is_empty());
+        assert_eq!(media_only.len(), 1);
     }
 }
