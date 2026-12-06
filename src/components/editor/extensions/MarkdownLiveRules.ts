@@ -28,7 +28,7 @@ const LITERAL_CODE_BLOCK_TYPES = new Set([
   "mathBlock",
 ]);
 
-const MARKDOWN_PREFILTER_RE = /[#*_~=`[\]>\-+.|$<:]/;
+const MARKDOWN_PREFILTER_RE = /[#*_~=`[\]()>\-+.|$<:]/;
 const SEMANTIC_HTML_TAG_RE =
   /<(?:h[1-6]|ul|ol|table|strong|b|em|i|a|img|blockquote)\b/i;
 const STANDALONE_URL_RE = /^https?:\/\/\S+$/i;
@@ -269,6 +269,13 @@ export function shouldConvertPastedMarkdown(plain: string): {
   return { convert: true, doc: sanitizedDoc };
 }
 
+const QUOTE_CLOSE_PAIRS: Record<string, string> = {
+  '"': '"',
+  "'": "'",
+  "\u201C": "\u201D",
+  "\u2018": "\u2019",
+};
+
 function parseLinkDestinationAndTitle(rawInside: string): {
   href: string;
   title: string | null;
@@ -281,18 +288,34 @@ function parseLinkDestinationAndTitle(rawInside: string): {
   let href = trimmed;
   let title: string | null = null;
   const titleMatch = trimmed.match(
-    /^([\s\S]+?)\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')$/,
+    /^([\s\S]+?)\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|\u201C((?:\\.|[^\u201D\\])*)\u201D|\u2018((?:\\.|[^\u2019\\])*)\u2019)$/,
   );
   if (titleMatch) {
     href = titleMatch[1].trim();
-    const rawTitle = titleMatch[2] ?? titleMatch[3] ?? null;
-    title = rawTitle !== null ? rawTitle.replace(/\\(["'\\])/g, "$1") : null;
+    const rawTitle =
+      titleMatch[2] ??
+      titleMatch[3] ??
+      titleMatch[4] ??
+      titleMatch[5] ??
+      null;
+    title =
+      rawTitle !== null
+        ? rawTitle.replace(/\\(["'\u201C\u201D\u2018\u2019\\])/g, "$1")
+        : null;
   }
 
+  let isAngleBracketed = false;
   if (href.startsWith("<") && href.endsWith(">") && href.length >= 2) {
     href = href.slice(1, -1);
+    isAngleBracketed = true;
   }
   if (!href) {
+    return null;
+  }
+  if (!isAngleBracketed && /\s/.test(href)) {
+    return null;
+  }
+  if (isAngleBracketed && /[\r\n<>]/.test(href)) {
     return null;
   }
   return { href, title: title && title.length > 0 ? title : null };
@@ -307,19 +330,24 @@ function scanBalancedDelimited(
 ): number {
   let pos = contentStart;
   let depth = 1;
-  let inQuote: '"' | "'" | null = null;
+  let expectedCloseQuote: string | null = null;
   while (pos < text.length && depth > 0) {
     const ch = text[pos];
     if (ch === "\\" && pos + 1 < text.length) {
       pos += 2;
       continue;
     }
-    if (respectQuotes && inQuote) {
-      if (ch === inQuote) {
-        inQuote = null;
+    if (respectQuotes && expectedCloseQuote !== null) {
+      if (ch === expectedCloseQuote) {
+        expectedCloseQuote = null;
       }
-    } else if (respectQuotes && (ch === '"' || ch === "'")) {
-      inQuote = ch;
+    } else if (
+      respectQuotes &&
+      pos > contentStart &&
+      isWhitespace(text[pos - 1]) &&
+      ch in QUOTE_CLOSE_PAIRS
+    ) {
+      expectedCloseQuote = QUOTE_CLOSE_PAIRS[ch];
     } else if (ch === openChar) {
       depth += 1;
     } else if (ch === closeChar) {

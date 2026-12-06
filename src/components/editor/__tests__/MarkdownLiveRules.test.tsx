@@ -254,6 +254,7 @@ describe("MarkdownLiveRules & External Media", () => {
       expect(shouldConvertPastedMarkdown("<div>just raw</div>")).toEqual({ convert: false, doc: null });
       expect(shouldConvertPastedMarkdown("<!-- comment -->")).toEqual({ convert: false, doc: null });
       expect(shouldConvertPastedMarkdown("[xss](javascript:alert(1))")).toEqual({ convert: false, doc: null });
+      expect(shouldConvertPastedMarkdown("Hello (world)")).toEqual({ convert: false, doc: null });
 
       for (const md of [
         "*italic*",
@@ -264,6 +265,7 @@ describe("MarkdownLiveRules & External Media", () => {
         '[Docs](https://example.com "Guide")',
         "- single bullet",
         "1. single ordered",
+        "1) paren ordered",
         "- [x] single task",
         "![Diagram](assets/chart.png)",
         "#### Heading 4",
@@ -306,7 +308,7 @@ describe("MarkdownLiveRules & External Media", () => {
       );
       expect(nextText?.marks ?? []).toHaveLength(0);
 
-      // Safe mailto, anchor, relative path, and balanced parens
+      // Safe mailto, anchor, relative path, balanced parens, and Typography curly-quoted titles
       act(() => {
         editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
         editor.commands.focus();
@@ -319,6 +321,44 @@ describe("MarkdownLiveRules & External Media", () => {
       expect(
         safeNodes.filter((n) => n.marks?.some((m) => m.type === "link")).map((n) => n.text),
       ).toEqual(["Mail", "Sec", "Doc", "Wiki"]);
+
+      act(() => {
+        editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
+        editor.commands.focus();
+        typeText(editor, '[Docs](https://example.com "Guide")');
+      });
+      const titledLink = ((editor.getJSON() as JSONContent).content?.[0]?.content ?? []).find(
+        (n) => n.text === "Docs",
+      );
+      expect(titledLink?.marks?.[0]).toMatchObject({
+        type: "link",
+        attrs: { href: "https://example.com", title: "Guide" },
+      });
+
+      act(() => {
+        editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
+        editor.commands.focus();
+        typeText(editor, "[Paren](https://example.com 'Guide (v2)')");
+      });
+      const singleQuotedLink = ((editor.getJSON() as JSONContent).content?.[0]?.content ?? []).find(
+        (n) => n.text === "Paren",
+      );
+      expect(singleQuotedLink?.marks?.[0]).toMatchObject({
+        type: "link",
+        attrs: { href: "https://example.com", title: "Guide (v2)" },
+      });
+
+      // Unquoted whitespace in un-angle-bracketed destination stays literal
+      act(() => {
+        editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
+        editor.commands.focus();
+        typeText(editor, "[not a link](hello world)");
+      });
+      expect(
+        ((editor.getJSON() as JSONContent).content?.[0]?.content ?? []).every(
+          (n) => !n.marks?.some((m) => m.type === "link"),
+        ),
+      ).toBe(true);
 
       // Unsafe schemes & mid-sentence image stay literal
       act(() => {
@@ -335,15 +375,16 @@ describe("MarkdownLiveRules & External Media", () => {
       expect(unsafeJson.content?.some((n) => n.type === "image")).toBe(false);
     });
 
-    it("converts standalone ![alt](src) to block image node and blocks unsafe/external-escaping srcs", async () => {
+    it("converts standalone ![alt](src) to block image node, supports Typography-quoted titles and angle-bracketed paths, and blocks unsafe/external-escaping srcs", async () => {
       const { editor } = await mountEditor({
         notePath: "notes/sub/doc.md",
         externalId: "ext-1",
       });
 
+      // Angle-bracketed external relative path with spaces & Unicode
       act(() => {
         editor.commands.focus();
-        typeText(editor, "![Diagram](./图 片.png)");
+        typeText(editor, "![Diagram](<./图 片.png>)");
       });
 
       let json = editor.getJSON() as JSONContent;
@@ -356,8 +397,29 @@ describe("MarkdownLiveRules & External Media", () => {
         },
       });
 
-      // Parent escape ../secret.png and javascript: on external file must NOT convert
-      for (const badMd of ["![Escape](../secret.png)", "![XSS](javascript:alert(1))"]) {
+      // Live-typed titled image where Typography converts straight quotes to curly quotes
+      act(() => {
+        editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
+        editor.commands.focus();
+        typeText(editor, '![Alt](./img.png "Title")');
+      });
+      json = editor.getJSON() as JSONContent;
+      expect(json.content).toHaveLength(1);
+      expect(json.content?.[0]).toMatchObject({
+        type: "image",
+        attrs: {
+          src: "./img.png",
+          alt: "Alt",
+          title: "Title",
+        },
+      });
+
+      // Parent escape ../secret.png, unquoted whitespace, and javascript: on external file must NOT convert
+      for (const badMd of [
+        "![Escape](../secret.png)",
+        "![Space](./my img.png)",
+        "![XSS](javascript:alert(1))",
+      ]) {
         act(() => {
           editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
           editor.commands.focus();
