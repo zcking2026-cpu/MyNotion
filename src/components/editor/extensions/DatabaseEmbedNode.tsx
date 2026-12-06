@@ -38,6 +38,9 @@ function DatabaseEmbedNodeView({
   const renderer = options.getRenderDatabaseBlock?.();
 
   const handleChangeYaml = (nextYaml: string): void => {
+    if (!editor.isEditable) {
+      return;
+    }
     updateAttributes({ configYaml: nextYaml });
   };
 

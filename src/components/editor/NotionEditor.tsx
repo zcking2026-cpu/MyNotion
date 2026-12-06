@@ -46,7 +46,7 @@ import {
   SlashMenu,
   type SlashMenuState,
 } from "./SlashMenu";
-import type { InlineAiTrigger, NotionEditorProps } from "./types";
+import type { InlineAiTrigger, NotionEditorProps, TocHeading } from "./types";
 
 export type {
   InlineAiTrigger,
@@ -156,11 +156,16 @@ export function NotionEditor({
   renderDatabaseBlock,
   onEditorReady,
   readOnly = false,
+  previewMode = false,
+  externalId = null,
+  onPreviewScrollHandlerReady,
   className = "",
 }: NotionEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const notePathRef = useRef(notePath);
   const vaultPathRef = useRef(vaultPath);
+  const externalIdRef = useRef(externalId);
+  const previewModeRef = useRef(previewMode);
   const notesCatalogRef = useRef(notesCatalog);
   const onContentChangeRef = useRef(onContentChange);
   const onOpenWikilinkRef = useRef(onOpenWikilink);
@@ -169,6 +174,7 @@ export function NotionEditor({
   const onAiDiffInvalidatedRef = useRef(onAiDiffInvalidated);
   const renderDatabaseBlockRef = useRef(renderDatabaseBlock);
   const onEditorReadyRef = useRef(onEditorReady);
+  const onPreviewScrollHandlerReadyRef = useRef(onPreviewScrollHandlerReady);
 
   const originalRawRef = useRef(initialRaw);
   const lastEmittedRawRef = useRef(initialRaw);
@@ -179,6 +185,8 @@ export function NotionEditor({
 
   notePathRef.current = notePath;
   vaultPathRef.current = vaultPath;
+  externalIdRef.current = externalId;
+  previewModeRef.current = previewMode;
   notesCatalogRef.current = notesCatalog;
   onContentChangeRef.current = onContentChange;
   onOpenWikilinkRef.current = onOpenWikilink;
@@ -187,6 +195,7 @@ export function NotionEditor({
   onAiDiffInvalidatedRef.current = onAiDiffInvalidated;
   renderDatabaseBlockRef.current = renderDatabaseBlock;
   onEditorReadyRef.current = onEditorReady;
+  onPreviewScrollHandlerReadyRef.current = onPreviewScrollHandlerReady;
 
   const [slashState, setSlashState] = useState<SlashMenuState | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -275,98 +284,128 @@ export function NotionEditor({
   );
 
   const extensions = useMemo(() => {
-    const slashExtension = createSlashCommandExtension({
-      onStateChange: (next) => {
-        setSlashState(next);
-        setSlashIndex(0);
-      },
-      onKeyDown: (event) => {
-        const current = slashStateRef.current;
-        if (!current?.active || current.items.length === 0) {
-          return false;
-        }
-        if (event.key === "ArrowDown") {
-          event.preventDefault();
-          setSlashIndex((prev) => (prev + 1) % current.items.length);
-          return true;
-        }
-        if (event.key === "ArrowUp") {
-          event.preventDefault();
-          setSlashIndex(
-            (prev) => (prev - 1 + current.items.length) % current.items.length,
-          );
-          return true;
-        }
-        if (event.key === "Enter") {
-          event.preventDefault();
-          const item = current.items[slashIndexRef.current] ?? current.items[0];
-          if (item) {
-            current.selectItem(item);
-          }
-          return true;
-        }
-        return false;
-      },
-      onRequestImageInsert: () => {
-        setImageUrlError(null);
-        setImageModalOpen(true);
-      },
-      onRequestVideoInsert: () => {
-        setVideoUrlError(null);
-        setVideoImporting(false);
-        setVideoModalOpen(true);
-      },
-    });
+    const slashExtension = previewMode
+      ? undefined
+      : createSlashCommandExtension({
+          onStateChange: (next) => {
+            setSlashState(next);
+            setSlashIndex(0);
+          },
+          onKeyDown: (event) => {
+            const current = slashStateRef.current;
+            if (!current?.active || current.items.length === 0) {
+              return false;
+            }
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setSlashIndex((prev) => (prev + 1) % current.items.length);
+              return true;
+            }
+            if (event.key === "ArrowUp") {
+              event.preventDefault();
+              setSlashIndex(
+                (prev) =>
+                  (prev - 1 + current.items.length) % current.items.length,
+              );
+              return true;
+            }
+            if (event.key === "Enter") {
+              event.preventDefault();
+              const item =
+                current.items[slashIndexRef.current] ?? current.items[0];
+              if (item) {
+                current.selectItem(item);
+              }
+              return true;
+            }
+            return false;
+          },
+          onRequestImageInsert: () => {
+            setImageUrlError(null);
+            setImageModalOpen(true);
+          },
+          onRequestVideoInsert: () => {
+            setVideoUrlError(null);
+            setVideoImporting(false);
+            setVideoModalOpen(true);
+          },
+        });
 
     return createNotionExtensions({
       getNotePath: () => notePathRef.current,
       getVaultPath: () => vaultPathRef.current ?? null,
+      getExternalId: () => externalIdRef.current ?? null,
       getNotesCatalog: () => notesCatalogRef.current,
-      onOpenWikilink: (target) => onOpenWikilinkRef.current?.(target),
-      onWikilinkSuggestionChange: (next) => {
-        setWikilinkState(next);
-        setWikilinkIndex(0);
+      onOpenWikilink: (target) => {
+        if (!previewModeRef.current) {
+          onOpenWikilinkRef.current?.(target);
+        }
       },
-      onWikilinkSuggestionKeyDown: (event) => {
-        const current = wikilinkStateRef.current;
-        if (!current?.active || current.items.length === 0) {
-          return false;
+      onWikilinkSuggestionChange: previewMode
+        ? undefined
+        : (next) => {
+            setWikilinkState(next);
+            setWikilinkIndex(0);
+          },
+      onWikilinkSuggestionKeyDown: previewMode
+        ? undefined
+        : (event) => {
+            const current = wikilinkStateRef.current;
+            if (!current?.active || current.items.length === 0) {
+              return false;
+            }
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setWikilinkIndex((prev) => (prev + 1) % current.items.length);
+              return true;
+            }
+            if (event.key === "ArrowUp") {
+              event.preventDefault();
+              setWikilinkIndex(
+                (prev) =>
+                  (prev - 1 + current.items.length) % current.items.length,
+              );
+              return true;
+            }
+            if (event.key === "Enter") {
+              event.preventDefault();
+              const item =
+                current.items[wikilinkIndexRef.current] ?? current.items[0];
+              if (item) {
+                current.selectItem(item);
+              }
+              return true;
+            }
+            return false;
+          },
+      getRenderDatabaseBlock: () => {
+        const renderer = renderDatabaseBlockRef.current;
+        if (!renderer) {
+          return undefined;
         }
-        if (event.key === "ArrowDown") {
-          event.preventDefault();
-          setWikilinkIndex((prev) => (prev + 1) % current.items.length);
-          return true;
+        if (!previewModeRef.current) {
+          return renderer;
         }
-        if (event.key === "ArrowUp") {
-          event.preventDefault();
-          setWikilinkIndex(
-            (prev) => (prev - 1 + current.items.length) % current.items.length,
-          );
-          return true;
-        }
-        if (event.key === "Enter") {
-          event.preventDefault();
-          const item =
-            current.items[wikilinkIndexRef.current] ?? current.items[0];
-          if (item) {
-            current.selectItem(item);
-          }
-          return true;
-        }
-        return false;
+        return (configYaml: string) => renderer(configYaml, () => {});
       },
-      getRenderDatabaseBlock: () => renderDatabaseBlockRef.current,
-      onFoldChange: (collapsedIds) => {
-        userToggledFoldForNoteRef.current = notePathRef.current;
-        void setFoldState(notePathRef.current, collapsedIds);
-      },
+      onFoldChange: previewMode
+        ? undefined
+        : (collapsedIds) => {
+            if (previewModeRef.current) {
+              return;
+            }
+            userToggledFoldForNoteRef.current = notePathRef.current;
+            void setFoldState(notePathRef.current, collapsedIds);
+          },
       onHeadingsChange: (headings) => {
         onHeadingsChangeRef.current?.(headings);
       },
-      onAiDiffInvalidated: () => {
-        setStandaloneDiffInvalidatedNonce((n) => n + 1);
-        onAiDiffInvalidatedRef.current?.();
-      },
+      onAiDiffInvalidated: previewMode
+        ? undefined
+        : () => {
+            setStandaloneDiffInvalidatedNonce((n) => n + 1);
+            onAiDiffInvalidatedRef.current?.();
+          },
       slashExtension,
     });
   }, []);
@@ -374,12 +413,13 @@ export function NotionEditor({
   const editor = useEditor({
     extensions,
     content: initialDoc,
-    editable: !readOnly,
+    editable: !readOnly && !previewMode,
     immediatelyRender: true,
     editorProps: {
       handleKeyDown: (_view, event) => {
         const currentEditor = editorInstanceRef.current;
         if (
+          previewModeRef.current ||
           event.defaultPrevented ||
           !currentEditor ||
           currentEditor.isDestroyed ||
@@ -405,14 +445,22 @@ export function NotionEditor({
     },
     onCreate: ({ editor: created }) => {
       editorInstanceRef.current = created;
-      onEditorReadyRef.current?.(created);
+      if (!previewModeRef.current) {
+        onEditorReadyRef.current?.(created);
+      }
     },
     onDestroy: () => {
       editorInstanceRef.current = null;
-      onEditorReadyRef.current?.(null);
+      if (!previewModeRef.current) {
+        onEditorReadyRef.current?.(null);
+      }
     },
     onUpdate: ({ editor: updated, transaction }) => {
-      if (isExternalSyncRef.current || !transaction.docChanged) {
+      if (
+        previewModeRef.current ||
+        isExternalSyncRef.current ||
+        !transaction.docChanged
+      ) {
         return;
       }
       const nextRaw = serializeTiptapToMarkdown(
@@ -429,8 +477,41 @@ export function NotionEditor({
     if (!editor || editor.isDestroyed) {
       return;
     }
-    editor.setEditable(!readOnly, false);
-  }, [editor, readOnly]);
+    editor.setEditable(!readOnly && !previewMode, false);
+  }, [editor, readOnly, previewMode]);
+
+  useEffect(() => {
+    if (!previewMode || !editor || editor.isDestroyed) {
+      return;
+    }
+    const callback = onPreviewScrollHandlerReadyRef.current;
+    if (!callback) {
+      return;
+    }
+    const scrollHandler = (heading: TocHeading) => {
+      if (editor.isDestroyed) {
+        return;
+      }
+      const targetPos = Math.min(
+        Math.max(0, heading.pos + 1),
+        editor.state.doc.content.size,
+      );
+      try {
+        const resolved = editor.view.domAtPos(targetPos);
+        const target =
+          resolved.node instanceof Element
+            ? resolved.node
+            : resolved.node.parentElement;
+        target?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      } catch {
+        // Ignore stale heading positions while preview syncs.
+      }
+    };
+    callback(scrollHandler);
+    return () => {
+      callback(null);
+    };
+  }, [editor, previewMode, tabId]);
 
   // Refresh live wikilink node views whenever notesCatalog updates.
   useEffect(() => {
@@ -441,7 +522,7 @@ export function NotionEditor({
     storage.wikilink?.refreshAll();
   }, [editor, notesCatalog]);
 
-  // Refresh live image and video node views whenever vaultPath or notePath changes.
+  // Refresh live image and video node views whenever vaultPath, notePath, or externalId changes.
   useEffect(() => {
     if (!editor || editor.isDestroyed) {
       return;
@@ -452,7 +533,7 @@ export function NotionEditor({
     };
     storage.image?.refreshAll();
     storage.video?.refreshAll();
-  }, [editor, vaultPath, notePath]);
+  }, [editor, vaultPath, notePath, externalId]);
 
   useEffect(() => {
     if (!videoModalOpen) {
@@ -567,7 +648,7 @@ export function NotionEditor({
 
   // Hydrate persisted outline heading folds for the active notePath.
   useEffect(() => {
-    if (!editor || editor.isDestroyed) {
+    if (previewMode || !editor || editor.isDestroyed) {
       return;
     }
     let cancelled = false;
@@ -594,7 +675,7 @@ export function NotionEditor({
     return () => {
       cancelled = true;
     };
-  }, [editor, notePath]);
+  }, [editor, notePath, previewMode]);
 
   const handleInsertImageUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -770,6 +851,7 @@ export function NotionEditor({
   const handleContainerMouseDown = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (
+        previewMode ||
         e.button !== 0 ||
         e.defaultPrevented ||
         !editor ||
@@ -811,7 +893,7 @@ export function NotionEditor({
         ensureTrailingParagraphAndFocus(editor);
       }
     },
-    [editor],
+    [editor, previewMode],
   );
 
   return (
@@ -819,6 +901,9 @@ export function NotionEditor({
       ref={containerRef}
       onMouseDown={handleContainerMouseDown}
       onKeyDown={(e) => {
+        if (previewMode) {
+          return;
+        }
         if (
           e.target instanceof Element &&
           e.target.closest('[role="dialog"], input, textarea') !== null
@@ -846,44 +931,54 @@ export function NotionEditor({
       }}
       className={`mynotion-editor-root relative w-full ${className}`}
     >
-      <DragHandleMenu
-        editor={editor}
-        notePath={notePath}
-        containerRef={containerRef}
-        onTriggerInlineAi={handleInlineAiTrigger}
-      />
+      {!previewMode && (
+        <DragHandleMenu
+          editor={editor}
+          notePath={notePath}
+          containerRef={containerRef}
+          onTriggerInlineAi={handleInlineAiTrigger}
+        />
+      )}
 
-      <BubbleMenuBar
-        editor={editor}
-        notePath={notePath}
-        onTriggerInlineAi={handleInlineAiTrigger}
-      />
+      {!previewMode && (
+        <BubbleMenuBar
+          editor={editor}
+          notePath={notePath}
+          onTriggerInlineAi={handleInlineAiTrigger}
+        />
+      )}
 
       <EditorContent
         editor={editor}
         className="mynotion-prose min-h-[320px] py-3 focus:outline-none"
       />
 
-      <div
-        data-testid="editor-trailing-click-zone"
-        onMouseDown={handleTrailingZoneMouseDown}
-        onClick={handleTrailingZoneClick}
-        className={`min-h-[140px] w-full ${readOnly ? "cursor-default" : "cursor-text"}`}
-      />
+      {!previewMode && (
+        <div
+          data-testid="editor-trailing-click-zone"
+          onMouseDown={handleTrailingZoneMouseDown}
+          onClick={handleTrailingZoneClick}
+          className={`min-h-[140px] w-full ${readOnly ? "cursor-default" : "cursor-text"}`}
+        />
+      )}
 
-      <SlashMenu
-        state={slashState}
-        selectedIndex={slashIndex}
-        onSelectIndex={setSlashIndex}
-      />
+      {!previewMode && (
+        <SlashMenu
+          state={slashState}
+          selectedIndex={slashIndex}
+          onSelectIndex={setSlashIndex}
+        />
+      )}
 
-      <WikilinkSuggestPopover
-        state={wikilinkState}
-        selectedIndex={wikilinkIndex}
-        onSelectIndex={setWikilinkIndex}
-      />
+      {!previewMode && (
+        <WikilinkSuggestPopover
+          state={wikilinkState}
+          selectedIndex={wikilinkIndex}
+          onSelectIndex={setWikilinkIndex}
+        />
+      )}
 
-      {standaloneInlineAi && editor && (
+      {!previewMode && standaloneInlineAi && editor && (
         <InNoteAiOverlay
           key={standaloneInlineAi.sessionId}
           editor={editor}
@@ -907,7 +1002,7 @@ export function NotionEditor({
         />
       )}
 
-      {imageModalOpen && (
+      {!previewMode && imageModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-xs"
           onKeyDown={(e) => {
@@ -975,7 +1070,7 @@ export function NotionEditor({
         </div>
       )}
 
-      {videoModalOpen && (
+      {!previewMode && videoModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-xs"
           onKeyDown={(e) => {

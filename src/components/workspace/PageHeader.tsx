@@ -9,6 +9,10 @@ import {
 } from "../../lib/tauri";
 import { getTabEditor, useEditorStore } from "../../stores/editorStore";
 import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
+import {
+  isSafeExternalRelativeMediaPath,
+  useExternalMediaSrc,
+} from "../editor/extensions/ImageEnhanced";
 
 const APPLE_COVER_GRADIENTS: { id: string; label: string; css: string }[] = [
   {
@@ -187,6 +191,7 @@ export function resolveCoverStyle(
 export interface PageHeaderProps {
   tab: OpenNoteTab;
   pane?: "primary" | "split";
+  previewMode?: boolean;
   onRequestAddProperty?: () => void;
   onRequestExport?: () => void;
 }
@@ -194,6 +199,7 @@ export interface PageHeaderProps {
 export function PageHeader({
   tab,
   pane = "primary",
+  previewMode = false,
   onRequestAddProperty,
   onRequestExport,
 }: PageHeaderProps) {
@@ -204,8 +210,49 @@ export function PageHeader({
   const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
 
   const parsed = useMemo(() => parseFrontmatter(tab.content), [tab.content]);
+  const isExternal = tab.sourceKind === "external";
+  const hasFrontmatter = parsed.frontmatterRaw !== null;
   const explicitFmTitle =
     typeof parsed.frontmatter.title === "string" ? parsed.frontmatter.title : "";
+
+  const effectiveCover = useMemo(() => {
+    if (previewMode && hasFrontmatter) {
+      if (
+        typeof parsed.frontmatter.cover === "string" &&
+        parsed.frontmatter.cover.trim().length > 0
+      ) {
+        return parsed.frontmatter.cover.trim();
+      }
+      if (parsed.frontmatter.cover === undefined) {
+        return tab.cover;
+      }
+    }
+    return tab.cover;
+  }, [previewMode, hasFrontmatter, parsed.frontmatter.cover, tab.cover]);
+
+  const effectiveFullWidth =
+    previewMode &&
+    hasFrontmatter &&
+    typeof parsed.frontmatter.fullWidth === "boolean"
+      ? parsed.frontmatter.fullWidth
+      : tab.fullWidth;
+
+  const rawCoverStr = effectiveCover?.trim() ?? "";
+  const isExternalRelativeCover = Boolean(
+    isExternal &&
+      tab.externalId &&
+      rawCoverStr &&
+      !sanitizeCoverGradient(rawCoverStr) &&
+      isSafeExternalRelativeMediaPath(rawCoverStr),
+  );
+  const {
+    externalUrl: externalCoverUrl,
+    externalResolveFailed: externalCoverFailed,
+  } = useExternalMediaSrc(
+    isExternalRelativeCover ? (tab.externalId ?? null) : null,
+    rawCoverStr,
+    0,
+  );
 
   const [titleDraft, setTitleDraft] = useState(explicitFmTitle || tab.title);
   const [coverMenuOpen, setCoverMenuOpen] = useState(false);
@@ -221,7 +268,7 @@ export function PageHeader({
 
   useEffect(() => {
     setCoverImgFailed(false);
-  }, [tab.cover, tab.id]);
+  }, [effectiveCover, tab.id]);
 
   useEffect(() => {
     const tabChanged = lastTabIdRef.current !== tab.id;
@@ -232,7 +279,11 @@ export function PageHeader({
   }, [tab.id, explicitFmTitle, tab.title]);
 
   useEffect(() => {
-    if (focusTitleTabId !== tab.id) {
+    if (
+      previewMode ||
+      (isExternal && !hasFrontmatter) ||
+      focusTitleTabId !== tab.id
+    ) {
       return;
     }
     const input = titleInputRef.current;
@@ -241,10 +292,17 @@ export function PageHeader({
       input.select();
     }
     setFocusTitleTabId(null);
-  }, [focusTitleTabId, setFocusTitleTabId, tab.id]);
+  }, [
+    focusTitleTabId,
+    hasFrontmatter,
+    isExternal,
+    previewMode,
+    setFocusTitleTabId,
+    tab.id,
+  ]);
 
   useEffect(() => {
-    if (!coverMenuOpen) {
+    if (previewMode || !coverMenuOpen) {
       return;
     }
     const onPointerDown = (e: MouseEvent) => {
@@ -271,9 +329,16 @@ export function PageHeader({
     };
   }, [coverMenuOpen]);
 
+  if (isExternal && !hasFrontmatter) {
+    return null;
+  }
+
   const applyFrontmatterPatch = (
     updates: Record<string, unknown | undefined>,
   ) => {
+    if (previewMode) {
+      return;
+    }
     const nextRaw = patchFrontmatter(tab.content, updates);
     if (nextRaw !== tab.content) {
       markTabDirty(tab.id, nextRaw);
@@ -281,6 +346,9 @@ export function PageHeader({
   };
 
   const handleTitleChange = (value: string) => {
+    if (previewMode) {
+      return;
+    }
     setTitleDraft(value);
     const trimmed = value.trim();
     applyFrontmatterPatch({
@@ -289,6 +357,10 @@ export function PageHeader({
   };
 
   const handleUploadCover = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (previewMode || isExternal) {
+      e.target.value = "";
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) {
       return;
@@ -314,38 +386,86 @@ export function PageHeader({
     }
   };
 
-  const coverRender = tab.cover
-    ? resolveCoverStyle(tab.cover, vaultPath, tab.relPath)
-    : null;
+  const coverRender = !effectiveCover
+    ? null
+    : isExternalRelativeCover
+      ? externalCoverFailed
+        ? ({ kind: "error" } as const)
+        : externalCoverUrl
+          ? ({ kind: "image", src: externalCoverUrl } as const)
+          : null
+      : resolveCoverStyle(
+          effectiveCover,
+          isExternal ? null : vaultPath,
+          isExternal ? "untitled.md" : tab.relPath,
+        );
 
-  const containerWidthClass = tab.fullWidth
+  const containerWidthClass = effectiveFullWidth
     ? "w-full px-8 sm:px-14"
     : "mx-auto w-full max-w-[680px] px-8 sm:px-14";
+
+  const renderCoverMedia = () => {
+    if (!coverRender) {
+      return null;
+    }
+    if (coverRender.kind === "gradient") {
+      return (
+        <div
+          className="h-full w-full"
+          style={{ background: coverRender.css }}
+        />
+      );
+    }
+    if (coverRender.kind === "invalid" || coverRender.kind === "error" || coverImgFailed) {
+      return (
+        <div className="flex h-full w-full items-center justify-center bg-[var(--mn-elevated)] text-xs text-[var(--mn-muted)]">
+          {coverRender.kind === "invalid"
+            ? "Blocked unsafe cover source"
+            : `Unable to load cover: ${effectiveCover}`}
+        </div>
+      );
+    }
+    return (
+      <img
+        src={coverRender.src}
+        alt="Page cover"
+        onError={() => setCoverImgFailed(true)}
+        className="h-full w-full object-cover"
+      />
+    );
+  };
+
+  if (previewMode) {
+    const displayTitle = explicitFmTitle || tab.title;
+    return (
+      <div className="w-full">
+        {coverRender && (
+          <div className="relative h-44 w-full overflow-hidden border-b border-[var(--mn-border)]">
+            {renderCoverMedia()}
+          </div>
+        )}
+
+        <div className={`${containerWidthClass} pt-10 pb-2`}>
+          <h1
+            className={`w-full text-[32px] leading-[1.2] font-bold tracking-[-0.032em] ${
+              displayTitle
+                ? "text-[var(--mn-text)]"
+                : "text-[var(--mn-muted)]/45"
+            }`}
+          >
+            {displayTitle || "Untitled"}
+          </h1>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="w-full">
       {/* Cover Banner */}
       {coverRender && (
         <div className="group relative h-44 w-full overflow-hidden border-b border-[var(--mn-border)]">
-          {coverRender.kind === "gradient" ? (
-            <div
-              className="h-full w-full"
-              style={{ background: coverRender.css }}
-            />
-          ) : coverRender.kind === "invalid" || coverImgFailed ? (
-            <div className="flex h-full w-full items-center justify-center bg-[var(--mn-elevated)] text-xs text-[var(--mn-muted)]">
-              {coverRender.kind === "invalid"
-                ? "Blocked unsafe cover source"
-                : `Unable to load cover: ${tab.cover}`}
-            </div>
-          ) : (
-            <img
-              src={coverRender.src}
-              alt="Page cover"
-              onError={() => setCoverImgFailed(true)}
-              className="h-full w-full object-cover"
-            />
-          )}
+          {renderCoverMedia()}
 
           <div className="absolute right-4 bottom-3 flex items-center gap-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100">
             <button
@@ -404,7 +524,7 @@ export function PageHeader({
             >
               {tab.fullWidth ? "Standard width" : "Full width"}
             </button>
-            {onRequestExport && !tab.isVirtual && (
+            {onRequestExport && !tab.isVirtual && !isExternal && (
               <button
                 type="button"
                 onClick={() => onRequestExport()}
@@ -456,7 +576,10 @@ export function PageHeader({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const validation = validateCoverInput(coverUrlDraft, tab.relPath);
+                  const validation = validateCoverInput(
+                    coverUrlDraft,
+                    isExternal ? "untitled.md" : tab.relPath,
+                  );
                   if (!validation.valid || !validation.value) {
                     setCoverError(validation.error ?? "Invalid cover URL.");
                     return;
@@ -499,16 +622,18 @@ export function PageHeader({
                 )}
               </form>
 
-              <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1.5 text-xs text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)]">
-                <Upload className="h-3.5 w-3.5" />
-                <span>Upload Local Image to assets/</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => void handleUploadCover(e)}
-                />
-              </label>
+              {!isExternal && (
+                <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1.5 text-xs text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)]">
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Upload Local Image to assets/</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => void handleUploadCover(e)}
+                  />
+                </label>
+              )}
             </div>
           )}
 
@@ -520,12 +645,16 @@ export function PageHeader({
             value={titleDraft}
             onChange={(e) => handleTitleChange(e.target.value)}
             onBlur={() => {
-              void syncUntitledFilename(tab.id, titleDraft.trim());
+              if (!isExternal) {
+                void syncUntitledFilename(tab.id, titleDraft.trim());
+              }
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                void syncUntitledFilename(tab.id, titleDraft.trim());
+                if (!isExternal) {
+                  void syncUntitledFilename(tab.id, titleDraft.trim());
+                }
                 const editor = getTabEditor(tab.id, pane);
                 if (editor && !editor.isDestroyed) {
                   editor.commands.focus("start");

@@ -9,13 +9,20 @@ type NewPropType = "text" | "number" | "checkbox" | "tags";
 
 export interface PropertiesBarProps {
   tab: OpenNoteTab;
+  previewMode?: boolean;
   openAddSignal?: number;
 }
 
-export function PropertiesBar({ tab, openAddSignal = 0 }: PropertiesBarProps) {
+export function PropertiesBar({
+  tab,
+  previewMode = false,
+  openAddSignal = 0,
+}: PropertiesBarProps) {
   const markTabDirty = useVaultStore((s) => s.markTabDirty);
 
   const parsed = useMemo(() => parseFrontmatter(tab.content), [tab.content]);
+  const isExternal = tab.sourceKind === "external";
+  const hasFrontmatter = parsed.frontmatterRaw !== null;
   const propertyEntries = useMemo(
     () =>
       Object.entries(parsed.frontmatter).filter(
@@ -34,15 +41,90 @@ export function PropertiesBar({ tab, openAddSignal = 0 }: PropertiesBarProps) {
   const lastSignalRef = useRef(0);
 
   useEffect(() => {
+    if (previewMode || (isExternal && !hasFrontmatter)) {
+      return;
+    }
     if (openAddSignal > lastSignalRef.current) {
       lastSignalRef.current = openAddSignal;
       setExpanded(true);
       setAdding(true);
     }
-  }, [openAddSignal]);
+  }, [openAddSignal, previewMode, isExternal, hasFrontmatter]);
 
-  if (propertyEntries.length === 0 && !adding) {
+  if (isExternal && !hasFrontmatter) {
     return null;
+  }
+
+  if (propertyEntries.length === 0 && (previewMode || !adding)) {
+    return null;
+  }
+
+  const effectiveFullWidth =
+    previewMode &&
+    hasFrontmatter &&
+    typeof parsed.frontmatter.fullWidth === "boolean"
+      ? parsed.frontmatter.fullWidth
+      : tab.fullWidth;
+
+  const containerWidthClass = effectiveFullWidth
+    ? "w-full px-8 sm:px-14"
+    : "mx-auto w-full max-w-[680px] px-8 sm:px-14";
+
+  if (previewMode) {
+    return (
+      <div
+        data-testid="properties-bar"
+        className={`${containerWidthClass} pb-4 text-xs`}
+      >
+        <div className="border-b border-[var(--mn-border)] pb-3">
+          <div className="mb-1.5 px-1 py-0.5 text-[11px] font-medium text-[var(--mn-muted)]">
+            Properties
+          </div>
+          <div className="space-y-1">
+            {propertyEntries.map(([key, value]) => (
+              <div
+                key={key}
+                className="grid grid-cols-[100px_1fr] items-center gap-2 rounded-[7px] px-1 py-1"
+              >
+                <span className="truncate text-[12px] text-[var(--mn-muted)]">
+                  {key}
+                </span>
+                <div className="min-w-0">
+                  {typeof value === "boolean" ? (
+                    <span className="text-[12px] text-[var(--mn-text-secondary)]">
+                      {value ? "True" : "False"}
+                    </span>
+                  ) : typeof value === "number" ? (
+                    <span className="px-1 py-0.5 text-[12px] text-[var(--mn-text)] tabular-nums">
+                      {Number.isFinite(value) ? value : 0}
+                    </span>
+                  ) : Array.isArray(value) ? (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {value.map((item, idx) => (
+                        <span
+                          key={`${String(item)}-${idx}`}
+                          className="inline-flex items-center rounded-md bg-[var(--mn-elevated)] px-2 py-0.5 text-[11px] text-[var(--mn-text-secondary)]"
+                        >
+                          {String(item)}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="block truncate px-1 py-0.5 text-[12px] text-[var(--mn-text)]">
+                      {value === null || value === undefined
+                        ? ""
+                        : typeof value === "object"
+                          ? JSON.stringify(value)
+                          : String(value)}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
   }
 
   const applyPatch = (updates: Record<string, unknown | undefined>) => {
@@ -78,10 +160,6 @@ export function PropertiesBar({ tab, openAddSignal = 0 }: PropertiesBarProps) {
     setAdding(false);
     setExpanded(true);
   };
-
-  const containerWidthClass = tab.fullWidth
-    ? "w-full px-8 sm:px-14"
-    : "mx-auto w-full max-w-[680px] px-8 sm:px-14";
 
   return (
     <div

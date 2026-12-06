@@ -14,10 +14,20 @@ import {
 
 export type NotionTheme = "light" | "dark";
 export type RightDrawerTab = "outline" | "backlinks";
+export type EditorViewMode = "visual" | "split" | "source";
+export type PreviewScrollHandler = (heading: TocHeading) => void;
 
 export const DEFAULT_VERSION_RETENTION_LIMIT = 30;
+export const EDITOR_VIEW_MODE_SETTING_KEY = "ui.editor_view_mode";
 export const AI_WORKSPACE_SHORTCUT_SETTING_KEY = "shortcuts.ai_workspace";
 export const IN_NOTE_AI_SHORTCUT_SETTING_KEY = "shortcuts.in_note_ai";
+
+function normalizeEditorViewMode(raw: string | null | undefined): EditorViewMode {
+  if (raw === "split" || raw === "source") {
+    return raw;
+  }
+  return "visual";
+}
 
 function clampVersionRetentionLimit(limit: number): number {
   const safe = Number.isFinite(limit) ? limit : DEFAULT_VERSION_RETENTION_LIMIT;
@@ -32,6 +42,7 @@ export interface StatusToast {
 export interface EditorUiState {
   theme: NotionTheme;
   tabsEnabled: boolean;
+  editorViewMode: EditorViewMode;
   sidebarOpen: boolean;
   rightDrawerOpen: boolean;
   rightDrawerTab: RightDrawerTab;
@@ -48,6 +59,8 @@ export interface EditorUiState {
   setTheme: (theme: NotionTheme) => Promise<void>;
   toggleTheme: () => Promise<void>;
   setTabsEnabled: (enabled: boolean) => Promise<void>;
+  setEditorViewMode: (mode: EditorViewMode) => Promise<void>;
+  cycleEditorViewMode: () => Promise<void>;
   setVersionRetentionLimit: (limit: number) => Promise<void>;
   setAiWorkspaceShortcut: (shortcut: string) => Promise<void>;
   setInNoteAiShortcut: (shortcut: string) => Promise<void>;
@@ -66,6 +79,7 @@ export interface EditorUiState {
 }
 
 const editorRefMap = new Map<string, Editor>();
+const previewScrollHandlerMap = new Map<string, PreviewScrollHandler>();
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function registerTabEditor(
@@ -78,6 +92,19 @@ export function registerTabEditor(
     editorRefMap.set(key, editor);
   } else {
     editorRefMap.delete(key);
+  }
+}
+
+export function registerTabPreviewScrollHandler(
+  tabId: string,
+  handler: PreviewScrollHandler | null,
+  pane: "primary" | "split" = "primary",
+): void {
+  const key = `${pane}:${tabId}`;
+  if (handler) {
+    previewScrollHandlerMap.set(key, handler);
+  } else {
+    previewScrollHandlerMap.delete(key);
   }
 }
 
@@ -98,11 +125,16 @@ export function scrollToEditorHeading(
   pane: "primary" | "split" = "primary",
 ): void {
   const editor = getTabEditor(tabId, pane);
-  if (!editor || editor.isDestroyed) {
+  if (editor && !editor.isDestroyed) {
+    const targetPos = Math.min(heading.pos + 1, editor.state.doc.content.size);
+    editor.chain().focus().setTextSelection(targetPos).scrollIntoView().run();
     return;
   }
-  const targetPos = Math.min(heading.pos + 1, editor.state.doc.content.size);
-  editor.chain().focus().setTextSelection(targetPos).scrollIntoView().run();
+  const previewHandler =
+    previewScrollHandlerMap.get(`${pane}:${tabId}`) ??
+    previewScrollHandlerMap.get(`primary:${tabId}`) ??
+    null;
+  previewHandler?.(heading);
 }
 
 function applyThemeToDocument(theme: NotionTheme): void {
@@ -121,6 +153,7 @@ function applyThemeToDocument(theme: NotionTheme): void {
 export const useEditorStore = create<EditorUiState>((set, get) => ({
   theme: "light",
   tabsEnabled: false,
+  editorViewMode: "visual",
   sidebarOpen: true,
   rightDrawerOpen: false,
   rightDrawerTab: "outline",
@@ -137,18 +170,21 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
       const [
         savedTheme,
         savedTabs,
+        savedEditorViewMode,
         savedVersionLimit,
         savedAiWorkspaceShortcut,
         savedInNoteAiShortcut,
       ] = await Promise.all([
         getGlobalSetting("ui.theme"),
         getGlobalSetting("ui.tabs_enabled"),
+        getGlobalSetting(EDITOR_VIEW_MODE_SETTING_KEY),
         getGlobalSetting("versions.max_per_note"),
         getGlobalSetting(AI_WORKSPACE_SHORTCUT_SETTING_KEY),
         getGlobalSetting(IN_NOTE_AI_SHORTCUT_SETTING_KEY),
       ]);
       const nextTheme: NotionTheme = savedTheme === "dark" ? "dark" : "light";
       const nextTabsEnabled = savedTabs === "true";
+      const nextEditorViewMode = normalizeEditorViewMode(savedEditorViewMode);
       const parsedLimit =
         savedVersionLimit !== null
           ? Number.parseInt(savedVersionLimit, 10)
@@ -183,6 +219,7 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
       if (
         state.theme !== nextTheme ||
         state.tabsEnabled !== nextTabsEnabled ||
+        state.editorViewMode !== nextEditorViewMode ||
         state.versionRetentionLimit !== nextVersionRetentionLimit ||
         state.aiWorkspaceShortcut !== nextAiWorkspaceShortcut ||
         state.inNoteAiShortcut !== nextInNoteAiShortcut
@@ -190,6 +227,7 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
         set({
           theme: nextTheme,
           tabsEnabled: nextTabsEnabled,
+          editorViewMode: nextEditorViewMode,
           versionRetentionLimit: nextVersionRetentionLimit,
           aiWorkspaceShortcut: nextAiWorkspaceShortcut,
           inNoteAiShortcut: nextInNoteAiShortcut,
@@ -226,6 +264,23 @@ export const useEditorStore = create<EditorUiState>((set, get) => ({
     } catch {
       // Ignore persistence error outside Tauri
     }
+  },
+
+  setEditorViewMode: async (mode: EditorViewMode) => {
+    const next = normalizeEditorViewMode(mode);
+    set({ editorViewMode: next });
+    try {
+      await setGlobalSetting(EDITOR_VIEW_MODE_SETTING_KEY, next);
+    } catch {
+      // Ignore persistence error outside Tauri
+    }
+  },
+
+  cycleEditorViewMode: async () => {
+    const current = get().editorViewMode;
+    const next: EditorViewMode =
+      current === "visual" ? "split" : current === "split" ? "source" : "visual";
+    await get().setEditorViewMode(next);
   },
 
   setVersionRetentionLimit: async (limit: number) => {

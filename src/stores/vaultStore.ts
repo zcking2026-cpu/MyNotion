@@ -62,8 +62,13 @@ export interface TabConflict {
   detectedAt: number;
 }
 
+export type TabSourceKind = "vault" | "external";
+
 export interface OpenNoteTab {
   id: string;
+  sourceKind?: TabSourceKind;
+  externalId?: string | null;
+  externalPath?: string | null;
   relPath: string;
   title: string;
   icon: string | null;
@@ -1711,6 +1716,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             tabSequence += 1;
             const newTab: OpenNoteTab = {
               id: `tab-${tabSequence}`,
+              sourceKind: "vault",
               relPath: cleanRel,
               title: chrome.title,
               icon: chrome.icon,
@@ -1800,6 +1806,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         title.trim() || normDir.split("/").pop() || normDir;
       const virtualTab: OpenNoteTab = {
         id: `tab-${tabSequence}`,
+        sourceKind: "vault",
         relPath: virtualRelPath,
         title: resolvedTitle,
         icon: null,
@@ -2430,6 +2437,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       tabSequence += 1;
       const newTab: OpenNoteTab = {
         id: `tab-${tabSequence}`,
+        sourceKind: "vault",
         relPath: cleanRel,
         title: chrome.title,
         icon: chrome.icon,

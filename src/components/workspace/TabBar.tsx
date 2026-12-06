@@ -2,7 +2,9 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Columns2,
+  Eye,
   History,
   PanelLeft,
   PanelRight,
@@ -12,13 +14,24 @@ import {
 import { useMemo } from "react";
 import { buildPageTree, getPageAncestors } from "../../lib/pageTree";
 import { toggleMaximizeWindow } from "../../lib/tauri";
-import { useEditorStore } from "../../stores/editorStore";
+import { type EditorViewMode, useEditorStore } from "../../stores/editorStore";
 import { type OpenNoteTab, useVaultStore } from "../../stores/vaultStore";
 import { WindowControls } from "./WindowControls";
 
 export interface TabBarProps {
   onOpenHistory?: () => void;
+  onImportExternalTab?: (tab: OpenNoteTab) => void;
 }
+
+const EDITOR_VIEW_MODES: ReadonlyArray<{
+  id: EditorViewMode;
+  label: string;
+  Icon: typeof Eye;
+}> = [
+  { id: "visual", label: "Visual", Icon: Eye },
+  { id: "split", label: "Split", Icon: Columns2 },
+  { id: "source", label: "Source", Icon: Code2 },
+];
 
 interface BreadcrumbSegment {
   key: string;
@@ -86,7 +99,8 @@ function renderQuietSaveStatus(tab: OpenNoteTab | null) {
   );
 }
 
-export function TabBar({ onOpenHistory }: TabBarProps) {
+export function TabBar({ onOpenHistory, onImportExternalTab }: TabBarProps) {
+  const vaultPath = useVaultStore((s) => s.vaultPath);
   const tree = useVaultStore((s) => s.tree);
   const notesCatalog = useVaultStore((s) => s.notesCatalog);
   const openTabs = useVaultStore((s) => s.openTabs);
@@ -107,6 +121,8 @@ export function TabBar({ onOpenHistory }: TabBarProps) {
   const navigateForward = useVaultStore((s) => s.navigateForward);
 
   const tabsEnabled = useEditorStore((s) => s.tabsEnabled);
+  const editorViewMode = useEditorStore((s) => s.editorViewMode);
+  const setEditorViewMode = useEditorStore((s) => s.setEditorViewMode);
   const sidebarOpen = useEditorStore((s) => s.sidebarOpen);
   const toggleSidebar = useEditorStore((s) => s.toggleSidebar);
   const rightDrawerOpen = useEditorStore((s) => s.rightDrawerOpen);
@@ -118,7 +134,9 @@ export function TabBar({ onOpenHistory }: TabBarProps) {
       catalogMap.set(item.relPath, { title: item.title });
     }
     for (const tab of openTabs) {
-      catalogMap.set(tab.relPath, { title: tab.title });
+      if (tab.sourceKind !== "external") {
+        catalogMap.set(tab.relPath, { title: tab.title });
+      }
     }
     return buildPageTree(tree, catalogMap);
   }, [notesCatalog, openTabs, tree]);
@@ -132,6 +150,8 @@ export function TabBar({ onOpenHistory }: TabBarProps) {
 
   const isDatabaseViewActive =
     Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
+  const isNoteTabActive = !aiHubOpen && !isDatabaseViewActive && Boolean(activeTab);
+  const isExternalActive = activeTab?.sourceKind === "external";
 
   const breadcrumbSegments = useMemo<BreadcrumbSegment[]>(() => {
     if (aiHubOpen) {
@@ -198,6 +218,17 @@ export function TabBar({ onOpenHistory }: TabBarProps) {
 
     if (!activeTab) {
       return [];
+    }
+
+    if (activeTab.sourceKind === "external") {
+      return [
+        {
+          key: activeTab.id,
+          title: activeTab.title || "Untitled",
+          noteRelPath: null,
+          childDirRel: null,
+        },
+      ];
     }
 
     const ancestors = getPageAncestors(activeTab.relPath, pageTree);
@@ -367,6 +398,17 @@ export function TabBar({ onOpenHistory }: TabBarProps) {
             )}
 
             {!aiHubOpen && !isDatabaseViewActive && renderQuietSaveStatus(activeTab)}
+            {isNoteTabActive && activeTab && isExternalActive && (
+              <button
+                type="button"
+                aria-label="Close external file"
+                title="Close external file"
+                onClick={() => void closeTab(activeTab.id)}
+                className="ml-1 inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.6} />
+              </button>
+            )}
           </div>
         ) : (
           <div
@@ -406,6 +448,11 @@ export function TabBar({ onOpenHistory }: TabBarProps) {
                   >
                     <button
                       type="button"
+                      title={
+                        tab.sourceKind === "external"
+                          ? (tab.externalPath ?? tab.title)
+                          : tab.title
+                      }
                       onClick={() => void setActiveTab(tab.id, focusedPane)}
                       className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                     >
@@ -499,10 +546,65 @@ export function TabBar({ onOpenHistory }: TabBarProps) {
       </div>
 
       <div className="ml-2 flex shrink-0 items-center gap-0.5">
+        {isNoteTabActive && activeTab && (
+          <>
+            {isExternalActive && (
+              <>
+                <span
+                  title={activeTab.externalPath ?? undefined}
+                  className="mr-1 inline-flex h-[22px] shrink-0 items-center rounded-md border border-[var(--mn-border)] bg-[var(--mn-elevated)]/70 px-1.5 text-[11px] font-medium text-[var(--mn-muted)]"
+                >
+                  External
+                </span>
+                {vaultPath !== null && onImportExternalTab && (
+                  <button
+                    type="button"
+                    onClick={() => onImportExternalTab(activeTab)}
+                    title="Copy this file and its relative media into the active Vault"
+                    className="mr-1 inline-flex h-[24px] shrink-0 items-center gap-1 rounded-[7px] border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 text-[11.5px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] transition-colors hover:bg-[var(--mn-hover)]"
+                  >
+                    <span>Import to Vault</span>
+                  </button>
+                )}
+              </>
+            )}
+
+            <div
+              role="group"
+              aria-label="Editor mode"
+              title="Switch mode (Ctrl+Shift+M)"
+              className="mr-1 inline-flex shrink-0 items-center rounded-lg border border-[var(--mn-border)] bg-[var(--mn-elevated)]/70 p-0.5"
+            >
+              {EDITOR_VIEW_MODES.map(({ id, label, Icon }) => {
+                const active = editorViewMode === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-label={label}
+                    aria-pressed={active}
+                    title="Switch mode (Ctrl+Shift+M)"
+                    onClick={() => void setEditorViewMode(id)}
+                    className={`inline-flex h-[22px] items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors duration-150 ${
+                      active
+                        ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)]"
+                        : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
+                    }`}
+                  >
+                    <Icon className="h-3 w-3 shrink-0" strokeWidth={1.6} />
+                    <span className="hidden sm:inline">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
+
         {onOpenHistory &&
           !aiHubOpen &&
           activeTab &&
           !activeTab.isVirtual &&
+          !isExternalActive &&
           !isDatabaseViewActive && (
             <button
               type="button"
