@@ -457,7 +457,9 @@ pub mod commands {
             }
             if let Ok(canon) = std::fs::canonicalize(p) {
                 let clean = strip_windows_verbatim(&canon);
-                media_paths.push(clean.to_string_lossy().to_string());
+                if is_safe_raster_image_extension(&clean) {
+                    media_paths.push(clean.to_string_lossy().to_string());
+                }
             }
         }
         (Vec::new(), media_paths)

@@ -790,6 +790,14 @@ impl ExternalFileRegistry {
         &self,
         canonical_path: &Path,
     ) -> Result<Arc<ExternalFileGrant>, VaultError> {
+        self.register_or_get_active_with_created(canonical_path)
+            .map(|(grant, _)| grant)
+    }
+
+    fn register_or_get_active_with_created(
+        &self,
+        canonical_path: &Path,
+    ) -> Result<(Arc<ExternalFileGrant>, bool), VaultError> {
         let clean = strip_windows_verbatim(canonical_path);
         let key = canonical_vault_key(&clean);
 
@@ -803,7 +811,7 @@ impl ExternalFileRegistry {
                 if need_sync {
                     self.sync_watched_dirs_locked(&inner)?;
                 }
-                return Ok(grant);
+                return Ok((grant, false));
             }
         }
 
@@ -818,7 +826,7 @@ impl ExternalFileRegistry {
             },
         );
         self.sync_watched_dirs_locked(&inner)?;
-        Ok(grant)
+        Ok((grant, true))
     }
 
     /// Mint a dormant fallback grant for a `VaultNote` delivery (not active/watched until
@@ -868,25 +876,46 @@ impl ExternalFileRegistry {
     }
 
     /// Promote a grant (including fallback grants) to active + watched and ensure its parent dir
-    /// is monitored by the external watcher.
+    /// is monitored by the external watcher, coalescing onto any pre-existing active owner for the
+    /// same canonical file so `list_promotion_candidates` never contains duplicates.
     pub fn activate_and_watch_grant(
         &self,
         external_id: &str,
     ) -> Result<Arc<ExternalFileGrant>, VaultError> {
         let mut inner = self.grants.lock().unwrap_or_else(|p| p.into_inner());
-        let (grant, key, need_sync) = {
-            let rec = inner.by_id.get_mut(external_id).ok_or_else(|| {
+        let key = inner
+            .by_id
+            .get(external_id)
+            .map(|rec| rec.grant.canonical_key.clone())
+            .ok_or_else(|| {
                 VaultError::InvalidPath(format!("unknown or revoked external file id: {external_id}"))
             })?;
+
+        if let Some(existing_id) = inner.by_canonical_key.get(&key).cloned() {
+            if existing_id != external_id {
+                if let Some(existing_rec) = inner.by_id.get_mut(&existing_id) {
+                    if existing_rec.active {
+                        let need_sync = !existing_rec.watched;
+                        existing_rec.watched = true;
+                        let existing_grant = existing_rec.grant.clone();
+                        let retired = inner.by_id.remove(external_id);
+                        if need_sync || retired.is_some_and(|r| r.watched) {
+                            self.sync_watched_dirs_locked(&inner)?;
+                        }
+                        return Ok(existing_grant);
+                    }
+                }
+            }
+        }
+
+        let (grant, need_sync) = {
+            let rec = inner.by_id.get_mut(external_id).expect("checked above");
             rec.active = true;
             let need_sync = !rec.watched;
             rec.watched = true;
-            (rec.grant.clone(), rec.grant.canonical_key.clone(), need_sync)
+            (rec.grant.clone(), need_sync)
         };
-        inner
-            .by_canonical_key
-            .entry(key)
-            .or_insert_with(|| grant.id.clone());
+        inner.by_canonical_key.insert(key, grant.id.clone());
         if need_sync {
             self.sync_watched_dirs_locked(&inner)?;
         }
@@ -1098,7 +1127,8 @@ impl ExternalFileRegistry {
                     }
                     Err(err)
                         if err.kind() == ErrorKind::Unsupported
-                            || matches!(err.raw_os_error(), Some(1) | Some(50)) =>
+                            || (cfg!(windows)
+                                && matches!(err.raw_os_error(), Some(1) | Some(50))) =>
                     {
                         Ok(ExternalWriteOutcome::RestoreUnavailable {
                             reason: format!(
@@ -1333,6 +1363,40 @@ impl Drop for TempFileGuard {
     }
 }
 
+struct IngestGrantRollbackGuard<'a> {
+    registry: &'a ExternalFileRegistry,
+    minted_ids: Vec<String>,
+    armed: bool,
+}
+
+impl<'a> IngestGrantRollbackGuard<'a> {
+    fn new(registry: &'a ExternalFileRegistry) -> Self {
+        Self {
+            registry,
+            minted_ids: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn record(&mut self, id: String) {
+        self.minted_ids.push(id);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for IngestGrantRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            for id in self.minted_ids.drain(..) {
+                self.registry.revoke_grant(&id);
+            }
+        }
+    }
+}
+
 /// Resolve and classify OS-supplied Markdown paths (CLI args, single-instance forwarded args,
 /// drag-and-drop paths, or native file picker paths) against the optional active Vault.
 pub fn ingest_os_markdown_paths(
@@ -1343,6 +1407,7 @@ pub fn ingest_os_markdown_paths(
 ) -> Result<Vec<MarkdownOpenTarget>, VaultError> {
     let mut targets = Vec::new();
     let mut seen_canonical_keys = HashSet::new();
+    let mut rollback = IngestGrantRollbackGuard::new(registry);
 
     for raw in raw_paths {
         let raw_path = PathBuf::from(raw);
@@ -1403,6 +1468,7 @@ pub fn ingest_os_markdown_paths(
         if let Some((vault_root, vault_hash)) = active_vault {
             if let Some(rel_path) = classify_vault_eligible_path(vault_root, &clean_canon) {
                 let fallback = registry.register_fallback(&clean_canon)?;
+                rollback.record(fallback.id.clone());
                 targets.push(MarkdownOpenTarget::VaultNote {
                     vault_hash: vault_hash.to_string(),
                     rel_path,
@@ -1412,7 +1478,10 @@ pub fn ingest_os_markdown_paths(
             }
         }
 
-        let grant = registry.register_or_get_active(&clean_canon)?;
+        let (grant, created_new) = registry.register_or_get_active_with_created(&clean_canon)?;
+        if created_new {
+            rollback.record(grant.id.clone());
+        }
         let file = registry.read_external_markdown(&grant.id)?;
         targets.push(MarkdownOpenTarget::ExternalFile {
             external_id: file.external_id,
@@ -1424,6 +1493,7 @@ pub fn ingest_os_markdown_paths(
         });
     }
 
+    rollback.disarm();
     Ok(targets)
 }
 
@@ -2784,5 +2854,134 @@ mod tests {
             std::fs::read_to_string(&ext_canon).unwrap(),
             original_disk_md
         );
+    }
+
+    #[test]
+    fn test_ingest_os_markdown_paths_rolls_back_grants_on_error_and_coalesces_fallback() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let ext_dir = tmp.path().join("external");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let vault = VaultFs::open(vault_dir).unwrap();
+        let vault_hash = AppPaths::vault_hash(vault.root());
+
+        let valid_in_vault = vault.root().join("valid.md");
+        std::fs::write(&valid_in_vault, "# Vault Note\n").unwrap();
+
+        let valid_outside = ext_dir.join("good.markdown");
+        std::fs::write(&valid_outside, "# Good External\n").unwrap();
+
+        let huge_outside = ext_dir.join("huge.md");
+        std::fs::write(&huge_outside, vec![b'a'; MAX_EXTERNAL_MD_BYTES + 1]).unwrap();
+
+        let bad_utf8 = ext_dir.join("bad.markdown");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
+
+        let registry = ExternalFileRegistry::new();
+
+        // 1. Single oversized / non-UTF-8 file must leave zero grants and zero watches
+        assert!(ingest_os_markdown_paths(
+            &registry,
+            None,
+            &[huge_outside.as_os_str().to_os_string()],
+            None
+        )
+        .is_err());
+        assert_eq!(registry.watched_dir_count(), 0);
+        assert!(registry
+            .find_active_by_canonical_path(&strip_windows_verbatim(
+                &std::fs::canonicalize(&huge_outside).unwrap()
+            ))
+            .is_none());
+
+        assert!(ingest_os_markdown_paths(
+            &registry,
+            None,
+            &[bad_utf8.as_os_str().to_os_string()],
+            None
+        )
+        .is_err());
+        assert_eq!(registry.watched_dir_count(), 0);
+
+        // 2. Multi-file batch failing on a later entry must roll back all newly minted grants & watches
+        let batch_err = ingest_os_markdown_paths(
+            &registry,
+            Some((vault.root(), &vault_hash)),
+            &[
+                valid_in_vault.as_os_str().to_os_string(),
+                valid_outside.as_os_str().to_os_string(),
+                bad_utf8.as_os_str().to_os_string(),
+            ],
+            None,
+        );
+        assert!(batch_err.is_err());
+        assert_eq!(registry.watched_dir_count(), 0);
+        assert!(registry
+            .find_active_by_canonical_path(&strip_windows_verbatim(
+                &std::fs::canonicalize(&valid_outside).unwrap()
+            ))
+            .is_none());
+        assert!(registry
+            .list_promotion_candidates(vault.root(), &vault_hash)
+            .candidates
+            .is_empty());
+
+        // Subsequent open of valid_in_vault must still classify as VaultNote (not overridden)
+        let ok_vault = ingest_os_markdown_paths(
+            &registry,
+            Some((vault.root(), &vault_hash)),
+            &[valid_in_vault.as_os_str().to_os_string()],
+            None,
+        )
+        .unwrap();
+        let fb_id = match &ok_vault[0] {
+            MarkdownOpenTarget::VaultNote {
+                fallback_external_id,
+                ..
+            } => fallback_external_id.clone(),
+            other => panic!("expected VaultNote, got {other:?}"),
+        };
+
+        // 3. Pre-existing active grant must survive a later failed batch
+        let pre_existing = ext_dir.join("pre.markdown");
+        std::fs::write(&pre_existing, "# Pre\n").unwrap();
+        let pre_targets = ingest_os_markdown_paths(
+            &registry,
+            None,
+            &[pre_existing.as_os_str().to_os_string()],
+            None,
+        )
+        .unwrap();
+        let pre_id = match &pre_targets[0] {
+            MarkdownOpenTarget::ExternalFile { external_id, .. } => external_id.clone(),
+            other => panic!("expected ExternalFile, got {other:?}"),
+        };
+
+        assert!(ingest_os_markdown_paths(
+            &registry,
+            None,
+            &[
+                pre_existing.as_os_str().to_os_string(),
+                bad_utf8.as_os_str().to_os_string(),
+            ],
+            None,
+        )
+        .is_err());
+        assert!(registry.get_grant(&pre_id).is_ok());
+        assert_eq!(registry.watched_dir_count(), 1);
+        assert!(registry.revoke_grant(&pre_id));
+        assert_eq!(registry.watched_dir_count(), 0);
+
+        // 4. Coalesce fallback promotion onto pre-existing active owner without duplicate candidates
+        let valid_canon = strip_windows_verbatim(&std::fs::canonicalize(&valid_in_vault).unwrap());
+        let active_owner = registry.register_or_get_active(&valid_canon).unwrap();
+        let coalesced = registry.activate_and_watch_grant(&fb_id).unwrap();
+        assert_eq!(coalesced.id, active_owner.id);
+        assert!(registry.get_grant(&fb_id).is_err());
+        let candidates = registry.list_promotion_candidates(vault.root(), &vault_hash);
+        assert_eq!(candidates.candidates.len(), 1);
+        assert_eq!(candidates.candidates[0].external_id, active_owner.id);
     }
 }
