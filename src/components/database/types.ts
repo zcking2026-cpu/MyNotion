@@ -38,6 +38,7 @@ export interface DatabaseViewProps {
   source: DatabaseSource;
   mode: "folder" | "embed";
   schema: DatabaseViewSchema;
+  readOnly?: boolean;
   onSchemaChange: (schema: DatabaseViewSchema) => void;
   onOpenNote: (relPath: string) => void;
   onSourceChange?: (source: DatabaseSource) => void;

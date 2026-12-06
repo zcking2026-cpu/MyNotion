@@ -41,6 +41,7 @@ export function DatabaseView({
   source,
   mode,
   schema,
+  readOnly = false,
   onSchemaChange,
   onOpenNote,
   onSourceChange,
@@ -137,6 +138,9 @@ export function DatabaseView({
 
   const handlePatchNote = useCallback(
     async (relPath: string, updates: Record<string, unknown>) => {
+      if (readOnly) {
+        return;
+      }
       setErrorMsg(null);
       const prevRows = rawRows;
 
@@ -184,7 +188,7 @@ export function DatabaseView({
         useEditorStore.getState().showToast(msg, "error");
       }
     },
-    [onPatchNote, patchNoteProperties, rawRows],
+    [onPatchNote, patchNoteProperties, rawRows, readOnly],
   );
 
   const handleCreateNote = useCallback(
@@ -193,6 +197,9 @@ export function DatabaseView({
       title: string,
       prefillProps?: Record<string, unknown>,
     ) => {
+      if (readOnly) {
+        return;
+      }
       setErrorMsg(null);
       try {
         if (onCreateNote) {
@@ -208,7 +215,25 @@ export function DatabaseView({
         useEditorStore.getState().showToast(msg, "error");
       }
     },
-    [createDatabaseNote, onCreateNote],
+    [createDatabaseNote, onCreateNote, readOnly],
+  );
+
+  const safeOnSchemaChange = useCallback(
+    (next: DatabaseViewSchema) => {
+      if (!readOnly) {
+        onSchemaChange(next);
+      }
+    },
+    [onSchemaChange, readOnly],
+  );
+
+  const safeOnOpenNote = useCallback(
+    (relPath: string) => {
+      if (!readOnly) {
+        onOpenNote(relPath);
+      }
+    },
+    [onOpenNote, readOnly],
   );
 
   return (
@@ -220,10 +245,11 @@ export function DatabaseView({
         mode={mode}
         source={{ folderRel: normSourceFolder, includeSubfolders }}
         schema={normalizedSchema}
+        readOnly={readOnly}
         availableFolders={availableFolders}
-        onSchemaChange={onSchemaChange}
-        onSourceChange={onSourceChange}
-        onBackToDocuments={onBackToDocuments}
+        onSchemaChange={safeOnSchemaChange}
+        onSourceChange={readOnly ? undefined : onSourceChange}
+        onBackToDocuments={readOnly ? undefined : onBackToDocuments}
       />
 
       {errorMsg && (
@@ -246,10 +272,11 @@ export function DatabaseView({
           allRows={allRowsForDiscovery}
           schema={normalizedSchema}
           sourceFolder={normSourceFolder}
-          onSchemaChange={onSchemaChange}
+          readOnly={readOnly}
+          onSchemaChange={safeOnSchemaChange}
           onPatchNote={handlePatchNote}
           onCreateNote={handleCreateNote}
-          onOpenNote={onOpenNote}
+          onOpenNote={safeOnOpenNote}
         />
       ) : (
         <TableView
@@ -257,10 +284,11 @@ export function DatabaseView({
           allRows={allRowsForDiscovery}
           schema={normalizedSchema}
           sourceFolder={normSourceFolder}
-          onSchemaChange={onSchemaChange}
+          readOnly={readOnly}
+          onSchemaChange={safeOnSchemaChange}
           onPatchNote={handlePatchNote}
           onCreateNote={handleCreateNote}
-          onOpenNote={onOpenNote}
+          onOpenNote={safeOnOpenNote}
         />
       )}
     </div>
@@ -379,12 +407,14 @@ export interface EmbeddedDatabaseViewProps {
   configYaml: string;
   onChangeYaml: (nextYaml: string) => void;
   onOpenNote: (relPath: string) => void;
+  readOnly?: boolean;
 }
 
 export function EmbeddedDatabaseView({
   configYaml,
   onChangeYaml,
   onOpenNote,
+  readOnly = false,
 }: EmbeddedDatabaseViewProps) {
   const parsed = useMemo(() => parseDatabaseConfigYaml(configYaml), [configYaml]);
 
@@ -398,7 +428,12 @@ export function EmbeddedDatabaseView({
         <textarea
           aria-label="Database config YAML"
           value={configYaml}
-          onChange={(e) => onChangeYaml(e.target.value)}
+          readOnly={readOnly}
+          onChange={(e) => {
+            if (!readOnly) {
+              onChangeYaml(e.target.value);
+            }
+          }}
           className="min-h-[88px] w-full rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] p-2.5 font-mono text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
         />
       </div>
@@ -406,6 +441,9 @@ export function EmbeddedDatabaseView({
   }
 
   const handleSchemaChange = (nextSchema: DatabaseViewSchema) => {
+    if (readOnly) {
+      return;
+    }
     const nextSource: DatabaseSource = {
       folderRel:
         nextSchema.source !== undefined
@@ -418,6 +456,9 @@ export function EmbeddedDatabaseView({
   };
 
   const handleSourceChange = (nextSource: DatabaseSource) => {
+    if (readOnly) {
+      return;
+    }
     const nextSchema: DatabaseViewSchema = {
       ...parsed.schema,
       source: nextSource.folderRel === "" ? "." : nextSource.folderRel,
@@ -432,9 +473,14 @@ export function EmbeddedDatabaseView({
         source={parsed.source}
         mode="embed"
         schema={parsed.schema}
+        readOnly={readOnly}
         onSchemaChange={handleSchemaChange}
-        onSourceChange={handleSourceChange}
-        onOpenNote={onOpenNote}
+        onSourceChange={readOnly ? undefined : handleSourceChange}
+        onOpenNote={(relPath) => {
+          if (!readOnly) {
+            onOpenNote(relPath);
+          }
+        }}
       />
     </div>
   );

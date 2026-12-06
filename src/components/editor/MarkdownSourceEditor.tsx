@@ -201,10 +201,10 @@ export function MarkdownSourceEditor({
         ref={gutterRef}
         data-testid="markdown-source-gutter"
         aria-hidden="true"
-        className="w-12 shrink-0 overflow-hidden border-r border-[var(--mn-border)] bg-[var(--mn-bg)] py-4 pr-2.5 pl-2 text-right font-mono text-[12px] leading-[1.65] text-[var(--mn-muted)] select-none"
+        className="w-12 shrink-0 overflow-hidden border-r border-[var(--mn-border)] bg-[var(--mn-bg)] py-4 pr-2.5 pl-2 text-right font-mono text-[12px] leading-[22px] text-[var(--mn-muted)] select-none"
       >
         {lineNumbers.map((lineNum) => (
-          <div key={lineNum} className="tabular-nums">
+          <div key={lineNum} className="leading-[22px] tabular-nums">
             {lineNum}
           </div>
         ))}
@@ -214,13 +214,14 @@ export function MarkdownSourceEditor({
         ref={textareaRef}
         aria-label={ariaLabel}
         spellCheck={false}
+        wrap="off"
         readOnly={readOnly}
         placeholder={placeholder}
         value={value}
         onChange={(e) => onChange(preserveLineEndings(e.target.value, value))}
         onKeyDown={handleKeyDown}
         onScroll={handleScroll}
-        className="min-w-0 flex-1 resize-none overflow-y-auto bg-[var(--mn-bg)] px-4 py-4 font-mono text-[13px] leading-[1.65] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/50 focus:outline-none"
+        className="min-w-0 flex-1 resize-none overflow-auto whitespace-pre bg-[var(--mn-bg)] px-4 py-4 font-mono text-[13px] leading-[22px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/50 focus:outline-none"
       />
     </div>
   );

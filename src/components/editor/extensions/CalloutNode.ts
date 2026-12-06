@@ -157,7 +157,10 @@ export const CalloutNode = Node.create({
       const syncUi = (node: typeof initialNode): void => {
         const variant = normalizeVariant(node.attrs.variant);
         const title = typeof node.attrs.title === "string" ? node.attrs.title : "";
+        const isReadOnly = !editor.isEditable;
         dom.setAttribute("data-variant", variant);
+        variantSelect.disabled = isReadOnly;
+        titleInput.readOnly = isReadOnly;
         if (variantSelect.value !== variant) {
           variantSelect.value = variant;
         }

@@ -26,6 +26,7 @@ export interface FilterSortBarProps {
   mode: "folder" | "embed";
   source: DatabaseSource;
   schema: DatabaseViewSchema;
+  readOnly?: boolean;
   availableFolders?: string[];
   onSchemaChange: (next: DatabaseViewSchema) => void;
   onSourceChange?: (next: DatabaseSource) => void;
@@ -53,6 +54,7 @@ export function FilterSortBar({
   mode,
   source,
   schema,
+  readOnly = false,
   availableFolders = [],
   onSchemaChange,
   onSourceChange,
@@ -75,7 +77,7 @@ export function FilterSortBar({
   );
 
   const handleViewChange = (nextView: DatabaseViewMode) => {
-    if (nextView === schema.view) {
+    if (readOnly || nextView === schema.view) {
       return;
     }
     onSchemaChange({
@@ -90,6 +92,9 @@ export function FilterSortBar({
 
   const handleAddColumnSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) {
+      return;
+    }
     const rawName = newColName.trim();
     if (!rawName) {
       return;
@@ -126,6 +131,9 @@ export function FilterSortBar({
 
   const handleApplyFilter = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) {
+      return;
+    }
     const needsValue = filterOp !== "is_empty" && filterOp !== "is_not_empty";
     const trimmedVal = filterValue.trim();
     if (needsValue && !trimmedVal) {
@@ -160,6 +168,9 @@ export function FilterSortBar({
   };
 
   const handleRemoveFilter = (idx: number) => {
+    if (readOnly) {
+      return;
+    }
     onSchemaChange({
       ...schema,
       filters: activeFilters.filter((_, i) => i !== idx),
@@ -167,6 +178,9 @@ export function FilterSortBar({
   };
 
   const handleSortFieldChange = (field: string) => {
+    if (readOnly) {
+      return;
+    }
     if (!field) {
       onSchemaChange({ ...schema, sort: null });
       return;
@@ -181,6 +195,9 @@ export function FilterSortBar({
   };
 
   const handleToggleSortDirection = () => {
+    if (readOnly) {
+      return;
+    }
     const currentField = schema.sort?.field || "title";
     const nextDir = schema.sort?.direction === "desc" ? "asc" : "desc";
     onSchemaChange({
@@ -208,8 +225,9 @@ export function FilterSortBar({
               type="button"
               aria-label="Table"
               aria-pressed={schema.view === "table"}
+              disabled={readOnly}
               onClick={() => handleViewChange("table")}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 ${
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 disabled:cursor-default ${
                 schema.view === "table"
                   ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)]"
                   : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
@@ -222,8 +240,9 @@ export function FilterSortBar({
               type="button"
               aria-label="Kanban"
               aria-pressed={schema.view === "kanban"}
+              disabled={readOnly}
               onClick={() => handleViewChange("kanban")}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 ${
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors duration-150 disabled:cursor-default ${
                 schema.view === "kanban"
                   ? "bg-[var(--mn-surface)] text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)]"
                   : "text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
@@ -235,7 +254,7 @@ export function FilterSortBar({
           </div>
 
           {/* Source Folder display / selector */}
-          {mode === "embed" && onSourceChange ? (
+          {mode === "embed" && onSourceChange && !readOnly ? (
             <div className="flex items-center gap-1.5 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-elevated)]/55 px-2.5 py-1">
               <FolderOpen className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
               <select
@@ -288,10 +307,13 @@ export function FilterSortBar({
               <select
                 aria-label="Group by"
                 value={schema.groupBy ?? "status"}
-                onChange={(e) =>
-                  onSchemaChange({ ...schema, groupBy: e.target.value })
-                }
-                className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs text-[var(--mn-text)] transition-colors focus:border-[var(--mn-accent)] focus:outline-none"
+                disabled={readOnly}
+                onChange={(e) => {
+                  if (!readOnly) {
+                    onSchemaChange({ ...schema, groupBy: e.target.value });
+                  }
+                }}
+                className="rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-1 text-xs text-[var(--mn-text)] transition-colors focus:border-[var(--mn-accent)] focus:outline-none disabled:opacity-70"
               >
                 {groupableColumns.map((col) => (
                   <option key={col.key} value={col.key}>
@@ -311,45 +333,50 @@ export function FilterSortBar({
 
         {/* Right Controls: Add Column, Filter, Sort, Back */}
         <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            aria-label="Add column"
-            onClick={() => {
-              setAddColOpen((v) => !v);
-              setAddFilterOpen(false);
-            }}
-            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-          >
-            <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
-            <span>Add Column</span>
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              aria-label="Add column"
+              onClick={() => {
+                setAddColOpen((v) => !v);
+                setAddFilterOpen(false);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span>Add Column</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            aria-label="Add filter"
-            onClick={() => {
-              setAddFilterOpen((v) => !v);
-              setAddColOpen(false);
-            }}
-            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-              activeFilters.length > 0
-                ? "border-[var(--mn-accent)]/35 bg-[var(--mn-accent-soft)] text-[var(--mn-accent)]"
-                : "border-[var(--mn-border)] bg-[var(--mn-surface)] text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-            }`}
-          >
-            <Filter className="h-3.5 w-3.5" strokeWidth={1.6} />
-            <span>
-              Filter{activeFilters.length > 0 ? ` (${activeFilters.length})` : ""}
-            </span>
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              aria-label="Add filter"
+              onClick={() => {
+                setAddFilterOpen((v) => !v);
+                setAddColOpen(false);
+              }}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                activeFilters.length > 0
+                  ? "border-[var(--mn-accent)]/35 bg-[var(--mn-accent-soft)] text-[var(--mn-accent)]"
+                  : "border-[var(--mn-border)] bg-[var(--mn-surface)] text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              }`}
+            >
+              <Filter className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span>
+                Filter{activeFilters.length > 0 ? ` (${activeFilters.length})` : ""}
+              </span>
+            </button>
+          )}
 
           <div className="inline-flex items-center gap-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-surface)] px-2 py-0.5">
             <ArrowUpDown className="h-3 w-3 text-[var(--mn-muted)]" strokeWidth={1.6} />
             <select
               aria-label="Sort field"
               value={schema.sort?.field ?? ""}
+              disabled={readOnly}
               onChange={(e) => handleSortFieldChange(e.target.value)}
-              className="bg-transparent py-0.5 text-[11.5px] text-[var(--mn-text)] focus:outline-none"
+              className="bg-transparent py-0.5 text-[11.5px] text-[var(--mn-text)] focus:outline-none disabled:opacity-70"
             >
               <option value="">No sort</option>
               {schema.columns.map((col) => (
@@ -362,8 +389,9 @@ export function FilterSortBar({
               type="button"
               aria-label="Sort direction"
               title={`Sort ${schema.sort?.direction === "desc" ? "descending" : "ascending"}`}
+              disabled={readOnly}
               onClick={handleToggleSortDirection}
-              className="inline-flex items-center rounded-md px-1 py-0.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              className="inline-flex items-center rounded-md px-1 py-0.5 text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] disabled:pointer-events-none disabled:opacity-60"
             >
               {schema.sort?.direction === "desc" ? (
                 <ArrowDown className="h-3 w-3" strokeWidth={1.6} />
@@ -386,7 +414,7 @@ export function FilterSortBar({
       </div>
 
       {/* Add Column Inline Form */}
-      {addColOpen && (
+      {!readOnly && addColOpen && (
         <form
           onSubmit={handleAddColumnSubmit}
           className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-2.5 shadow-[var(--mn-shadow-sm)] backdrop-blur-md"
@@ -429,7 +457,7 @@ export function FilterSortBar({
       )}
 
       {/* Add Filter Inline Form */}
-      {addFilterOpen && (
+      {!readOnly && addFilterOpen && (
         <form
           onSubmit={handleApplyFilter}
           className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-2.5 shadow-[var(--mn-shadow-sm)] backdrop-blur-md"
@@ -510,24 +538,28 @@ export function FilterSortBar({
                   {colLabel} {opLabel}
                   {valLabel}
                 </span>
-                <button
-                  type="button"
-                  aria-label={`Remove filter ${idx}`}
-                  onClick={() => handleRemoveFilter(idx)}
-                  className="rounded-full p-0.5 transition-colors hover:bg-[var(--mn-accent)]/15"
-                >
-                  <X className="h-3 w-3" />
-                </button>
+                {!readOnly && (
+                  <button
+                    type="button"
+                    aria-label={`Remove filter ${idx}`}
+                    onClick={() => handleRemoveFilter(idx)}
+                    className="rounded-full p-0.5 transition-colors hover:bg-[var(--mn-accent)]/15"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
               </span>
             );
           })}
-          <button
-            type="button"
-            onClick={() => onSchemaChange({ ...schema, filters: [] })}
-            className="text-[11px] text-[var(--mn-muted)] transition-colors hover:text-[var(--mn-text)] hover:underline"
-          >
-            Clear filters
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={() => onSchemaChange({ ...schema, filters: [] })}
+              className="text-[11px] text-[var(--mn-muted)] transition-colors hover:text-[var(--mn-text)] hover:underline"
+            >
+              Clear filters
+            </button>
+          )}
         </div>
       )}
     </div>

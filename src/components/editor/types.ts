@@ -36,6 +36,7 @@ export interface NotionEditorProps {
   renderDatabaseBlock?: (
     configYaml: string,
     onChangeYaml: (nextYaml: string) => void,
+    options?: { readOnly?: boolean },
   ) => ReactNode;
   onEditorReady?: (editor: Editor | null) => void;
   readOnly?: boolean;

@@ -57,6 +57,9 @@ function BookmarkNodeView({
   const safeFavicon = sanitizeRemoteImageSrc(favicon);
 
   const hydrateUrl = async (targetUrl: string): Promise<void> => {
+    if (!editor.isEditable) {
+      return;
+    }
     const trimmed = targetUrl.trim();
     if (!trimmed) {
       return;
@@ -113,6 +116,9 @@ function BookmarkNodeView({
           className="flex items-center gap-2"
           onSubmit={(e) => {
             e.preventDefault();
+            if (!editor.isEditable) {
+              return;
+            }
             void hydrateUrl(draftUrl);
           }}
         >
@@ -123,12 +129,18 @@ function BookmarkNodeView({
             placeholder="https://example.com..."
             value={draftUrl}
             readOnly={!editor.isEditable}
-            onChange={(e) => setDraftUrl(e.target.value)}
+            disabled={!editor.isEditable}
+            onChange={(e) => {
+              if (!editor.isEditable) {
+                return;
+              }
+              setDraftUrl(e.target.value);
+            }}
             className="min-w-0 flex-1 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] placeholder:text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
           />
           <button
             type="submit"
-            disabled={loading || !draftUrl.trim()}
+            disabled={!editor.isEditable || loading || !draftUrl.trim()}
             className="rounded-lg bg-[var(--mn-accent)] px-3 py-1 text-xs font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90 disabled:opacity-50"
           >
             {loading ? "Fetching..." : "Create Bookmark"}

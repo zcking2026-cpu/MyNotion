@@ -386,7 +386,14 @@ export function NotionEditor({
         if (!previewModeRef.current) {
           return renderer;
         }
-        return (configYaml: string) => renderer(configYaml, () => {});
+        return (
+          configYaml: string,
+          _onChangeYaml: (y: string) => void,
+          options?: { readOnly?: boolean },
+        ) =>
+          renderer(configYaml, () => {}, {
+            readOnly: Boolean(options?.readOnly || previewModeRef.current),
+          });
       },
       onFoldChange: previewMode
         ? undefined

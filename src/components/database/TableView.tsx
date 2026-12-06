@@ -35,6 +35,7 @@ export interface TableViewProps {
   allRows: DatabaseRow[];
   schema: DatabaseViewSchema;
   sourceFolder: string;
+  readOnly?: boolean;
   onSchemaChange: (next: DatabaseViewSchema) => void;
   onPatchNote: (relPath: string, updates: Record<string, unknown>) => Promise<void>;
   onCreateNote: (
@@ -482,6 +483,7 @@ export function TableView({
   allRows,
   schema,
   sourceFolder,
+  readOnly = false,
   onSchemaChange,
   onPatchNote,
   onCreateNote,
@@ -517,6 +519,9 @@ export function TableView({
     colKey: string,
     updater: (col: DatabaseColumnSchema) => DatabaseColumnSchema,
   ) => {
+    if (readOnly) {
+      return;
+    }
     onSchemaChange({
       ...schema,
       columns: schema.columns.map((c) => (c.key === colKey ? updater(c) : c)),
@@ -524,7 +529,7 @@ export function TableView({
   };
 
   const deleteColumn = (colKey: string) => {
-    if (colKey === "title") {
+    if (readOnly || colKey === "title") {
       return;
     }
     onSchemaChange({
@@ -536,6 +541,9 @@ export function TableView({
 
   const handleCreateRowSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) {
+      return;
+    }
     const cleanTitle = newRowTitle.trim() || "Untitled";
     const prefill: Record<string, unknown> = {};
     for (const f of schema.filters ?? []) {
@@ -555,7 +563,7 @@ export function TableView({
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden bg-[var(--mn-bg)]">
-      {hiddenColumns.length > 0 && (
+      {!readOnly && hiddenColumns.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--mn-border)] bg-[var(--mn-sidebar)]/50 px-3.5 py-1.5 text-[11px] text-[var(--mn-muted)]">
           <span>Hidden columns:</span>
           {hiddenColumns.map((col) => (
@@ -591,26 +599,41 @@ export function TableView({
                     style={col.width ? { width: `${col.width}px` } : undefined}
                     className="relative px-3 py-2 text-[11px] font-semibold text-[var(--mn-muted)]"
                   >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setOpenColMenuKey(menuOpen ? null : col.key)
-                      }
-                      className="flex w-full items-center justify-between gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <ColumnTypeIcon type={col.type} />
-                        <span className="truncate">{col.label}</span>
-                      </span>
-                      {isSorted &&
-                        (schema.sort?.direction === "desc" ? (
-                          <ArrowDown className="h-3 w-3 shrink-0" />
-                        ) : (
-                          <ArrowUp className="h-3 w-3 shrink-0" />
-                        ))}
-                    </button>
+                    {readOnly ? (
+                      <div className="flex w-full items-center justify-between gap-1.5 px-1 py-0.5 text-left">
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <ColumnTypeIcon type={col.type} />
+                          <span className="truncate">{col.label}</span>
+                        </span>
+                        {isSorted &&
+                          (schema.sort?.direction === "desc" ? (
+                            <ArrowDown className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <ArrowUp className="h-3 w-3 shrink-0" />
+                          ))}
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenColMenuKey(menuOpen ? null : col.key)
+                        }
+                        className="flex w-full items-center justify-between gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <ColumnTypeIcon type={col.type} />
+                          <span className="truncate">{col.label}</span>
+                        </span>
+                        {isSorted &&
+                          (schema.sort?.direction === "desc" ? (
+                            <ArrowDown className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <ArrowUp className="h-3 w-3 shrink-0" />
+                          ))}
+                      </button>
+                    )}
 
-                    {menuOpen && (
+                    {!readOnly && menuOpen && (
                       <div className="absolute top-full left-1 z-30 mt-1 w-64 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-2.5 text-xs font-normal text-[var(--mn-text)] shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
                         <div className="space-y-2">
                           <div>
@@ -861,6 +884,15 @@ export function TableView({
                   const cellVal = extractRowFieldValue(row, col.key);
 
                   if (col.type === "title") {
+                    if (readOnly) {
+                      return (
+                        <td key={col.key} className="px-3 py-2">
+                          <span className="block truncate text-[12.5px] font-medium text-[var(--mn-text)]">
+                            {row.title}
+                          </span>
+                        </td>
+                      );
+                    }
                     const isEditingTitle = editingTitleRel === row.rel_path;
                     return (
                       <td
@@ -927,11 +959,14 @@ export function TableView({
                           type="checkbox"
                           aria-label={`${col.label} for ${row.title}`}
                           checked={checked}
-                          onChange={(e) =>
-                            void onPatchNote(row.rel_path, {
-                              [col.key]: e.target.checked,
-                            })
-                          }
+                          disabled={readOnly}
+                          onChange={(e) => {
+                            if (!readOnly) {
+                              void onPatchNote(row.rel_path, {
+                                [col.key]: e.target.checked,
+                              });
+                            }
+                          }}
                           className="h-3.5 w-3.5 rounded accent-[var(--mn-accent)]"
                         />
                       </td>
@@ -943,6 +978,15 @@ export function TableView({
                     const dateStr = /^\d{4}-\d{2}-\d{2}/.test(rawStr)
                       ? rawStr.slice(0, 10)
                       : "";
+                    if (readOnly) {
+                      return (
+                        <td key={col.key} className="px-2.5 py-1.5">
+                          <span className="px-1 py-0.5 text-xs text-[var(--mn-text)]">
+                            {dateStr || "—"}
+                          </span>
+                        </td>
+                      );
+                    }
                     return (
                       <td
                         key={col.key}
@@ -964,6 +1008,35 @@ export function TableView({
                   }
 
                   if (col.type === "select") {
+                    if (readOnly) {
+                      const current =
+                        typeof cellVal === "string" && cellVal.trim().length > 0
+                          ? cellVal.trim()
+                          : null;
+                      const options = discoverColumnOptions(col, allRows);
+                      const matched = current
+                        ? options.find(
+                            (o) => o.value.toLowerCase() === current.toLowerCase(),
+                          )
+                        : null;
+                      const cls = OPTION_COLOR_CLASSES[matched?.color ?? "gray"];
+                      return (
+                        <td key={col.key} className="px-2.5 py-1.5">
+                          {current ? (
+                            <span
+                              className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${cls.badge}`}
+                            >
+                              <span className={`h-1.5 w-1.5 rounded-full ${cls.dot}`} />
+                              <span className="truncate">{current}</span>
+                            </span>
+                          ) : (
+                            <span className="px-1 text-[11px] text-[var(--mn-muted)]/60">
+                              —
+                            </span>
+                          )}
+                        </td>
+                      );
+                    }
                     return (
                       <td
                         key={col.key}
@@ -987,6 +1060,36 @@ export function TableView({
                   }
 
                   if (col.type === "multi_select") {
+                    if (readOnly) {
+                      const vals = normalizeStringArrayValue(cellVal);
+                      const options = discoverColumnOptions(col, allRows);
+                      return (
+                        <td key={col.key} className="px-2.5 py-1.5">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {vals.length > 0 ? (
+                              vals.map((val) => {
+                                const opt = options.find(
+                                  (o) => o.value.toLowerCase() === val.toLowerCase(),
+                                );
+                                const cls = OPTION_COLOR_CLASSES[opt?.color ?? "gray"];
+                                return (
+                                  <span
+                                    key={val}
+                                    className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${cls.badge}`}
+                                  >
+                                    {val}
+                                  </span>
+                                );
+                              })
+                            ) : (
+                              <span className="px-1 text-[11px] text-[var(--mn-muted)]/60">
+                                —
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                      );
+                    }
                     return (
                       <td
                         key={col.key}
@@ -1007,6 +1110,22 @@ export function TableView({
                             })
                           }
                         />
+                      </td>
+                    );
+                  }
+
+                  if (readOnly) {
+                    const displayStr =
+                      cellVal === null || cellVal === undefined
+                        ? ""
+                        : typeof cellVal === "object"
+                          ? JSON.stringify(cellVal)
+                          : String(cellVal);
+                    return (
+                      <td key={col.key} className="px-2.5 py-1.5">
+                        <span className="block px-1.5 py-0.5 text-xs text-[var(--mn-text)]">
+                          {displayStr || "—"}
+                        </span>
                       </td>
                     );
                   }
@@ -1048,7 +1167,9 @@ export function TableView({
 
       {/* Footer: + New Row & Count */}
       <div className="flex items-center justify-between border-t border-[var(--mn-border)] bg-[var(--mn-bg)] px-3.5 py-2 text-xs">
-        {creatingRow ? (
+        {readOnly ? (
+          <span />
+        ) : creatingRow ? (
           <form
             onSubmit={(e) => void handleCreateRowSubmit(e)}
             className="flex items-center gap-1.5"

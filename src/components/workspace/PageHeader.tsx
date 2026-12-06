@@ -601,7 +601,11 @@ export function PageHeader({
                         setCoverError(null);
                       }
                     }}
-                    placeholder="Paste https:// URL or vault path..."
+                    placeholder={
+                      isExternal
+                        ? "Paste https:// URL or relative image path..."
+                        : "Paste https:// URL or vault path..."
+                    }
                     aria-label="Cover image URL"
                     className="min-w-0 flex-1 rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
                   />

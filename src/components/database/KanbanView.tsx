@@ -42,6 +42,7 @@ export interface KanbanViewProps {
   allRows: DatabaseRow[];
   schema: DatabaseViewSchema;
   sourceFolder: string;
+  readOnly?: boolean;
   onSchemaChange: (next: DatabaseViewSchema) => void;
   onPatchNote: (relPath: string, updates: Record<string, unknown>) => Promise<void>;
   onCreateNote: (
@@ -77,28 +78,38 @@ function CardContent({
   row,
   visibleMetaCols,
   allRows,
+  readOnly = false,
   onOpenNote,
 }: {
   row: DatabaseRow;
   visibleMetaCols: DatabaseColumnSchema[];
   allRows: DatabaseRow[];
+  readOnly?: boolean;
   onOpenNote: (relPath: string) => void;
 }) {
   return (
     <div className="space-y-2">
       <div className="flex items-start gap-1.5">
-        <GripVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]/45 transition-colors group-hover:text-[var(--mn-muted)]" />
-        <button
-          type="button"
-          onClick={() => onOpenNote(row.rel_path)}
-          className="flex min-w-0 flex-1 text-left text-[12.5px] font-medium leading-snug text-[var(--mn-text)] transition-colors hover:text-[var(--mn-accent)]"
-        >
-          <span className="line-clamp-2">{row.title}</span>
-        </button>
+        {!readOnly && (
+          <GripVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]/45 transition-colors group-hover:text-[var(--mn-muted)]" />
+        )}
+        {readOnly ? (
+          <span className="flex min-w-0 flex-1 text-left text-[12.5px] font-medium leading-snug text-[var(--mn-text)]">
+            <span className="line-clamp-2">{row.title}</span>
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onOpenNote(row.rel_path)}
+            className="flex min-w-0 flex-1 text-left text-[12.5px] font-medium leading-snug text-[var(--mn-text)] transition-colors hover:text-[var(--mn-accent)]"
+          >
+            <span className="line-clamp-2">{row.title}</span>
+          </button>
+        )}
       </div>
 
       {visibleMetaCols.length > 0 && (
-        <div className="flex flex-wrap gap-1 pl-5">
+        <div className={`flex flex-wrap gap-1 ${readOnly ? "" : "pl-5"}`}>
           {visibleMetaCols.map((col) => {
             const raw = extractRowFieldValue(row, col.key);
             if (raw === undefined || raw === null || raw === "") {
@@ -175,6 +186,7 @@ function SortableKanbanCard({
   lanes,
   visibleMetaCols,
   allRows,
+  readOnly = false,
   onOpenNote,
   onMoveToLane,
 }: {
@@ -183,6 +195,7 @@ function SortableKanbanCard({
   lanes: LaneDescriptor[];
   visibleMetaCols: DatabaseColumnSchema[];
   allRows: DatabaseRow[];
+  readOnly?: boolean;
   onOpenNote: (relPath: string) => void;
   onMoveToLane: (relPath: string, targetLaneKey: string) => void;
 }) {
@@ -195,6 +208,7 @@ function SortableKanbanCard({
     isDragging,
   } = useSortable({
     id: row.rel_path,
+    disabled: readOnly,
     data: { type: "card", laneKey, row },
   });
 
@@ -211,35 +225,42 @@ function SortableKanbanCard({
       ref={setNodeRef}
       style={style}
       data-card-rel={row.rel_path}
-      {...attributes}
-      {...listeners}
-      className="group cursor-grab rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-surface)] p-2.5 shadow-[var(--mn-shadow-sm)] transition-colors hover:border-[var(--mn-border-strong)] active:cursor-grabbing"
+      {...(readOnly ? {} : attributes)}
+      {...(readOnly ? {} : listeners)}
+      className={`group rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-surface)] p-2.5 shadow-[var(--mn-shadow-sm)] transition-colors ${
+        readOnly
+          ? ""
+          : "cursor-grab hover:border-[var(--mn-border-strong)] active:cursor-grabbing"
+      }`}
     >
       <CardContent
         row={row}
         visibleMetaCols={visibleMetaCols}
         allRows={allRows}
+        readOnly={readOnly}
         onOpenNote={onOpenNote}
       />
-      <div className="mt-1.5 flex justify-end pl-5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
-        <select
-          aria-label={`Move ${row.title} to lane`}
-          value={laneKey}
-          onPointerDown={(e) => e.stopPropagation()}
-          onChange={(e) => {
-            if (e.target.value !== laneKey) {
-              onMoveToLane(row.rel_path, e.target.value);
-            }
-          }}
-          className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
-        >
-          {lanes.map((lane) => (
-            <option key={lane.key} value={lane.key}>
-              Move: {lane.label}
-            </option>
-          ))}
-        </select>
-      </div>
+      {!readOnly && (
+        <div className="mt-1.5 flex justify-end pl-5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+          <select
+            aria-label={`Move ${row.title} to lane`}
+            value={laneKey}
+            onPointerDown={(e) => e.stopPropagation()}
+            onChange={(e) => {
+              if (e.target.value !== laneKey) {
+                onMoveToLane(row.rel_path, e.target.value);
+              }
+            }}
+            className="rounded-md border border-[var(--mn-border)] bg-[var(--mn-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--mn-muted)] focus:border-[var(--mn-accent)] focus:outline-none"
+          >
+            {lanes.map((lane) => (
+              <option key={lane.key} value={lane.key}>
+                Move: {lane.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
     </div>
   );
 }
@@ -250,6 +271,7 @@ function KanbanLaneColumn({
   allLanes,
   visibleMetaCols,
   allRows,
+  readOnly = false,
   onOpenNote,
   onMoveToLane,
   onChangeLaneColor,
@@ -261,6 +283,7 @@ function KanbanLaneColumn({
   allLanes: LaneDescriptor[];
   visibleMetaCols: DatabaseColumnSchema[];
   allRows: DatabaseRow[];
+  readOnly?: boolean;
   onOpenNote: (relPath: string) => void;
   onMoveToLane: (relPath: string, targetLaneKey: string) => void;
   onChangeLaneColor: (laneKey: string, color: OptionColor) => void;
@@ -269,6 +292,7 @@ function KanbanLaneColumn({
 }) {
   const { setNodeRef, isOver } = useDroppable({
     id: toLaneDroppableId(lane.key),
+    disabled: readOnly,
     data: { type: "lane", laneKey: lane.key },
   });
 
@@ -308,7 +332,7 @@ function KanbanLaneColumn({
           </span>
         </div>
 
-        {!lane.isUncategorized && (
+        {!readOnly && !lane.isUncategorized && (
           <div className="flex items-center gap-0.5">
             <button
               type="button"
@@ -333,7 +357,7 @@ function KanbanLaneColumn({
           </div>
         )}
 
-        {colorMenuOpen && (
+        {!readOnly && colorMenuOpen && (
           <div className="absolute top-full right-0 z-20 mt-1 flex items-center gap-1.5 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-2 shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
             {OPTION_COLORS.map((cName) => (
               <button
@@ -369,6 +393,7 @@ function KanbanLaneColumn({
               lanes={allLanes}
               visibleMetaCols={visibleMetaCols}
               allRows={allRows}
+              readOnly={readOnly}
               onOpenNote={onOpenNote}
               onMoveToLane={onMoveToLane}
             />
@@ -377,60 +402,62 @@ function KanbanLaneColumn({
 
         {laneRows.length === 0 && (
           <div className="rounded-[10px] border border-dashed border-[var(--mn-border-strong)] px-3 py-5 text-center text-[11px] text-[var(--mn-muted)]">
-            Drop card here
+            {readOnly ? "No cards" : "Drop card here"}
           </div>
         )}
       </div>
 
       {/* + New Card in Lane */}
-      <div className="mt-2 pt-1">
-        {creatingCard ? (
-          <form
-            onSubmit={(e) => void handleSubmitNewCard(e)}
-            className="space-y-2 rounded-[10px] border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] p-2.5 shadow-[var(--mn-shadow-sm)]"
-          >
-            <input
-              type="text"
-              aria-label={`New card title in ${lane.label}`}
-              placeholder="Card title..."
-              value={newCardTitle}
-              onChange={(e) => setNewCardTitle(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  setCreatingCard(false);
-                }
-              }}
-              className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
-              autoFocus
-            />
-            <div className="flex items-center gap-1.5">
-              <button
-                type="submit"
-                className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
-              >
-                Create
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreatingCard(false)}
-                className="rounded-lg px-2 py-1 text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        ) : (
-          <button
-            type="button"
-            aria-label={`New card in ${lane.label}`}
-            onClick={() => setCreatingCard(true)}
-            className="flex w-full items-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-          >
-            <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
-            <span>New Card</span>
-          </button>
-        )}
-      </div>
+      {!readOnly && (
+        <div className="mt-2 pt-1">
+          {creatingCard ? (
+            <form
+              onSubmit={(e) => void handleSubmitNewCard(e)}
+              className="space-y-2 rounded-[10px] border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] p-2.5 shadow-[var(--mn-shadow-sm)]"
+            >
+              <input
+                type="text"
+                aria-label={`New card title in ${lane.label}`}
+                placeholder="Card title..."
+                value={newCardTitle}
+                onChange={(e) => setNewCardTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setCreatingCard(false);
+                  }
+                }}
+                className="w-full rounded-lg border border-[var(--mn-border)] bg-[var(--mn-bg)] px-2.5 py-1 text-xs text-[var(--mn-text)] focus:border-[var(--mn-accent)] focus:outline-none"
+                autoFocus
+              />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="submit"
+                  className="rounded-lg bg-[var(--mn-accent)] px-2.5 py-1 text-[11px] font-medium text-[var(--mn-accent-fg)] transition-opacity hover:opacity-90"
+                >
+                  Create
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreatingCard(false)}
+                  className="rounded-lg px-2 py-1 text-[11px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          ) : (
+            <button
+              type="button"
+              aria-label={`New card in ${lane.label}`}
+              onClick={() => setCreatingCard(true)}
+              className="flex w-full items-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-medium text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span>New Card</span>
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -440,6 +467,7 @@ export function KanbanView({
   allRows,
   schema,
   sourceFolder,
+  readOnly = false,
   onSchemaChange,
   onPatchNote,
   onCreateNote,
@@ -540,6 +568,9 @@ export function KanbanView({
   }, [discoveredOptions, groupByKey, groupCol.label, rows]);
 
   const updateGroupColumnOptions = (nextOptions: SelectOption[]) => {
+    if (readOnly) {
+      return;
+    }
     const exists = schema.columns.some((c) => c.key === groupByKey);
     const nextColumns = exists
       ? schema.columns.map((c) =>
@@ -556,6 +587,9 @@ export function KanbanView({
 
   const handleAddLaneSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) {
+      return;
+    }
     const clean = newLaneName.trim();
     if (!clean) {
       return;
@@ -590,11 +624,17 @@ export function KanbanView({
   };
 
   const handleMoveToLane = (relPath: string, targetLaneKey: string) => {
+    if (readOnly) {
+      return;
+    }
     const nextVal = coerceLaneValueForColumn(targetLaneKey, groupCol.type);
     void onPatchNote(relPath, { [groupByKey]: nextVal });
   };
 
   const handleCreateCardInLane = async (laneKey: string, title: string) => {
+    if (readOnly) {
+      return;
+    }
     const prefillVal = coerceLaneValueForColumn(laneKey, groupCol.type);
     const prefill =
       prefillVal === null ? undefined : { [groupByKey]: prefillVal };
@@ -602,11 +642,17 @@ export function KanbanView({
   };
 
   const handleDragStart = (event: DragStartEvent) => {
+    if (readOnly) {
+      return;
+    }
     setActiveCardRel(String(event.active.id));
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
     setActiveCardRel(null);
+    if (readOnly) {
+      return;
+    }
     const { active, over } = event;
     if (!over) {
       return;
@@ -660,6 +706,7 @@ export function KanbanView({
               allLanes={lanes}
               visibleMetaCols={visibleMetaCols}
               allRows={allRows}
+              readOnly={readOnly}
               onOpenNote={onOpenNote}
               onMoveToLane={handleMoveToLane}
               onChangeLaneColor={handleChangeLaneColor}
@@ -669,7 +716,8 @@ export function KanbanView({
           ))}
 
           {/* + Add Empty Kanban Lane */}
-          <div className="w-64 shrink-0">
+          {!readOnly && (
+            <div className="w-64 shrink-0">
             {addingLane ? (
               <form
                 onSubmit={handleAddLaneSubmit}
@@ -732,7 +780,8 @@ export function KanbanView({
                 <span>Add Lane</span>
               </button>
             )}
-          </div>
+            </div>
+          )}
         </div>
 
         <DragOverlay>

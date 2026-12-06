@@ -6,6 +6,8 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { EditorContent, useEditor } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
 import { useState } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../../../lib/tauri";
@@ -17,11 +19,13 @@ import {
   useEditorStore,
 } from "../../../stores/editorStore";
 import { type OpenNoteTab, useVaultStore } from "../../../stores/vaultStore";
+import { EmbeddedDatabaseView } from "../../database/DatabaseView";
 import { PageHeader } from "../../workspace/PageHeader";
 import { PropertiesBar } from "../../workspace/PropertiesBar";
 import { TabBar } from "../../workspace/TabBar";
 import { MarkdownSourceEditor } from "../MarkdownSourceEditor";
 import { NotionEditor } from "../NotionEditor";
+import { BookmarkNode } from "../extensions/BookmarkNode";
 import type { TocHeading } from "../types";
 
 beforeAll(() => {
@@ -200,9 +204,16 @@ describe("Task 5: Visual/Split/Source editor modes, MarkdownSourceEditor & passi
       name: /Markdown source editor/i,
     }) as HTMLTextAreaElement;
     expect(textarea.getAttribute("spellcheck")).toBe("false");
+    expect(textarea.getAttribute("wrap")).toBe("off");
+    expect(textarea.className).toContain("leading-[22px]");
+    expect(textarea.className).toContain("py-4");
+    expect(textarea.className).toContain("whitespace-pre");
+    expect(textarea.className).toContain("overflow-auto");
     expect(textarea.value).toContain("\uFEFF");
 
     const gutter = screen.getByTestId("markdown-source-gutter");
+    expect(gutter.className).toContain("leading-[22px]");
+    expect(gutter.className).toContain("py-4");
     expect(gutter.textContent).toContain("1");
     expect(gutter.textContent).toContain("6");
 
@@ -803,5 +814,266 @@ describe("Task 5: Visual/Split/Source editor modes, MarkdownSourceEditor & passi
     expect(
       screen.getByRole("button", { name: "外置文档.md" }).getAttribute("title"),
     ).toBe("C:\\Notes\\外置文档.md");
+  });
+
+  it("test_embedded_database_view_in_preview_mode_is_strictly_read_only", async () => {
+    const sampleRows = [
+      {
+        rel_path: "tasks/alpha.md",
+        title: "Alpha Task",
+        icon: null,
+        folder_rel: "tasks",
+        mtime_ms: 1700000000000,
+        tags: ["frontend"],
+        frontmatter: {
+          title: "Alpha Task",
+          status: "Todo",
+          tags: ["frontend"],
+          done: false,
+        },
+      },
+      {
+        rel_path: "tasks/beta.md",
+        title: "Beta Task",
+        icon: null,
+        folder_rel: "tasks",
+        mtime_ms: 1700000000001,
+        tags: ["backend"],
+        frontmatter: {
+          title: "Beta Task",
+          status: "In Progress",
+          tags: ["backend"],
+          done: true,
+        },
+      },
+    ];
+
+    vi.spyOn(tauriApi, "queryDatabaseNotes").mockResolvedValue(sampleRows);
+    const patchSpy = vi
+      .spyOn(tauriApi, "patchNoteFrontmatter")
+      .mockResolvedValue({ rel_path: "tasks/alpha.md", hash: "h", mtime_ms: 1 });
+    const createSpy = vi
+      .spyOn(tauriApi, "createNoteFile")
+      .mockResolvedValue({
+        rel_path: "tasks/new.md",
+        content: "",
+        hash: "h",
+        mtime_ms: 1,
+      });
+
+    const onChangeYamlSpy = vi.fn();
+    const onContentChangeSpy = vi.fn();
+    const onOpenNoteSpy = vi.fn();
+
+    const tableMd = [
+      "```database",
+      'source: "tasks"',
+      "view: table",
+      "columns:",
+      "  - title",
+      "  - status",
+      "  - tags",
+      "  - done",
+      "```",
+      "",
+    ].join("\n");
+
+    const { rerender } = render(
+      <NotionEditor
+        tabId="tab-db-prev"
+        notePath="notes/embed.md"
+        initialRaw={tableMd}
+        previewMode
+        onContentChange={onContentChangeSpy}
+        renderDatabaseBlock={(yaml, onChangeYaml, opts) => (
+          <EmbeddedDatabaseView
+            configYaml={yaml}
+            onChangeYaml={(next) => {
+              onChangeYamlSpy(next);
+              onChangeYaml(next);
+            }}
+            onOpenNote={onOpenNoteSpy}
+            readOnly={opts?.readOnly}
+          />
+        )}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Alpha Task")).toBeTruthy();
+      expect(screen.getByText("Beta Task")).toBeTruthy();
+    });
+
+    // Write controls hidden/disabled in Table preview mode
+    expect(screen.queryByRole("button", { name: "New row" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add column" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add filter" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Edit title for Alpha Task" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Status for Alpha Task" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Remove frontend from Alpha Task" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("combobox", { name: "Database source folder" }),
+    ).toBeNull();
+
+    const kanbanBtn = screen.getByRole("button", {
+      name: "Kanban",
+    }) as HTMLButtonElement;
+    expect(kanbanBtn.disabled).toBe(true);
+    fireEvent.click(kanbanBtn);
+
+    const doneCheckbox = screen.getByRole("checkbox", {
+      name: "Done for Alpha Task",
+    }) as HTMLInputElement;
+    expect(doneCheckbox.disabled).toBe(true);
+    fireEvent.click(doneCheckbox);
+
+    // Kanban preview mode hides New Card, Add Lane, Move select, Lane color, Remove lane
+    const kanbanYaml = [
+      'source: "tasks"',
+      "view: kanban",
+      "groupBy: status",
+      "columns:",
+      "  - title",
+      "  - status",
+    ].join("\n");
+
+    rerender(
+      <EmbeddedDatabaseView
+        configYaml={kanbanYaml}
+        onChangeYaml={onChangeYamlSpy}
+        onOpenNote={onOpenNoteSpy}
+        readOnly
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Alpha Task")).toBeTruthy();
+    });
+    expect(screen.queryByRole("button", { name: /New card/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add lane" })).toBeNull();
+    expect(
+      screen.queryByRole("combobox", { name: "Move Alpha Task to lane" }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: /Lane color/i })).toBeNull();
+
+    // Invalid YAML parse error textarea is readOnly when readOnly={true}
+    rerender(
+      <EmbeddedDatabaseView
+        configYaml="invalid: ["
+        onChangeYaml={onChangeYamlSpy}
+        onOpenNote={onOpenNoteSpy}
+        readOnly
+      />,
+    );
+    const errorTextarea = screen.getByLabelText(
+      "Database config YAML",
+    ) as HTMLTextAreaElement;
+    expect(errorTextarea.readOnly).toBe(true);
+    fireEvent.change(errorTextarea, { target: { value: "view: table" } });
+
+    expect(onChangeYamlSpy).not.toHaveBeenCalled();
+    expect(onContentChangeSpy).not.toHaveBeenCalled();
+    expect(patchSpy).not.toHaveBeenCalled();
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(onOpenNoteSpy).not.toHaveBeenCalled();
+  });
+
+  it("test_callout_toggle_and_bookmark_controls_are_read_only_in_preview_mode", async () => {
+    const fetchMetaSpy = vi.spyOn(tauriApi, "fetchBookmarkMetadata");
+    const onContentChange = vi.fn();
+
+    const md = [
+      "> [!note] Callout Heading",
+      "> Callout body text",
+      "",
+      "<details>",
+      "<summary>FAQ Summary</summary>",
+      "",
+      "Toggle answer",
+      "",
+      "</details>",
+      "",
+      "```bookmark",
+      "url: https://example.com/docs",
+      "title: Example Docs",
+      "```",
+      "",
+    ].join("\n");
+
+    render(
+      <NotionEditor
+        tabId="tab-widgets-prev"
+        notePath="notes/widgets.md"
+        initialRaw={md}
+        previewMode
+        onContentChange={onContentChange}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Callout body text")).toBeTruthy();
+      expect(screen.getByText("Toggle answer")).toBeTruthy();
+      expect(screen.getByText("Example Docs")).toBeTruthy();
+    });
+
+    const calloutSelect = screen.getByLabelText(
+      "Callout type",
+    ) as HTMLSelectElement;
+    const calloutTitleInput = screen.getByLabelText(
+      "Callout title",
+    ) as HTMLInputElement;
+    const toggleSummaryInput = screen.getByLabelText(
+      "Toggle summary",
+    ) as HTMLInputElement;
+
+    expect(calloutSelect.disabled).toBe(true);
+    expect(calloutTitleInput.readOnly).toBe(true);
+    expect(toggleSummaryInput.readOnly).toBe(true);
+    expect(
+      screen.queryByRole("button", { name: "Refresh bookmark metadata" }),
+    ).toBeNull();
+
+    // Empty-URL BookmarkNode form is also strictly read-only when !editor.isEditable
+    function ReadOnlyBookmarkHarness() {
+      const editor = useEditor({
+        editable: false,
+        immediatelyRender: true,
+        extensions: [
+          StarterKit,
+          BookmarkNode.configure({ getNotePath: () => "notes/widgets.md" }),
+        ],
+        content: {
+          type: "doc",
+          content: [{ type: "bookmark", attrs: { url: "" } }],
+        },
+      });
+      return <EditorContent editor={editor} />;
+    }
+
+    render(<ReadOnlyBookmarkHarness />);
+
+    const bookmarkUrlInput = screen.getByLabelText(
+      "Bookmark URL",
+    ) as HTMLInputElement;
+    const createBookmarkBtn = screen.getByRole("button", {
+      name: "Create Bookmark",
+    }) as HTMLButtonElement;
+
+    expect(bookmarkUrlInput.readOnly).toBe(true);
+    expect(bookmarkUrlInput.disabled).toBe(true);
+    expect(createBookmarkBtn.disabled).toBe(true);
+
+    fireEvent.change(bookmarkUrlInput, {
+      target: { value: "https://example.com" },
+    });
+    fireEvent.submit(bookmarkUrlInput.closest("form")!);
+    expect(fetchMetaSpy).not.toHaveBeenCalled();
+    expect(onContentChange).not.toHaveBeenCalled();
   });
 });

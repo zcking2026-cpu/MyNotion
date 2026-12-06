@@ -15,7 +15,11 @@ const DEFAULT_DATABASE_YAML = [
 
 export interface DatabaseEmbedOptions {
   getRenderDatabaseBlock: () =>
-    | ((configYaml: string, onChangeYaml: (y: string) => void) => ReactNode)
+    | ((
+        configYaml: string,
+        onChangeYaml: (y: string) => void,
+        options?: { readOnly?: boolean },
+      ) => ReactNode)
     | undefined;
 }
 
@@ -50,7 +54,9 @@ function DatabaseEmbedNodeView({
         className="mynotion-database-embed my-3 overflow-hidden rounded-[10px] border border-[var(--mn-border)] bg-[var(--mn-surface)]"
         data-type="database-embed"
       >
-        <div contentEditable={false}>{renderer(configYaml, handleChangeYaml)}</div>
+        <div contentEditable={false}>
+          {renderer(configYaml, handleChangeYaml, { readOnly: !editor.isEditable })}
+        </div>
       </NodeViewWrapper>
     );
   }

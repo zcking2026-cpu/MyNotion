@@ -201,7 +201,11 @@ export interface CreateNotionExtensionsOptions {
   onWikilinkSuggestionChange?: (state: WikilinkSuggestionState | null) => void;
   onWikilinkSuggestionKeyDown?: (event: KeyboardEvent) => boolean;
   getRenderDatabaseBlock: () =>
-    | ((configYaml: string, onChangeYaml: (y: string) => void) => ReactNode)
+    | ((
+        configYaml: string,
+        onChangeYaml: (y: string) => void,
+        options?: { readOnly?: boolean },
+      ) => ReactNode)
     | undefined;
   onFoldChange?: (collapsedIds: string[]) => void;
   onHeadingsChange?: (headings: TocHeading[]) => void;

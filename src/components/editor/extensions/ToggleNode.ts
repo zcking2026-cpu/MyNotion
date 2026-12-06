@@ -131,6 +131,7 @@ export const ToggleNode = Node.create({
       };
 
       const syncSummary = (node: typeof initialNode): void => {
+        summaryInput.readOnly = !editor.isEditable;
         const summary =
           typeof node.attrs.summary === "string" ? node.attrs.summary : "";
         if (document.activeElement !== summaryInput && summaryInput.value !== summary) {
