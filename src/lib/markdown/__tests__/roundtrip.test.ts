@@ -531,8 +531,42 @@ describe("Bidirectional Markdown <-> Tiptap JSON engine", () => {
     expect(parsedLink.doc.content?.[0]?.content?.[0]).toEqual({
       type: "text",
       text: "Link",
-      marks: [{ type: "link", attrs: { href: "https://example.com/a" } }],
+      marks: [
+        {
+          type: "link",
+          attrs: {
+            href: "https://example.com/a",
+            title: 'Title with "quotes" and trailing \\',
+          },
+        },
+      ],
     });
+    expect(serializeTiptapToMarkdown(parsedLink.doc, "").trim()).toBe(linkMd);
+  });
+
+  it("roundtrips link titles including single quotes, escaped quotes/backslashes, and adjacent same-href links with distinct titles", () => {
+    const raw = [
+      'Read [Docs](https://example.com "Guide") and [Single](https://example.com \'Alt Title\').',
+      "",
+      '[First](https://example.com "One")[Second](https://example.com "Two")',
+      "",
+      '[SpaceDest](<https://example.com/my docs> "Quoted \\"title\\" \\\\")',
+      "",
+    ].join("\n");
+
+    const parsed = parseMarkdownToTiptap(raw);
+    const serialized = serializeTiptapToMarkdown(parsed.doc, raw);
+    expect(serialized).toContain('[Docs](https://example.com "Guide")');
+    expect(serialized).toContain('[Single](https://example.com "Alt Title")');
+    expect(serialized).toContain(
+      '[First](https://example.com "One")[Second](https://example.com "Two")',
+    );
+    expect(serialized).toContain(
+      '[SpaceDest](<https://example.com/my docs> "Quoted \\"title\\" \\\\")',
+    );
+
+    const reparsed = parseMarkdownToTiptap(serialized);
+    expect(reparsed.doc).toEqual(parsed.doc);
   });
 
   it("test_video_tag_roundtrip_preserves_src_width_and_title", () => {

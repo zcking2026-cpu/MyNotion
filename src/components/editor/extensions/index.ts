@@ -7,7 +7,7 @@ import TaskList from "@tiptap/extension-task-list";
 import { TextStyle } from "@tiptap/extension-text-style";
 import Typography from "@tiptap/extension-typography";
 import StarterKit from "@tiptap/starter-kit";
-import { Extension, mergeAttributes, type AnyExtension, type Editor } from "@tiptap/core";
+import { Extension, Mark, mergeAttributes, type AnyExtension, type Editor } from "@tiptap/core";
 import { NodeSelection, TextSelection } from "@tiptap/pm/state";
 import type { ReactNode } from "react";
 import type { TableTextAlign } from "../../../lib/markdown/types";
@@ -181,6 +181,32 @@ function swapTopLevelBlock(editor: Editor, direction: -1 | 1): boolean {
   return true;
 }
 
+const StarterKitEnhanced = StarterKit.extend({
+  addExtensions() {
+    const parentExtensions = (this.parent?.() ?? []) as AnyExtension[];
+    return parentExtensions.map((ext) => {
+      if (ext.name !== "link") {
+        return ext;
+      }
+      return (ext as Mark).extend({
+        addAttributes() {
+          return {
+            ...this.parent?.(),
+            title: {
+              default: null,
+              parseHTML: (element: HTMLElement) => element.getAttribute("title"),
+              renderHTML: (attributes: Record<string, unknown>) =>
+                typeof attributes.title === "string" && attributes.title.length > 0
+                  ? { title: attributes.title }
+                  : {},
+            },
+          };
+        },
+      });
+    });
+  },
+});
+
 const BlockMoveShortcuts = Extension.create({
   name: "blockMoveShortcuts",
 
@@ -217,7 +243,7 @@ export function createNotionExtensions(
   opts: CreateNotionExtensionsOptions,
 ): AnyExtension[] {
   const extensions: AnyExtension[] = [
-    StarterKit.configure({
+    StarterKitEnhanced.configure({
       heading: { levels: [1, 2, 3, 4, 5, 6] },
       codeBlock: false,
       trailingNode: false,

@@ -10,11 +10,151 @@ export interface MarkdownSourceEditorProps {
   ariaLabel?: string;
 }
 
-function preserveLineEndings(next: string, current: string): string {
-  if (current.includes("\r\n") && !/(?:^|[^\r])\n/.test(current)) {
-    return next.replace(/\r?\n/g, "\r\n");
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n|\r/g, "\n");
+}
+
+function buildNormToRawOffsets(raw: string): number[] {
+  const offsets: number[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    offsets.push(i);
+    if (raw.charCodeAt(i) === 13 && raw.charCodeAt(i + 1) === 10) {
+      i += 1;
+    }
   }
-  return next;
+  offsets.push(raw.length);
+  return offsets;
+}
+
+interface RawLineSegment {
+  text: string;
+  eol: string;
+  normStart: number;
+  normEnd: number;
+}
+
+function splitPreservingEndings(raw: string): RawLineSegment[] {
+  const segments: RawLineSegment[] = [];
+  let rawStart = 0;
+  let normPos = 0;
+  let i = 0;
+
+  while (i < raw.length) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 13 || ch === 10) {
+      const eolLen = ch === 13 && raw.charCodeAt(i + 1) === 10 ? 2 : 1;
+      const text = raw.slice(rawStart, i);
+      const eol = raw.slice(i, i + eolLen);
+      segments.push({
+        text,
+        eol,
+        normStart: normPos,
+        normEnd: normPos + text.length,
+      });
+      normPos += text.length + 1;
+      i += eolLen;
+      rawStart = i;
+    } else {
+      i += 1;
+    }
+  }
+
+  const tail = raw.slice(rawStart);
+  segments.push({
+    text: tail,
+    eol: "",
+    normStart: normPos,
+    normEnd: normPos + tail.length,
+  });
+
+  return segments;
+}
+
+function detectDominantLineEnding(raw: string): "\r\n" | "\n" {
+  let crlfCount = 0;
+  let lfCount = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 13 && raw.charCodeAt(i + 1) === 10) {
+      crlfCount += 1;
+      i += 1;
+    } else if (ch === 10) {
+      lfCount += 1;
+    }
+  }
+  return crlfCount > lfCount ? "\r\n" : "\n";
+}
+
+function findLastLineEnding(text: string): string | null {
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10) {
+      return i > 0 && text.charCodeAt(i - 1) === 13 ? "\r\n" : "\n";
+    }
+    if (ch === 13) {
+      return "\r";
+    }
+  }
+  return null;
+}
+
+function findFirstLineEnding(text: string): string | null {
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      return text.charCodeAt(i + 1) === 10 ? "\r\n" : "\r";
+    }
+    if (ch === 10) {
+      return "\n";
+    }
+  }
+  return null;
+}
+
+function preserveLineEndings(next: string, prevRaw: string): string {
+  const nextNorm = normalizeLineEndings(next);
+  if (!prevRaw.includes("\r")) {
+    return nextNorm;
+  }
+  const prevNorm = normalizeLineEndings(prevRaw);
+  if (nextNorm === prevNorm) {
+    return prevRaw;
+  }
+
+  let prefixLen = 0;
+  const minLen = Math.min(prevNorm.length, nextNorm.length);
+  while (
+    prefixLen < minLen &&
+    prevNorm.charCodeAt(prefixLen) === nextNorm.charCodeAt(prefixLen)
+  ) {
+    prefixLen += 1;
+  }
+
+  let suffixLen = 0;
+  const maxSuffix = minLen - prefixLen;
+  while (
+    suffixLen < maxSuffix &&
+    prevNorm.charCodeAt(prevNorm.length - 1 - suffixLen) ===
+      nextNorm.charCodeAt(nextNorm.length - 1 - suffixLen)
+  ) {
+    suffixLen += 1;
+  }
+
+  const normToRaw = buildNormToRawOffsets(prevRaw);
+  const rawPrefix = prevRaw.slice(0, normToRaw[prefixLen]);
+  const rawSuffix = prevRaw.slice(normToRaw[prevNorm.length - suffixLen]);
+  const insertedNorm = nextNorm.slice(prefixLen, nextNorm.length - suffixLen);
+
+  if (!insertedNorm.includes("\n")) {
+    return `${rawPrefix}${insertedNorm}${rawSuffix}`;
+  }
+
+  const insertedEol =
+    findLastLineEnding(rawPrefix) ??
+    findFirstLineEnding(rawSuffix) ??
+    detectDominantLineEnding(prevRaw);
+  const insertedRaw = insertedNorm.replace(/\n/g, insertedEol);
+  return `${rawPrefix}${insertedRaw}${rawSuffix}`;
 }
 
 /**
@@ -34,12 +174,14 @@ export function MarkdownSourceEditor({
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
 
+  const normalizedValue = useMemo(() => normalizeLineEndings(value), [value]);
+
   const lineCount = useMemo(() => {
-    if (!value) {
+    if (!normalizedValue) {
       return 1;
     }
-    return Math.max(1, value.split(/\r\n|\r|\n/).length);
-  }, [value]);
+    return Math.max(1, normalizedValue.split("\n").length);
+  }, [normalizedValue]);
 
   const lineNumbers = useMemo(
     () => Array.from({ length: lineCount }, (_, idx) => idx + 1),
@@ -60,13 +202,13 @@ export function MarkdownSourceEditor({
     }
   }, [value]);
 
-  const emitChangeWithSelection = (
-    rawNext: string,
+  const emitRawChangeWithSelection = (
+    nextRaw: string,
     nextStart: number,
     nextEnd: number,
   ) => {
     pendingSelectionRef.current = { start: nextStart, end: nextEnd };
-    onChange(preserveLineEndings(rawNext, value));
+    onChange(nextRaw);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -80,104 +222,122 @@ export function MarkdownSourceEditor({
     }
 
     const el = e.currentTarget;
-    const raw = el.value;
-    const start = el.selectionStart ?? 0;
-    const end = el.selectionEnd ?? 0;
+    const elNorm = normalizeLineEndings(el.value);
+    const baseRaw =
+      elNorm === normalizedValue ? value : preserveLineEndings(el.value, value);
+    const baseNorm = normalizeLineEndings(baseRaw);
+    const start = Math.min(Math.max(0, el.selectionStart ?? 0), baseNorm.length);
+    const end = Math.min(Math.max(start, el.selectionEnd ?? 0), baseNorm.length);
 
     if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
 
       if (start === end && !e.shiftKey) {
-        const next = `${raw.slice(0, start)}  ${raw.slice(end)}`;
-        emitChangeWithSelection(next, start + 2, start + 2);
+        const offsets = buildNormToRawOffsets(baseRaw);
+        const rawPos = offsets[start];
+        const nextRaw = `${baseRaw.slice(0, rawPos)}  ${baseRaw.slice(rawPos)}`;
+        emitRawChangeWithSelection(nextRaw, start + 2, start + 2);
         return;
       }
 
       const lineStart =
-        start === 0 ? 0 : raw.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
-      const effectiveEnd = end > start && raw[end - 1] === "\n" ? end - 1 : end;
-      const rawLineEnd = raw.indexOf("\n", effectiveEnd);
-      const blockEnd = rawLineEnd === -1 ? raw.length : rawLineEnd;
-      const block = raw.slice(lineStart, blockEnd);
-      const lines = block.split("\n");
+        start === 0 ? 0 : baseNorm.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+      const effectiveEnd =
+        end > start && baseNorm[end - 1] === "\n" ? end - 1 : end;
+      const segments = splitPreservingEndings(baseRaw);
+      const firstLineIdx = segments.findIndex(
+        (seg) => start >= seg.normStart && start <= seg.normEnd,
+      );
+      const lastLineIdx = segments.findIndex(
+        (seg) => effectiveEnd >= seg.normStart && effectiveEnd <= seg.normEnd,
+      );
+      if (firstLineIdx === -1 || lastLineIdx === -1) {
+        return;
+      }
 
       if (!e.shiftKey) {
-        const indented = lines.map((line) => `  ${line}`).join("\n");
-        const next = `${raw.slice(0, lineStart)}${indented}${raw.slice(blockEnd)}`;
+        for (let idx = firstLineIdx; idx <= lastLineIdx; idx += 1) {
+          segments[idx].text = `  ${segments[idx].text}`;
+        }
+        const affectedCount = lastLineIdx - firstLineIdx + 1;
+        const nextRaw = segments.map((seg) => `${seg.text}${seg.eol}`).join("");
         const nextStart = start === lineStart ? lineStart : start + 2;
-        const nextEnd = end + 2 * lines.length;
-        emitChangeWithSelection(next, nextStart, nextEnd);
+        const nextEnd = end + 2 * affectedCount;
+        emitRawChangeWithSelection(nextRaw, nextStart, nextEnd);
         return;
       }
 
       let firstRemoved = 0;
       let totalRemoved = 0;
-      const unindented = lines
-        .map((line, idx) => {
-          let removed = 0;
-          let updated = line;
-          if (line.startsWith("\t")) {
-            removed = 1;
-            updated = line.slice(1);
-          } else if (line.startsWith("  ")) {
-            removed = 2;
-            updated = line.slice(2);
-          } else if (line.startsWith(" ")) {
-            removed = 1;
-            updated = line.slice(1);
-          }
-          if (idx === 0) {
-            firstRemoved = removed;
-          }
-          totalRemoved += removed;
-          return updated;
-        })
-        .join("\n");
+      for (let idx = firstLineIdx; idx <= lastLineIdx; idx += 1) {
+        const line = segments[idx].text;
+        let removed = 0;
+        let updated = line;
+        if (line.startsWith("\t")) {
+          removed = 1;
+          updated = line.slice(1);
+        } else if (line.startsWith("  ")) {
+          removed = 2;
+          updated = line.slice(2);
+        } else if (line.startsWith(" ")) {
+          removed = 1;
+          updated = line.slice(1);
+        }
+        if (idx === firstLineIdx) {
+          firstRemoved = removed;
+        }
+        totalRemoved += removed;
+        segments[idx].text = updated;
+      }
 
       if (totalRemoved === 0) {
         return;
       }
 
-      const next = `${raw.slice(0, lineStart)}${unindented}${raw.slice(blockEnd)}`;
+      const nextRaw = segments.map((seg) => `${seg.text}${seg.eol}`).join("");
       const nextStart = Math.max(lineStart, start - firstRemoved);
       const nextEnd = Math.max(nextStart, end - totalRemoved);
-      emitChangeWithSelection(next, nextStart, nextEnd);
+      emitRawChangeWithSelection(nextRaw, nextStart, nextEnd);
       return;
     }
 
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const lowerKey = e.key.toLowerCase();
-      const selected = raw.slice(start, end);
+      const offsets = buildNormToRawOffsets(baseRaw);
+      const rawStart = offsets[start];
+      const rawEnd = offsets[end];
+      const rawSelected = baseRaw.slice(rawStart, rawEnd);
+      const selectedNormLen = end - start;
 
       if (lowerKey === "b" && !e.shiftKey) {
         e.preventDefault();
-        const next = `${raw.slice(0, start)}**${selected}**${raw.slice(end)}`;
-        emitChangeWithSelection(next, start + 2, end + 2);
+        const nextRaw = `${baseRaw.slice(0, rawStart)}**${rawSelected}**${baseRaw.slice(rawEnd)}`;
+        emitRawChangeWithSelection(nextRaw, start + 2, end + 2);
         return;
       }
 
       if (lowerKey === "i" && !e.shiftKey) {
         e.preventDefault();
-        const next = `${raw.slice(0, start)}*${selected}*${raw.slice(end)}`;
-        emitChangeWithSelection(next, start + 1, end + 1);
+        const nextRaw = `${baseRaw.slice(0, rawStart)}*${rawSelected}*${baseRaw.slice(rawEnd)}`;
+        emitRawChangeWithSelection(nextRaw, start + 1, end + 1);
         return;
       }
 
       if (lowerKey === "e" && !e.shiftKey) {
         e.preventDefault();
-        const next = `${raw.slice(0, start)}\`${selected}\`${raw.slice(end)}`;
-        emitChangeWithSelection(next, start + 1, end + 1);
+        const nextRaw = `${baseRaw.slice(0, rawStart)}\`${rawSelected}\`${baseRaw.slice(rawEnd)}`;
+        emitRawChangeWithSelection(nextRaw, start + 1, end + 1);
         return;
       }
 
       if (lowerKey === "k" && e.shiftKey) {
         e.preventDefault();
-        const next = `${raw.slice(0, start)}[${selected}](url)${raw.slice(end)}`;
-        if (selected.length > 0) {
-          const urlStart = start + selected.length + 3;
-          emitChangeWithSelection(next, urlStart, urlStart + 3);
+        const nextRaw = `${baseRaw.slice(0, rawStart)}[${rawSelected}](url)${baseRaw.slice(rawEnd)}`;
+        if (selectedNormLen > 0) {
+          const urlStart = start + selectedNormLen + 3;
+          emitRawChangeWithSelection(nextRaw, urlStart, urlStart + 3);
         } else {
-          emitChangeWithSelection(next, start + 1, start + 1);
+          emitRawChangeWithSelection(nextRaw, start + 1, start + 1);
         }
       }
     }
@@ -217,7 +377,7 @@ export function MarkdownSourceEditor({
         wrap="off"
         readOnly={readOnly}
         placeholder={placeholder}
-        value={value}
+        value={normalizedValue}
         onChange={(e) => onChange(preserveLineEndings(e.target.value, value))}
         onKeyDown={handleKeyDown}
         onScroll={handleScroll}

@@ -7,6 +7,70 @@ const CHROME_KEYS = new Set(["title", "icon", "cover", "fullWidth"]);
 
 type NewPropType = "text" | "number" | "checkbox" | "tags";
 
+function toCycleSafeJsonValue(
+  value: unknown,
+  ancestors: Set<object>,
+): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  if (typeof value !== "object") {
+    return value;
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? String(value) : value.toISOString();
+  }
+  if (ancestors.has(value)) {
+    return "[Circular]";
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => toCycleSafeJsonValue(item, ancestors));
+    }
+    if (value instanceof Map) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of value.entries()) {
+        out[String(k)] = toCycleSafeJsonValue(v, ancestors);
+      }
+      return out;
+    }
+    if (value instanceof Set) {
+      return Array.from(value, (item) => toCycleSafeJsonValue(item, ancestors));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = toCycleSafeJsonValue(v, ancestors);
+    }
+    return out;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+export function formatPropertyValue(
+  value: unknown,
+  ancestors: Set<object> = new Set(),
+): string {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (typeof value === "object") {
+    if (ancestors.has(value)) {
+      return "[Circular]";
+    }
+    try {
+      return JSON.stringify(toCycleSafeJsonValue(value, ancestors)) ?? "";
+    } catch {
+      return "[Unserializable]";
+    }
+  }
+  return String(value);
+}
+
 export interface PropertiesBarProps {
   tab: OpenNoteTab;
   previewMode?: boolean;
@@ -100,22 +164,21 @@ export function PropertiesBar({
                     </span>
                   ) : Array.isArray(value) ? (
                     <div className="flex flex-wrap items-center gap-1">
-                      {value.map((item, idx) => (
-                        <span
-                          key={`${String(item)}-${idx}`}
-                          className="inline-flex items-center rounded-md bg-[var(--mn-elevated)] px-2 py-0.5 text-[11px] text-[var(--mn-text-secondary)]"
-                        >
-                          {String(item)}
-                        </span>
-                      ))}
+                      {value.map((item, idx) => {
+                        const display = formatPropertyValue(item, new Set([value]));
+                        return (
+                          <span
+                            key={`${display}-${idx}`}
+                            className="inline-flex items-center rounded-md bg-[var(--mn-elevated)] px-2 py-0.5 text-[11px] text-[var(--mn-text-secondary)]"
+                          >
+                            {display}
+                          </span>
+                        );
+                      })}
                     </div>
                   ) : (
                     <span className="block truncate px-1 py-0.5 text-[12px] text-[var(--mn-text)]">
-                      {value === null || value === undefined
-                        ? ""
-                        : typeof value === "object"
-                          ? JSON.stringify(value)
-                          : String(value)}
+                      {formatPropertyValue(value)}
                     </span>
                   )}
                 </div>
@@ -226,25 +289,28 @@ export function PropertiesBar({
                       />
                     ) : Array.isArray(value) ? (
                       <div className="flex flex-wrap items-center gap-1">
-                        {value.map((item, idx) => (
-                          <span
-                            key={`${String(item)}-${idx}`}
-                            className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-elevated)] px-2 py-0.5 text-[11px] text-[var(--mn-text-secondary)]"
-                          >
-                            <span>{String(item)}</span>
-                            <button
-                              type="button"
-                              aria-label={`Remove ${String(item)}`}
-                              onClick={() => {
-                                const nextArr = value.filter((_, i) => i !== idx);
-                                applyPatch({ [key]: nextArr });
-                              }}
-                              className="rounded-full text-[var(--mn-muted)] hover:text-red-500"
+                        {value.map((item, idx) => {
+                          const display = formatPropertyValue(item, new Set([value]));
+                          return (
+                            <span
+                              key={`${display}-${idx}`}
+                              className="inline-flex items-center gap-1 rounded-md bg-[var(--mn-elevated)] px-2 py-0.5 text-[11px] text-[var(--mn-text-secondary)]"
                             >
-                              <X className="h-2.5 w-2.5" />
-                            </button>
-                          </span>
-                        ))}
+                              <span>{display}</span>
+                              <button
+                                type="button"
+                                aria-label={`Remove ${display}`}
+                                onClick={() => {
+                                  const nextArr = value.filter((_, i) => i !== idx);
+                                  applyPatch({ [key]: nextArr });
+                                }}
+                                className="rounded-full text-[var(--mn-muted)] hover:text-red-500"
+                              >
+                                <X className="h-2.5 w-2.5" />
+                              </button>
+                            </span>
+                          );
+                        })}
                         <input
                           type="text"
                           placeholder="+ item"
@@ -272,13 +338,7 @@ export function PropertiesBar({
                       <input
                         type="text"
                         aria-label={`Property ${key}`}
-                        value={
-                          value === null || value === undefined
-                            ? ""
-                            : typeof value === "object"
-                              ? JSON.stringify(value)
-                              : String(value)
-                        }
+                        value={formatPropertyValue(value)}
                         onChange={(e) => applyPatch({ [key]: e.target.value })}
                         className="w-full rounded bg-transparent px-1 py-0.5 text-[12px] text-[var(--mn-text)] focus:bg-[var(--mn-bg)] focus:outline-none"
                       />

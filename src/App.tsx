@@ -22,6 +22,13 @@ import { useVaultStore } from "./stores/vaultStore";
 
 let nextOpenSubscriptionGen = 0;
 
+const ERROR_NOTICE_RE =
+  /\b(?:fail(?:ed|ure)?|cannot|can't|could not|couldn't|unable|exceed(?:s|ed)?|invalid|error|denied|too large|unreadable|not found)\b/i;
+
+function classifyOpenNoticeKind(message: string): "error" | "info" {
+  return ERROR_NOTICE_RE.test(message) ? "error" : "info";
+}
+
 export default function App() {
   const vaultPath = useVaultStore((s) => s.vaultPath);
   const openTabsLength = useVaultStore((s) => s.openTabs.length);
@@ -50,6 +57,41 @@ export default function App() {
     let unlistenOpen: (() => void) | null = null;
     const earlyEnvelopes: PendingOpenEnvelope[] = [];
 
+    const handleEnvelope = async (env: PendingOpenEnvelope): Promise<boolean> => {
+      if (!active) {
+        return false;
+      }
+      try {
+        if (env.targets.length > 0) {
+          await useVaultStore
+            .getState()
+            .openMarkdownTargets(env.targets, { requestId: env.request_id });
+        }
+        if (!active) {
+          return false;
+        }
+        for (const rawNotice of env.notices ?? []) {
+          const msg = rawNotice.trim();
+          if (msg.length > 0) {
+            useEditorStore
+              .getState()
+              .showToast(msg, classifyOpenNoticeKind(msg));
+          }
+        }
+        return true;
+      } catch (err) {
+        if (active) {
+          useEditorStore
+            .getState()
+            .showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            );
+        }
+        return false;
+      }
+    };
+
     const processEnvelopes = async (
       listenerId: number,
       envelopes: PendingOpenEnvelope[],
@@ -62,18 +104,8 @@ export default function App() {
         if (!active) {
           return;
         }
-        try {
-          await useVaultStore
-            .getState()
-            .openMarkdownTargets(env.targets, { requestId: env.request_id });
+        if (await handleEnvelope(env)) {
           ackedIds.push(env.request_id);
-        } catch (err) {
-          useEditorStore
-            .getState()
-            .showToast(
-              err instanceof Error ? err.message : String(err),
-              "error",
-            );
         }
       }
       if (active && ackedIds.length > 0) {

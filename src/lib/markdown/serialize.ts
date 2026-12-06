@@ -27,7 +27,12 @@ function sortMarks(marks: TiptapMark[] | undefined): TiptapMark[] {
 
 function markKey(mark: TiptapMark): string {
   if (mark.type === "link") {
-    return `link:${String(mark.attrs?.href ?? "")}`;
+    const href = String(mark.attrs?.href ?? "");
+    const title =
+      typeof mark.attrs?.title === "string" && mark.attrs.title.length > 0
+        ? mark.attrs.title
+        : "";
+    return `link:${href}\0${title}`;
   }
   return mark.type;
 }
@@ -63,8 +68,14 @@ function closeMarkToken(mark: TiptapMark): string {
       return "==";
     case "underline":
       return "</u>";
-    case "link":
-      return `](${formatLinkDestination(String(mark.attrs?.href ?? ""))})`;
+    case "link": {
+      const dest = formatLinkDestination(String(mark.attrs?.href ?? ""));
+      const title =
+        typeof mark.attrs?.title === "string" && mark.attrs.title.length > 0
+          ? ` "${escapeQuotedTitle(mark.attrs.title)}"`
+          : "";
+      return `](${dest}${title})`;
+    }
     default:
       return "";
   }

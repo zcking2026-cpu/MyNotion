@@ -554,4 +554,148 @@ describe("App shell", () => {
       expect(ackSpy).toHaveBeenCalledWith(42, [601, 602]);
     });
   });
+
+  it("displays OS intake notices for notices-only and mixed-drop envelopes before ackOpenRequests and never acks concurrent duplicate failing envelopes", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getRecentVaults").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenExternalFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenMdDragState").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenDropMediaFiles").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "unregisterOpenListener").mockResolvedValue();
+    vi.spyOn(tauriApi, "closeExternalMarkdown").mockResolvedValue();
+
+    let openHandler: ((env: tauriApi.PendingOpenEnvelope) => void) | null = null;
+    vi.spyOn(tauriApi, "listenOpenMarkdownEvents").mockImplementation(async (cb) => {
+      openHandler = cb;
+      return () => {};
+    });
+
+    vi.spyOn(tauriApi, "registerOpenListener").mockResolvedValueOnce({
+      accepted: true,
+      listener_id: 77,
+      pending: [],
+    });
+
+    const eventsOrder: string[] = [];
+    const origShowToast = useEditorStore.getState().showToast;
+    const showToastSpy = vi
+      .spyOn(useEditorStore.getState(), "showToast")
+      .mockImplementation((msg, kind) => {
+        eventsOrder.push(`toast:${kind ?? "info"}:${msg}`);
+        origShowToast(msg, kind);
+      });
+    const ackSpy = vi
+      .spyOn(tauriApi, "ackOpenRequests")
+      .mockImplementation(async (_listenerId, ids) => {
+        eventsOrder.push(`ack:${ids.join(",")}`);
+      });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(openHandler).not.toBeNull();
+    });
+
+    // 1. Notices-only envelope (targets: []) displays error notice BEFORE ackOpenRequests
+    await act(async () => {
+      openHandler?.({
+        request_id: 801,
+        targets: [],
+        notices: ["Cannot open huge.md: file exceeds 10 MB limit"],
+      });
+    });
+
+    await waitFor(() => {
+      expect(ackSpy).toHaveBeenCalledWith(77, [801]);
+    });
+    expect(showToastSpy).toHaveBeenCalledWith(
+      "Cannot open huge.md: file exceeds 10 MB limit",
+      "error",
+    );
+    expect(eventsOrder).toEqual([
+      "toast:error:Cannot open huge.md: file exceeds 10 MB limit",
+      "ack:801",
+    ]);
+
+    // 2. Mixed-drop envelope displays skipped non-Markdown info notice BEFORE ackOpenRequests
+    eventsOrder.length = 0;
+    ackSpy.mockClear();
+    await act(async () => {
+      openHandler?.({
+        request_id: 802,
+        targets: [
+          {
+            kind: "external_file",
+            external_id: "ext-mixed-1",
+            abs_path: "C:/Desktop/Valid.md",
+            file_name: "Valid.md",
+            content: "# Valid Drop\n",
+            hash: "h-valid",
+            mtime_ms: 1000,
+          },
+        ],
+        notices: ["Skipped 2 non-Markdown files."],
+      });
+    });
+
+    await waitFor(() => {
+      expect(ackSpy).toHaveBeenCalledWith(77, [802]);
+    });
+    expect(useVaultStore.getState().openTabs.some((t) => t.externalId === "ext-mixed-1")).toBe(
+      true,
+    );
+    expect(eventsOrder).toEqual([
+      "toast:info:Skipped 2 non-Markdown files.",
+      "ack:802",
+    ]);
+
+    // 3. Concurrent duplicate delivery of an in-flight failing envelope MUST NOT call ackOpenRequests
+    ackSpy.mockClear();
+    act(() => {
+      useVaultStore.setState({
+        vaultPath: "D:/vault",
+        vaultHash: "vh-app-fail",
+      });
+    });
+    let rejectRead!: (err: Error) => void;
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.NoteFileContent>((_, reject) => {
+          rejectRead = reject;
+        }),
+    );
+
+    const failingEnv: tauriApi.PendingOpenEnvelope = {
+      request_id: 803,
+      targets: [
+        {
+          kind: "vault_note",
+          vault_hash: "vh-app-fail",
+          rel_path: "Failing.md",
+          fallback_external_id: "fb-app-fail",
+        },
+      ],
+    };
+
+    // Deliver the exact same envelope twice concurrently while readNoteFile is pending
+    act(() => {
+      openHandler?.(failingEnv);
+      openHandler?.(failingEnv);
+    });
+
+    await act(async () => {
+      rejectRead(new Error("Permission denied"));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(ackSpy).not.toHaveBeenCalled();
+    expect(useEditorStore.getState().statusToast?.kind).toBe("error");
+    expect(useEditorStore.getState().statusToast?.message).toContain(
+      "Permission denied",
+    );
+  });
 });

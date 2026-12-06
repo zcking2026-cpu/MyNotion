@@ -5459,4 +5459,650 @@ describe("vaultStore auto-save and conflict protection", () => {
     expect(useVaultStore.getState().splitTabId).toBe(splitTab.id);
     expect(useVaultStore.getState().focusedPane).toBe("split");
   });
+
+  it("F-001: reserves conflicted external paths atomically on Vault activation before tree refresh completes and gates Vault opens if candidate discovery fails", async () => {
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-conflicted",
+          abs_path: "D:/vault/Conflict.md",
+          file_name: "Conflict.md",
+          content: "# Local Draft\n",
+          hash: "h-ext-1",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+
+    const extTab = useVaultStore.getState().openTabs[0];
+    act(() => {
+      useVaultStore.setState({
+        openTabs: useVaultStore.getState().openTabs.map((t) =>
+          t.id === extTab.id
+            ? {
+                ...t,
+                isDirty: true,
+                conflict: {
+                  diskContent: "# Disk Version\n",
+                  diskHash: "h-disk",
+                  diskMtimeMs: 1500,
+                  detectedAt: 1500,
+                },
+              }
+            : t,
+        ),
+      });
+    });
+
+    vi.spyOn(tauriApi, "openVault").mockResolvedValueOnce({
+      root_path: "D:/vault",
+      vault_hash: "vh-atomic",
+      app_data_dir: "D:/appdata/vh-atomic",
+    });
+    const listPromoSpy = vi
+      .spyOn(tauriApi, "listVaultPromotionCandidates")
+      .mockResolvedValueOnce({
+        vault_hash: "vh-atomic",
+        candidates: [{ external_id: "ext-conflicted", rel_path: "Conflict.md" }],
+      });
+
+    // Hold listVaultTree pending so we can race openNoteTab right after vaultPath is published
+    let resolveTree!: (nodes: tauriApi.VaultTreeNode[]) => void;
+    vi.spyOn(tauriApi, "listVaultTree").mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.VaultTreeNode[]>((resolve) => {
+          resolveTree = resolve;
+        }),
+    );
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const readNoteSpy = vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "Conflict.md",
+      content: "# Duplicate Read\n",
+      hash: "h-dup",
+      mtime_ms: 2000,
+    });
+
+    const openVaultFlight = useVaultStore.getState().openVault("D:/vault");
+
+    // Wait for vaultPath to publish while listVaultTree is still unresolved
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(useVaultStore.getState().vaultPath).toBe("D:/vault");
+    expect(useVaultStore.getState().vaultHash).toBe("vh-atomic");
+    expect(useVaultStore.getState().externalOwnershipVerified).toBe(true);
+    expect(useVaultStore.getState().blockedVaultPaths["conflict.md"]).toBe(
+      "ext-conflicted",
+    );
+
+    // Racing openNoteTab("Conflict.md") before tree/reconcile finishes MUST focus ext-conflicted and skip readNoteFile
+    await act(async () => {
+      const racedOpened = await useVaultStore.getState().openNoteTab("Conflict.md");
+      expect(racedOpened?.id).toBe(extTab.id);
+      expect(racedOpened?.sourceKind).toBe("external");
+    });
+    expect(readNoteSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveTree([
+        {
+          rel_path: "Conflict.md",
+          name: "Conflict.md",
+          is_dir: false,
+          mtime_ms: 2000,
+          children: [],
+        },
+      ]);
+      await openVaultFlight;
+    });
+    expect(readNoteSpy).not.toHaveBeenCalled();
+    expect(
+      useVaultStore.getState().openTabs.filter((t) => !t.externalId),
+    ).toHaveLength(0);
+
+    // Now simulate discovery failure (stale hash / IPC failure) -> blocks Vault note commit cleanly
+    vi.spyOn(tauriApi, "openVault").mockResolvedValueOnce({
+      root_path: "D:/vault-2",
+      vault_hash: "vh-fail",
+      app_data_dir: "D:/appdata/vh-fail",
+    });
+    listPromoSpy.mockResolvedValue({
+      vault_hash: "vh-stale-wrong",
+      candidates: [],
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-2");
+    });
+    expect(useVaultStore.getState().externalOwnershipVerified).toBe(false);
+
+    let blockedCommit: unknown = "unset";
+    await act(async () => {
+      blockedCommit = await useVaultStore.getState().openNoteTab("Conflict.md");
+    });
+    expect(blockedCommit).toBeNull();
+    expect(readNoteSpy).not.toHaveBeenCalled();
+    expect(useEditorStore.getState().statusToast?.kind).toBe("error");
+    expect(useEditorStore.getState().statusToast?.message).toContain(
+      "Conflict.md",
+    );
+  });
+
+  it("F-002: single-file OS vault_note open in single-page mode preserves conflicted foreground tab without evicting, replaces clean foreground tab, and keeps fallbackExternalId on deferred failure", async () => {
+    useEditorStore.setState({ tabsEnabled: false });
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-sp-os",
+      app_data_dir: "D:/appdata/vh-sp-os",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    const readNoteSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockImplementation(async (relPath) => ({
+        rel_path: relPath,
+        content: `# ${relPath}\n`,
+        hash: `h-${relPath}`,
+        mtime_ms: 1000,
+      }));
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("Blocked.md");
+    });
+
+    const blockedTab = useVaultStore.getState().openTabs[0];
+    act(() => {
+      useVaultStore.setState({
+        openTabs: [
+          {
+            ...blockedTab,
+            content: "# Unsaved Conflicted Draft\n",
+            isDirty: true,
+            conflict: {
+              diskContent: "# Disk\n",
+              diskHash: "h-disk",
+              diskMtimeMs: 1200,
+              detectedAt: 1200,
+            },
+          },
+        ],
+      });
+    });
+
+    // 1. Single-file OS vault_note open keeps Blocked.md intact AND opens Target.md cleanly
+    await act(async () => {
+      const opened = await useVaultStore.getState().openMarkdownTargets(
+        [
+          {
+            kind: "vault_note",
+            vault_hash: "vh-sp-os",
+            rel_path: "Target.md",
+            fallback_external_id: "fb-target",
+          },
+        ],
+        { requestId: 401 },
+      );
+      expect(opened).toHaveLength(1);
+      expect(opened[0].relPath).toBe("Target.md");
+    });
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "Blocked.md",
+      "Target.md",
+    ]);
+    expect(useVaultStore.getState().openTabs[0].content).toBe(
+      "# Unsaved Conflicted Draft\n",
+    );
+    expect(useVaultStore.getState().openTabs[0].conflict).not.toBeNull();
+    expect(useVaultStore.getState().activeTabId).toBe(
+      useVaultStore.getState().openTabs[1].id,
+    );
+    expect(closeExtSpy).toHaveBeenCalledWith("fb-target");
+
+    // 2. When foreground tab (Target.md) is clean, single-file OS open keeps normal single-page replacement
+    closeExtSpy.mockClear();
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets(
+        [
+          {
+            kind: "vault_note",
+            vault_hash: "vh-sp-os",
+            rel_path: "CleanNext.md",
+            fallback_external_id: "fb-next",
+          },
+        ],
+        { requestId: 402 },
+      );
+    });
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "Blocked.md",
+      "CleanNext.md",
+    ]);
+    expect(closeExtSpy).toHaveBeenCalledWith("fb-next");
+
+    // 3. When open is deferred/blocked (e.g. unverified external ownership fails), do NOT revoke fallbackExternalId and reject so App does not ack
+    closeExtSpy.mockClear();
+    readNoteSpy.mockClear();
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockRejectedValueOnce(
+      new Error("discovery offline"),
+    );
+    act(() => {
+      useVaultStore.setState((s) => ({
+        externalOwnershipVerified: false,
+        openTabs: [
+          ...s.openTabs,
+          {
+            id: "tab-ext-guard",
+            sourceKind: "external",
+            externalId: "ext-guard",
+            externalPath: "C:/Other.md",
+            relPath: "external:ext-guard",
+            title: "Other",
+            icon: null,
+            cover: null,
+            fullWidth: false,
+            content: "# Other\n",
+            savedContent: "# Other\n",
+            diskHash: "h-o",
+            diskMtimeMs: 1000,
+            isDirty: false,
+            isSaving: false,
+            lastSavedAt: null,
+            saveError: null,
+            conflict: null,
+            deletedOnDisk: false,
+            contentRevision: 0,
+          },
+        ],
+      }));
+    });
+
+    await act(async () => {
+      await expect(
+        useVaultStore.getState().openMarkdownTargets(
+          [
+            {
+              kind: "vault_note",
+              vault_hash: "vh-sp-os",
+              rel_path: "Deferred.md",
+              fallback_external_id: "fb-keep-alive",
+            },
+          ],
+          { requestId: 403 },
+        ),
+      ).rejects.toThrow("Deferred.md");
+    });
+    expect(closeExtSpy).not.toHaveBeenCalledWith("fb-keep-alive");
+  });
+
+  it("F-003: reloadTabFromDisk skips overwrite and preserves newer draft & conflict recovery when user types mid-flight (external and Vault)", async () => {
+    // 1. External branch
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-reload-race",
+          abs_path: "C:/Desktop/Race.md",
+          file_name: "Race.md",
+          content: "# Initial\n",
+          hash: "h-init",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+    const extTab = useVaultStore.getState().openTabs[0];
+    act(() => {
+      useVaultStore.setState({
+        openTabs: [
+          {
+            ...extTab,
+            content: "# Local v1\n",
+            isDirty: true,
+            contentRevision: 1,
+            conflict: {
+              diskContent: "# Disk v1\n",
+              diskHash: "h-d1",
+              diskMtimeMs: 1500,
+              detectedAt: 1500,
+            },
+          },
+        ],
+      });
+    });
+
+    let resolveExtRead!: (file: tauriApi.ExternalMarkdownFile) => void;
+    vi.spyOn(tauriApi, "readExternalMarkdown").mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.ExternalMarkdownFile>((resolve) => {
+          resolveExtRead = resolve;
+        }),
+    );
+
+    const extReloadPromise = useVaultStore.getState().reloadTabFromDisk(extTab.id);
+
+    // User edits while external disk read is in flight
+    act(() => {
+      useVaultStore.getState().markTabDirty(extTab.id, "# Newer External Draft\n");
+    });
+
+    await act(async () => {
+      resolveExtRead({
+        external_id: "ext-reload-race",
+        abs_path: "C:/Desktop/Race.md",
+        file_name: "Race.md",
+        content: "# Disk v2\n",
+        hash: "h-d2",
+        mtime_ms: 2500,
+      });
+      await extReloadPromise;
+    });
+
+    const extAfter = useVaultStore.getState().openTabs[0];
+    expect(extAfter.content).toBe("# Newer External Draft\n");
+    expect(extAfter.isDirty).toBe(true);
+    expect(extAfter.conflict?.diskContent).toBe("# Disk v2\n");
+    expect(extAfter.conflict?.diskHash).toBe("h-d2");
+    expect(useEditorStore.getState().statusToast?.message).toBe(
+      "Reload skipped because you edited the file.",
+    );
+
+    // 2. Vault branch
+    useEditorStore.getState().clearToast();
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-reload-race",
+      app_data_dir: "D:/appdata/vh-reload-race",
+    });
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
+      vault_hash: "vh-reload-race",
+      candidates: [],
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "saveNoteVersion").mockResolvedValue(null);
+    const readNoteSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "VaultRace.md",
+        content: "# Vault Init\n",
+        hash: "h-v0",
+        mtime_ms: 1000,
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openNoteTab("VaultRace.md");
+    });
+
+    const vaultTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "VaultRace.md")!;
+    act(() => {
+      useVaultStore.setState({
+        openTabs: useVaultStore.getState().openTabs.map((t) =>
+          t.id === vaultTab.id
+            ? {
+                ...t,
+                content: "# Vault Draft v1\n",
+                isDirty: true,
+                contentRevision: 1,
+                conflict: {
+                  diskContent: "# Vault Disk v1\n",
+                  diskHash: "h-vd1",
+                  diskMtimeMs: 1500,
+                  detectedAt: 1500,
+                },
+              }
+            : t,
+        ),
+      });
+    });
+
+    let resolveVaultRead!: (file: tauriApi.NoteFileContent) => void;
+    readNoteSpy.mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.NoteFileContent>((resolve) => {
+          resolveVaultRead = resolve;
+        }),
+    );
+
+    const vaultReloadPromise = useVaultStore
+      .getState()
+      .reloadTabFromDisk(vaultTab.id);
+
+    await act(async () => {
+      await Promise.resolve();
+      useVaultStore.getState().markTabDirty(vaultTab.id, "# Newer Vault Draft\n");
+    });
+
+    await act(async () => {
+      resolveVaultRead({
+        rel_path: "VaultRace.md",
+        content: "# Vault Disk v2\n",
+        hash: "h-vd2",
+        mtime_ms: 3000,
+      });
+      await vaultReloadPromise;
+    });
+
+    const vaultAfter = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === vaultTab.id)!;
+    expect(vaultAfter.content).toBe("# Newer Vault Draft\n");
+    expect(vaultAfter.isDirty).toBe(true);
+    expect(vaultAfter.conflict?.diskContent).toBe("# Vault Disk v2\n");
+    expect(vaultAfter.conflict?.diskHash).toBe("h-vd2");
+    expect(useEditorStore.getState().statusToast?.message).toBe(
+      "Reload skipped because you edited the file.",
+    );
+  });
+
+  it("F-004 & external_focus: concurrent duplicate openMarkdownTargets shares in-flight promise (both reject on failure) and external_focus focuses live tab without rereading disk", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-inflight",
+      app_data_dir: "D:/appdata/vh-inflight",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "closeExternalMarkdown").mockResolvedValue();
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+
+    // 1. Concurrent duplicate requestId shares in-flight promise and BOTH reject on failure
+    let rejectRead!: (err: Error) => void;
+    const readNoteSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockImplementationOnce(
+        () =>
+          new Promise<tauriApi.NoteFileContent>((_, reject) => {
+            rejectRead = reject;
+          }),
+      );
+
+    const targets: tauriApi.MarkdownOpenTarget[] = [
+      {
+        kind: "vault_note",
+        vault_hash: "vh-inflight",
+        rel_path: "Flaky.md",
+        fallback_external_id: "fb-flaky",
+      },
+    ];
+
+    const call1 = useVaultStore
+      .getState()
+      .openMarkdownTargets(targets, { requestId: 777 });
+    const call2 = useVaultStore
+      .getState()
+      .openMarkdownTargets(targets, { requestId: 777 });
+
+    expect(readNoteSpy).toHaveBeenCalledTimes(1);
+
+    let err1: unknown = null;
+    let err2: unknown = null;
+    await act(async () => {
+      rejectRead(new Error("Transient disk error"));
+      await Promise.all([
+        call1.catch((e) => {
+          err1 = e;
+        }),
+        call2.catch((e) => {
+          err2 = e;
+        }),
+      ]);
+    });
+    expect((err1 as Error)?.message).toContain("Transient disk error");
+    expect((err2 as Error)?.message).toContain("Transient disk error");
+
+    // Replay after rejection is still eligible and succeeds cleanly
+    readNoteSpy.mockResolvedValueOnce({
+      rel_path: "Flaky.md",
+      content: "# Recovered\n",
+      hash: "h-rec",
+      mtime_ms: 2000,
+    });
+    await act(async () => {
+      const retryOpened = await useVaultStore
+        .getState()
+        .openMarkdownTargets(targets, { requestId: 777 });
+      expect(retryOpened).toHaveLength(1);
+      expect(retryOpened[0].relPath).toBe("Flaky.md");
+    });
+
+    // 2. external_focus focuses live external tab WITHOUT calling readExternalMarkdown
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
+      vault_hash: "vh-inflight",
+      candidates: [],
+    });
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-live-focus",
+          abs_path: "C:/Desktop/Live.md",
+          file_name: "Live.md",
+          content: "# Live Tab\n",
+          hash: "h-live",
+          mtime_ms: 1000,
+        },
+      ]);
+      await useVaultStore.getState().openNoteTab("Flaky.md");
+    });
+
+    const liveExtTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.externalId === "ext-live-focus")!;
+    expect(useVaultStore.getState().activeTabId).not.toBe(liveExtTab.id);
+
+    const readExtSpy = vi.spyOn(tauriApi, "readExternalMarkdown");
+    await act(async () => {
+      const focused = await useVaultStore.getState().openMarkdownTargets([
+        { kind: "external_focus", external_id: "ext-live-focus" },
+      ]);
+      expect(focused).toHaveLength(1);
+      expect(focused[0].id).toBe(liveExtTab.id);
+    });
+    expect(readExtSpy).not.toHaveBeenCalled();
+    expect(useVaultStore.getState().activeTabId).toBe(liveExtTab.id);
+  });
+
+  it("F-005: freezes outgoing Vault tab edits during openVault transition while keeping external tabs editable and restoring editing on abort", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValueOnce({
+      root_path: "D:/vault-1",
+      vault_hash: "vh-t1",
+      app_data_dir: "D:/appdata/vh-t1",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
+      vault_hash: "vh-t1",
+      candidates: [],
+    });
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "Outgoing.md",
+      content: "# Initial Outgoing\n",
+      hash: "h-out-1",
+      mtime_ms: 1000,
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-1");
+      await useVaultStore.getState().openNoteTab("Outgoing.md");
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-alive",
+          abs_path: "C:/Desktop/Alive.md",
+          file_name: "Alive.md",
+          content: "# Alive\n",
+          hash: "h-alive",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+
+    const vaultTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "Outgoing.md")!;
+    const extTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.externalId === "ext-alive")!;
+
+    act(() => {
+      useVaultStore.getState().markTabDirty(vaultTab.id, "# Edited Before Switch\n");
+    });
+
+    let rejectWrite!: (err: Error) => void;
+    vi.spyOn(tauriApi, "writeNoteFile").mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.WriteReceipt>((_, reject) => {
+          rejectWrite = reject;
+        }),
+    );
+
+    const switchFlight = useVaultStore.getState().openVault("D:/vault-2");
+
+    // During transition flush: vaultTransitioning is true -> Vault edits ignored, external edits allowed
+    expect(useVaultStore.getState().vaultTransitioning).toBe(true);
+    act(() => {
+      useVaultStore.getState().markTabDirty(vaultTab.id, "# Late Frozen Keystroke\n");
+      useVaultStore.getState().markTabDirty(extTab.id, "# External Still Editable\n");
+    });
+
+    expect(
+      useVaultStore.getState().openTabs.find((t) => t.id === vaultTab.id)?.content,
+    ).toBe("# Edited Before Switch\n");
+    expect(
+      useVaultStore.getState().openTabs.find((t) => t.id === extTab.id)?.content,
+    ).toBe("# External Still Editable\n");
+
+    // Abort switch via flush failure -> vaultTransitioning resets to false and Vault editing resumes
+    await act(async () => {
+      rejectWrite(new Error("Disk full"));
+      await expect(switchFlight).rejects.toThrow("Save or resolve open note issues");
+    });
+
+    expect(useVaultStore.getState().vaultTransitioning).toBe(false);
+    act(() => {
+      useVaultStore.getState().markTabDirty(vaultTab.id, "# Restored Editing\n");
+    });
+    expect(
+      useVaultStore.getState().openTabs.find((t) => t.id === vaultTab.id)?.content,
+    ).toBe("# Restored Editing\n");
+  });
 });

@@ -1076,4 +1076,183 @@ describe("Task 5: Visual/Split/Source editor modes, MarkdownSourceEditor & passi
     expect(fetchMetaSpy).not.toHaveBeenCalled();
     expect(onContentChange).not.toHaveBeenCalled();
   });
+
+  it("test_markdown_source_editor_preserves_mixed_line_endings_across_typing_and_multiline_shortcuts", () => {
+    const initial = "first\r\nsecond\nthird";
+    const emitted: string[] = [];
+
+    function Harness() {
+      const [value, setValue] = useState(initial);
+      return (
+        <MarkdownSourceEditor
+          value={value}
+          onChange={(next) => {
+            emitted.push(next);
+            setValue(next);
+          }}
+        />
+      );
+    }
+
+    render(<Harness />);
+
+    const textarea = screen.getByRole("textbox", {
+      name: /Markdown source editor/i,
+    }) as HTMLTextAreaElement;
+
+    // 1. Native typing on line 3 preserves CRLF on line 1 and LF on line 2
+    fireEvent.change(textarea, {
+      target: { value: "first\nsecond\nthird!" },
+    });
+    expect(emitted.at(-1)).toBe("first\r\nsecond\nthird!");
+
+    // 2. Multiline Tab indents all 3 lines while preserving each line's original separator
+    textarea.setSelectionRange(0, textarea.value.length);
+    fireEvent.keyDown(textarea, { key: "Tab" });
+    expect(emitted.at(-1)).toBe("  first\r\n  second\n  third!");
+
+    // 3. Multiline Shift+Tab unindents all 3 lines while preserving each line's original separator
+    textarea.setSelectionRange(0, textarea.value.length);
+    fireEvent.keyDown(textarea, { key: "Tab", shiftKey: true });
+    expect(emitted.at(-1)).toBe("first\r\nsecond\nthird!");
+
+    // 4. Multiline Ctrl+B wraps selection spanning both CRLF and LF without altering inner separators
+    textarea.setSelectionRange(0, textarea.value.length);
+    fireEvent.keyDown(textarea, { key: "b", ctrlKey: true });
+    expect(emitted.at(-1)).toBe("**first\r\nsecond\nthird!**");
+  });
+
+  it("test_split_preview_renders_recursive_and_shared_yaml_frontmatter_without_crashing_or_mutating_buffer", () => {
+    const rawBuffer = [
+      "---",
+      "title: Cycle",
+      "meta: &self",
+      "  loop: *self",
+      "shared: &ok",
+      "  k: 1",
+      "copy: *ok",
+      "items: &arr",
+      "  - plain",
+      "  - *arr",
+      "---",
+      "Body",
+    ].join("\n");
+
+    const tab = makeTab({
+      id: "tab-yaml-cycle",
+      title: "Cycle",
+      content: rawBuffer,
+      savedContent: rawBuffer,
+    });
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      openTabs: [tab],
+      activeTabId: tab.id,
+    });
+
+    const markTabDirtySpy = vi.fn(useVaultStore.getState().markTabDirty);
+    useVaultStore.setState({ markTabDirty: markTabDirtySpy });
+
+    render(
+      <div data-testid="recursive-preview-pane">
+        <PageHeader tab={tab} previewMode />
+        <PropertiesBar tab={tab} previewMode />
+        <NotionEditor
+          tabId={tab.id}
+          notePath={tab.relPath}
+          initialRaw={tab.content}
+          previewMode
+          onContentChange={() => markTabDirtySpy(tab.id, "forbidden")}
+        />
+      </div>,
+    );
+
+    const previewPane = screen.getByTestId("recursive-preview-pane");
+    expect(previewPane.textContent).toContain("Cycle");
+    expect(previewPane.textContent).toContain('{"loop":"[Circular]"}');
+    expect(previewPane.textContent).toContain('{"k":1}');
+    expect(previewPane.textContent).toContain("plain");
+    expect(previewPane.textContent).toContain("[Circular]");
+    expect(previewPane.textContent).toContain("Body");
+
+    // Non-preview editable PropertiesBar also renders circular YAML safely
+    render(<PropertiesBar tab={tab} />);
+    const metaInput = screen.getByLabelText("Property meta") as HTMLInputElement;
+    expect(metaInput.value).toBe('{"loop":"[Circular]"}');
+    const copyInput = screen.getByLabelText("Property copy") as HTMLInputElement;
+    expect(copyInput.value).toBe('{"k":1}');
+
+    // Raw buffer remains byte-identical
+    expect(useVaultStore.getState().openTabs[0].content).toBe(rawBuffer);
+    expect(markTabDirtySpy).not.toHaveBeenCalled();
+  });
+
+  it("test_split_preview_outline_navigation_reveals_covering_folds_locally_without_persisting", async () => {
+    const setFoldSpy = vi
+      .spyOn(tauriApi, "setFoldState")
+      .mockResolvedValue(undefined);
+    const onContentChange = vi.fn();
+    const onHeadingsChange = vi.fn();
+
+    const md = [
+      "# Top Section",
+      "",
+      "## Nested Target",
+      "",
+      "Nested paragraph.",
+      "",
+    ].join("\n");
+
+    render(
+      <NotionEditor
+        tabId="tab-prev"
+        notePath="notes/folded.md"
+        initialRaw={md}
+        previewMode
+        onContentChange={onContentChange}
+        onHeadingsChange={onHeadingsChange}
+        onPreviewScrollHandlerReady={(handler) =>
+          registerTabPreviewScrollHandler("tab-prev", handler, "primary")
+        }
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Nested Target")).toBeTruthy();
+      expect(onHeadingsChange).toHaveBeenCalled();
+    });
+
+    // Fold H1 in Split preview
+    const foldToggle = screen.getByRole("button", {
+      name: /Toggle fold Top Section/i,
+    });
+    fireEvent.click(foldToggle);
+
+    const h2Before = screen.getByText("Nested Target").closest("h2")!;
+    expect(h2Before.classList.contains("hidden")).toBe(true);
+    expect(h2Before.getAttribute("data-folded-hidden")).toBe("true");
+    expect(setFoldSpy).not.toHaveBeenCalled();
+
+    const scrollIntoViewMock = vi.fn();
+    h2Before.scrollIntoView = scrollIntoViewMock;
+
+    const latestHeadings = onHeadingsChange.mock.calls.at(-1)?.[0] as TocHeading[];
+    const nestedHeading = latestHeadings.find((h) => h.text === "Nested Target")!;
+    expect(nestedHeading).toBeTruthy();
+
+    act(() => {
+      scrollToEditorHeading("tab-prev", nestedHeading, "primary");
+    });
+
+    const h2After = screen.getByText("Nested Target").closest("h2")!;
+    expect(h2After.classList.contains("hidden")).toBe(false);
+    expect(h2After.getAttribute("data-folded-hidden")).toBeNull();
+    expect(scrollIntoViewMock).toHaveBeenCalledWith({
+      behavior: "smooth",
+      block: "start",
+    });
+    expect(setFoldSpy).not.toHaveBeenCalled();
+    expect(onContentChange).not.toHaveBeenCalled();
+  });
 });

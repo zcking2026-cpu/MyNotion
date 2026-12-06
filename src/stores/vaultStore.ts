@@ -41,6 +41,7 @@ import {
   searchNotes,
   setGlobalSetting,
   type VaultInfo,
+  type VaultPromotionList,
   type VaultTreeNode,
   type VaultWatchEvent,
   writeExternalMarkdown,
@@ -136,6 +137,8 @@ export interface VaultState {
   vaultAppDataDir: string | null;
   vaultGeneration: number;
   blockedVaultPaths: Record<string, string>;
+  externalOwnershipVerified: boolean;
+  vaultTransitioning: boolean;
   promotedExternalRedirects: Record<
     string,
     { vaultGeneration: number; relPath: string }
@@ -182,6 +185,7 @@ export interface VaultState {
     options?: {
       pane?: "primary" | "split";
       forceNewTab?: boolean;
+      allowNonEvictingOnBlock?: boolean;
       expectedVaultHash?: string | null;
       fallbackExternalId?: string | null;
     },
@@ -192,7 +196,10 @@ export interface VaultState {
   ) => Promise<OpenNoteTab[]>;
   openExternalById: (
     externalId: string,
-    options?: { pane?: "primary" | "split" },
+    options?: {
+      pane?: "primary" | "split";
+      allowNonEvictingOnBlock?: boolean;
+    },
   ) => Promise<OpenNoteTab | null>;
   openVirtualParentTab: (
     childDirRel: string,
@@ -283,6 +290,7 @@ const inFlightSaves = new Map<string, Promise<boolean>>();
 const inFlightOpens = new Map<string, Promise<OpenNoteTab | null>>();
 const inFlightExternalOpens = new Map<string, Promise<OpenNoteTab | null>>();
 const processedOpenRequestIds = new Set<number>();
+const inFlightOpenRequests = new Map<number, Promise<OpenNoteTab[]>>();
 const inFlightUntitledSyncs = new Map<string, Promise<MoveEntryResult>>();
 const deletedTabIds = new Set<string>();
 const activeMoveFlights: ActiveMoveFlight[] = [];
@@ -291,6 +299,7 @@ let navEpoch = 0;
 let navRestoreDepth = 0;
 let tabSequence = 0;
 let navSignalNonce = 0;
+let vaultTransitionCount = 0;
 
 type AiHubSessionActivator = (sessionId: string) => void;
 let aiHubSessionActivator: AiHubSessionActivator | null = null;
@@ -404,6 +413,7 @@ function clearAllTimers(): void {
   inFlightOpens.clear();
   inFlightExternalOpens.clear();
   processedOpenRequestIds.clear();
+  inFlightOpenRequests.clear();
   inFlightUntitledSyncs.clear();
   deletedTabIds.clear();
   while (activeMoveFlights.length > 0) {
@@ -413,6 +423,7 @@ function clearAllTimers(): void {
   navEpoch += 1;
   navStepQueue = Promise.resolve();
   navRestoreDepth = 0;
+  vaultTransitionCount = 0;
 }
 
 export function normalizeVaultPath(relPath: string): string {
@@ -949,6 +960,8 @@ function createInitialDataState() {
     vaultAppDataDir: null as string | null,
     vaultGeneration: 0,
     blockedVaultPaths: {} as Record<string, string>,
+    externalOwnershipVerified: true,
+    vaultTransitioning: false,
     promotedExternalRedirects: {} as Record<
       string,
       { vaultGeneration: number; relPath: string }
@@ -1238,34 +1251,168 @@ export const useVaultStore = create<VaultState>((set, get) => {
     autosaveTimers.set(tabId, timer);
   }
 
+  async function discoverExternalVaultOwnership(
+    expectedVaultHash: string,
+  ): Promise<{
+    ok: boolean;
+    list: VaultPromotionList | null;
+    blockedPaths: Record<string, string>;
+  }> {
+    try {
+      const promoList = await listVaultPromotionCandidates();
+      if (!promoList || !Array.isArray(promoList.candidates)) {
+        return { ok: false, list: null, blockedPaths: {} };
+      }
+      const hasHashMismatch =
+        (Boolean(promoList.vault_hash) &&
+          promoList.vault_hash !== expectedVaultHash) ||
+        (isTauriRuntime() && promoList.vault_hash !== expectedVaultHash);
+      if (hasHashMismatch) {
+        return { ok: false, list: null, blockedPaths: {} };
+      }
+      const blockedPaths: Record<string, string> = {};
+      for (const candidate of promoList.candidates) {
+        const normRel = normalizeVaultPath(candidate.rel_path);
+        if (normRel && candidate.external_id) {
+          blockedPaths[normRel.toLowerCase()] = candidate.external_id;
+        }
+      }
+      return { ok: true, list: promoList, blockedPaths };
+    } catch {
+      return { ok: false, list: null, blockedPaths: {} };
+    }
+  }
+
+  async function ensureExternalOwnershipVerified(
+    expectedGeneration: number,
+    expectedVaultHash: string,
+  ): Promise<boolean> {
+    const live = get();
+    if (
+      live.vaultGeneration !== expectedGeneration ||
+      live.vaultHash !== expectedVaultHash
+    ) {
+      return false;
+    }
+    if (
+      live.externalOwnershipVerified ||
+      !live.openTabs.some((t) => isExternalTab(t))
+    ) {
+      if (!live.externalOwnershipVerified) {
+        set((s) =>
+          s.vaultGeneration === expectedGeneration &&
+          s.vaultHash === expectedVaultHash
+            ? { externalOwnershipVerified: true }
+            : s,
+        );
+      }
+      return true;
+    }
+    const discovery = await discoverExternalVaultOwnership(expectedVaultHash);
+    const after = get();
+    if (
+      after.vaultGeneration !== expectedGeneration ||
+      after.vaultHash !== expectedVaultHash
+    ) {
+      return false;
+    }
+    if (!discovery.ok) {
+      return false;
+    }
+    const liveExtIds = new Set(
+      after.openTabs
+        .filter((t) => isExternalTab(t) && t.externalId)
+        .map((t) => t.externalId!),
+    );
+    set((state) => {
+      if (
+        state.vaultGeneration !== expectedGeneration ||
+        state.vaultHash !== expectedVaultHash
+      ) {
+        return state;
+      }
+      const mergedBlocked = { ...state.blockedVaultPaths };
+      for (const [relLower, extId] of Object.entries(discovery.blockedPaths)) {
+        if (liveExtIds.has(extId)) {
+          mergedBlocked[relLower] = extId;
+        }
+      }
+      return {
+        blockedVaultPaths: mergedBlocked,
+        externalOwnershipVerified: true,
+      };
+    });
+    return true;
+  }
+
   async function reconcileVaultPromotions(
     expectedGeneration: number,
     expectedVaultHash: string,
+    prefetchedList?: VaultPromotionList | null,
   ): Promise<void> {
     const initial = get();
     if (
       initial.vaultGeneration !== expectedGeneration ||
-      initial.vaultHash !== expectedVaultHash ||
-      !initial.openTabs.some((t) => isExternalTab(t))
+      initial.vaultHash !== expectedVaultHash
     ) {
       return;
     }
-
-    let promoList: Awaited<ReturnType<typeof listVaultPromotionCandidates>>;
-    try {
-      promoList = await listVaultPromotionCandidates();
-    } catch {
+    if (!initial.openTabs.some((t) => isExternalTab(t))) {
+      if (!initial.externalOwnershipVerified) {
+        set((s) =>
+          s.vaultGeneration === expectedGeneration &&
+          s.vaultHash === expectedVaultHash
+            ? { externalOwnershipVerified: true }
+            : s,
+        );
+      }
       return;
     }
 
-    if (
-      !promoList ||
-      !Array.isArray(promoList.candidates) ||
-      get().vaultGeneration !== expectedGeneration ||
-      get().vaultHash !== expectedVaultHash ||
-      (promoList.vault_hash && promoList.vault_hash !== expectedVaultHash)
-    ) {
-      return;
+    let promoList: VaultPromotionList;
+    if (prefetchedList) {
+      promoList = prefetchedList;
+    } else {
+      const discovery = await discoverExternalVaultOwnership(expectedVaultHash);
+      if (
+        get().vaultGeneration !== expectedGeneration ||
+        get().vaultHash !== expectedVaultHash
+      ) {
+        return;
+      }
+      if (!discovery.ok || !discovery.list) {
+        set((s) =>
+          s.vaultGeneration === expectedGeneration &&
+          s.vaultHash === expectedVaultHash
+            ? { externalOwnershipVerified: false }
+            : s,
+        );
+        return;
+      }
+      promoList = discovery.list;
+      set((state) => {
+        if (
+          state.vaultGeneration !== expectedGeneration ||
+          state.vaultHash !== expectedVaultHash
+        ) {
+          return state;
+        }
+        const liveExtIds = new Set(
+          state.openTabs
+            .filter((t) => isExternalTab(t) && t.externalId)
+            .map((t) => t.externalId!),
+        );
+        const mergedBlocked = { ...state.blockedVaultPaths };
+        for (const [relLower, extId] of Object.entries(discovery.blockedPaths)) {
+          if (liveExtIds.has(extId)) {
+            mergedBlocked[relLower] = extId;
+          }
+        }
+        return {
+          blockedVaultPaths: mergedBlocked,
+          externalOwnershipVerified: true,
+        };
+      });
     }
 
     for (const candidate of promoList.candidates) {
@@ -1451,6 +1598,31 @@ export const useVaultStore = create<VaultState>((set, get) => {
   }
 
   async function activateLoadedVault(info: VaultInfo): Promise<VaultInfo> {
+    const preDiscoveryState = get();
+    const initialExternalIds = new Set(
+      preDiscoveryState.openTabs
+        .filter((t) => isExternalTab(t) && t.externalId)
+        .map((t) => t.externalId!),
+    );
+    const hasLiveExternalBefore = preDiscoveryState.openTabs.some((t) =>
+      isExternalTab(t),
+    );
+
+    let initialBlockedPaths: Record<string, string> = {};
+    let ownershipVerified = !hasLiveExternalBefore;
+    let prefetchedPromoList: VaultPromotionList | null = null;
+
+    if (hasLiveExternalBefore) {
+      const discovery = await discoverExternalVaultOwnership(info.vault_hash);
+      if (discovery.ok && discovery.list) {
+        initialBlockedPaths = discovery.blockedPaths;
+        prefetchedPromoList = discovery.list;
+        ownershipVerified = true;
+      } else {
+        ownershipVerified = false;
+      }
+    }
+
     const prevState = get();
     const vaultTabIds = new Set(
       prevState.openTabs.filter((t) => !isExternalTab(t)).map((t) => t.id),
@@ -1462,6 +1634,29 @@ export const useVaultStore = create<VaultState>((set, get) => {
     const preservedExternalTabs = prevState.openTabs.filter((t) =>
       isExternalTab(t),
     );
+    const preservedExternalIds = new Set(
+      preservedExternalTabs
+        .map((t) => t.externalId)
+        .filter((id): id is string => Boolean(id)),
+    );
+    let newExternalAppearedDuringDiscovery = false;
+    for (const id of preservedExternalIds) {
+      if (!initialExternalIds.has(id)) {
+        newExternalAppearedDuringDiscovery = true;
+        break;
+      }
+    }
+    if (newExternalAppearedDuringDiscovery) {
+      ownershipVerified = false;
+      prefetchedPromoList = null;
+    }
+    const seededBlockedPaths: Record<string, string> = {};
+    for (const [relLower, extId] of Object.entries(initialBlockedPaths)) {
+      if (preservedExternalIds.has(extId)) {
+        seededBlockedPaths[relLower] = extId;
+      }
+    }
+
     const prevActiveIsExternal = preservedExternalTabs.some(
       (t) => t.id === prevState.activeTabId,
     );
@@ -1482,7 +1677,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
       vaultHash: info.vault_hash,
       vaultAppDataDir: info.app_data_dir,
       vaultGeneration: nextGeneration,
-      blockedVaultPaths: {},
+      blockedVaultPaths: seededBlockedPaths,
+      externalOwnershipVerified: ownershipVerified,
       promotedExternalRedirects: {},
       openTabs: preservedExternalTabs,
       activeTabId: nextActiveId,
@@ -1531,7 +1727,21 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
     }
 
-    await reconcileVaultPromotions(nextGeneration, info.vault_hash);
+    const stateBeforeReconcile = get();
+    const newExternalAfterRefresh = stateBeforeReconcile.openTabs.some(
+      (t) =>
+        isExternalTab(t) &&
+        Boolean(t.externalId) &&
+        !preservedExternalIds.has(t.externalId!),
+    );
+    await reconcileVaultPromotions(
+      nextGeneration,
+      info.vault_hash,
+      !newExternalAfterRefresh &&
+        stateBeforeReconcile.externalOwnershipVerified
+        ? prefetchedPromoList
+        : null,
+    );
 
     if (get().vaultGeneration !== nextGeneration) {
       return info;
@@ -1562,6 +1772,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     targetPane: "primary" | "split",
     normTargetRelPath: string,
     forceNewTab?: boolean,
+    suppressBlockedToast?: boolean,
   ): {
     blockedTab: OpenNoteTab | null;
     flushTabId: string | null;
@@ -1589,12 +1800,14 @@ export const useVaultStore = create<VaultState>((set, get) => {
       leaving.id !== otherPaneTabId &&
       !isExternalTab(leaving);
     if (willEvictLeaving && isAutoSaveBlocked(leaving)) {
-      useEditorStore
-        .getState()
-        .showToast(
-          `Resolve the conflict or deleted state in ${leaving.relPath} before switching pages.`,
-          "warning",
-        );
+      if (!suppressBlockedToast) {
+        useEditorStore
+          .getState()
+          .showToast(
+            `Resolve the conflict or deleted state in ${leaving.relPath} before switching pages.`,
+            "warning",
+          );
+      }
       return { blockedTab: leaving, flushTabId: null, singlePageReplace };
     }
     if (leaving.isDirty && !isAutoSaveBlocked(leaving)) {
@@ -1607,6 +1820,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     tabId: string,
     singlePageReplace: boolean,
     targetPane: "primary" | "split",
+    suppressBlockedToast?: boolean,
   ): Promise<OpenNoteTab | null> {
     const saved = await saveSingleTab(tabId);
     const latestState = get();
@@ -1623,10 +1837,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
         (latestLeaving &&
           (latestLeaving.isDirty || isAutoSaveBlocked(latestLeaving))))
     ) {
-      const msg =
-        latestLeaving?.saveError ??
-        `Save or resolve changes in ${latestLeaving?.relPath ?? tabId} before switching pages.`;
-      useEditorStore.getState().showToast(msg, "warning");
+      if (!suppressBlockedToast) {
+        const msg =
+          latestLeaving?.saveError ??
+          `Save or resolve changes in ${latestLeaving?.relPath ?? tabId} before switching pages.`;
+        useEditorStore.getState().showToast(msg, "warning");
+      }
       return latestLeaving ?? null;
     }
     return null;
@@ -2200,89 +2416,117 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     openVault: async (path: string) => {
-      const flushed = await flushVaultTabsForSwitch();
-      if (!flushed) {
-        const msg = "Save or resolve open note issues before switching vaults.";
-        set({ vaultError: msg });
-        throw new Error(msg);
-      }
-      set({ isLoadingVault: true, vaultError: null });
+      vaultTransitionCount += 1;
+      set({ vaultTransitioning: true });
       try {
-        const info = await apiOpenVault(path);
-        return await activateLoadedVault(info);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        set({ isLoadingVault: false, vaultError: msg });
-        throw err;
+        const flushed = await flushVaultTabsForSwitch();
+        if (!flushed) {
+          const msg = "Save or resolve open note issues before switching vaults.";
+          set({ vaultError: msg });
+          throw new Error(msg);
+        }
+        set({ isLoadingVault: true, vaultError: null });
+        try {
+          const info = await apiOpenVault(path);
+          return await activateLoadedVault(info);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          set({ isLoadingVault: false, vaultError: msg });
+          throw err;
+        }
+      } finally {
+        vaultTransitionCount = Math.max(0, vaultTransitionCount - 1);
+        if (vaultTransitionCount === 0) {
+          set({ vaultTransitioning: false });
+        }
       }
     },
 
     createStarterVault: async (path: string) => {
-      const flushed = await flushVaultTabsForSwitch();
-      if (!flushed) {
-        const msg = "Save or resolve open note issues before switching vaults.";
-        set({ vaultError: msg });
-        throw new Error(msg);
-      }
-      set({ isLoadingVault: true, vaultError: null });
+      vaultTransitionCount += 1;
+      set({ vaultTransitioning: true });
       try {
-        const info = await apiCreateStarterVault(path);
-        return await activateLoadedVault(info);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        set({ isLoadingVault: false, vaultError: msg });
-        throw err;
+        const flushed = await flushVaultTabsForSwitch();
+        if (!flushed) {
+          const msg = "Save or resolve open note issues before switching vaults.";
+          set({ vaultError: msg });
+          throw new Error(msg);
+        }
+        set({ isLoadingVault: true, vaultError: null });
+        try {
+          const info = await apiCreateStarterVault(path);
+          return await activateLoadedVault(info);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          set({ isLoadingVault: false, vaultError: msg });
+          throw err;
+        }
+      } finally {
+        vaultTransitionCount = Math.max(0, vaultTransitionCount - 1);
+        if (vaultTransitionCount === 0) {
+          set({ vaultTransitioning: false });
+        }
       }
     },
 
     closeVault: async (options?: { force?: boolean }) => {
-      const flushed = await flushVaultTabsForSwitch();
-      if (!flushed && !options?.force) {
-        useEditorStore
-          .getState()
-          .showToast("Failed to save open edits before closing vault.", "error");
-        return false;
-      }
+      vaultTransitionCount += 1;
+      set({ vaultTransitioning: true });
       try {
-        await closeVaultBackend();
-      } catch {
-        // Non-fatal outside Tauri runtime
-      }
-      const prevState = get();
-      const vaultTabIds = new Set(
-        prevState.openTabs.filter((t) => !isExternalTab(t)).map((t) => t.id),
-      );
-      clearVaultScopedTimers(vaultTabIds);
-      useInNoteAiStore.getState().clearAll();
+        const flushed = await flushVaultTabsForSwitch();
+        if (!flushed && !options?.force) {
+          useEditorStore
+            .getState()
+            .showToast("Failed to save open edits before closing vault.", "error");
+          return false;
+        }
+        try {
+          await closeVaultBackend();
+        } catch {
+          // Non-fatal outside Tauri runtime
+        }
+        const prevState = get();
+        const vaultTabIds = new Set(
+          prevState.openTabs.filter((t) => !isExternalTab(t)).map((t) => t.id),
+        );
+        clearVaultScopedTimers(vaultTabIds);
+        useInNoteAiStore.getState().clearAll();
 
-      set((state) => {
-        const remainingExternal = state.openTabs.filter((t) => isExternalTab(t));
-        const activeStillExternal = remainingExternal.some(
-          (t) => t.id === state.activeTabId,
-        );
-        const splitStillExternal = remainingExternal.some(
-          (t) => t.id === state.splitTabId,
-        );
-        const nextActive = activeStillExternal
-          ? state.activeTabId
-          : (remainingExternal[0]?.id ?? null);
-        const nextSplit = splitStillExternal ? state.splitTabId : null;
-        const nextFocused = nextSplit ? state.focusedPane : "primary";
-        const nextFgTab = nextActive
-          ? remainingExternal.find((t) => t.id === nextActive)
-          : undefined;
-        return {
-          ...createInitialDataState(),
-          vaultGeneration: state.vaultGeneration + 1,
-          recentVaults: state.recentVaults,
-          openTabs: remainingExternal,
-          activeTabId: nextActive,
-          splitTabId: nextSplit,
-          focusedPane: nextFocused,
-          navCurrent: nextFgTab ? entryForTab(nextFgTab) : null,
-        };
-      });
-      return true;
+        set((state) => {
+          const remainingExternal = state.openTabs.filter((t) => isExternalTab(t));
+          const activeStillExternal = remainingExternal.some(
+            (t) => t.id === state.activeTabId,
+          );
+          const splitStillExternal = remainingExternal.some(
+            (t) => t.id === state.splitTabId,
+          );
+          const nextActive = activeStillExternal
+            ? state.activeTabId
+            : (remainingExternal[0]?.id ?? null);
+          const nextSplit = splitStillExternal ? state.splitTabId : null;
+          const nextFocused = nextSplit ? state.focusedPane : "primary";
+          const nextFgTab = nextActive
+            ? remainingExternal.find((t) => t.id === nextActive)
+            : undefined;
+          return {
+            ...createInitialDataState(),
+            vaultTransitioning: vaultTransitionCount > 1,
+            vaultGeneration: state.vaultGeneration + 1,
+            recentVaults: state.recentVaults,
+            openTabs: remainingExternal,
+            activeTabId: nextActive,
+            splitTabId: nextSplit,
+            focusedPane: nextFocused,
+            navCurrent: nextFgTab ? entryForTab(nextFgTab) : null,
+          };
+        });
+        return true;
+      } finally {
+        vaultTransitionCount = Math.max(0, vaultTransitionCount - 1);
+        if (vaultTransitionCount === 0) {
+          set({ vaultTransitioning: false });
+        }
+      }
     },
 
     refreshTree: async () => {
@@ -2330,11 +2574,14 @@ export const useVaultStore = create<VaultState>((set, get) => {
       options?: {
         pane?: "primary" | "split";
         forceNewTab?: boolean;
+        allowNonEvictingOnBlock?: boolean;
         expectedVaultHash?: string | null;
         fallbackExternalId?: string | null;
       },
     ) => {
       const fallbackExternalId = options?.fallbackExternalId ?? null;
+      const allowNonEvictingOnBlock = Boolean(options?.allowNonEvictingOnBlock);
+      let effectiveForceNewTab = Boolean(options?.forceNewTab);
       const normPath = normalizeVaultPath(relPath);
       if (!normPath) {
         if (fallbackExternalId) {
@@ -2350,9 +2597,45 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       if (expectedVaultHash && capturedVaultHash !== expectedVaultHash) {
         if (fallbackExternalId) {
-          return get().openExternalById(fallbackExternalId, { pane: targetPane });
+          return get().openExternalById(fallbackExternalId, {
+            pane: targetPane,
+            allowNonEvictingOnBlock,
+          });
         }
         return null;
+      }
+
+      const statePreCheck = get();
+      if (
+        !statePreCheck.externalOwnershipVerified &&
+        statePreCheck.openTabs.some((t) => isExternalTab(t)) &&
+        capturedVaultHash
+      ) {
+        const verified = await ensureExternalOwnershipVerified(
+          capturedVaultGeneration,
+          capturedVaultHash,
+        );
+        if (
+          get().vaultGeneration !== capturedVaultGeneration ||
+          (expectedVaultHash && get().vaultHash !== expectedVaultHash)
+        ) {
+          if (fallbackExternalId) {
+            return get().openExternalById(fallbackExternalId, {
+              pane: targetPane,
+              allowNonEvictingOnBlock,
+            });
+          }
+          return null;
+        }
+        if (!verified) {
+          useEditorStore
+            .getState()
+            .showToast(
+              `Cannot open ${normPath}: unable to verify whether an open standalone file already owns this path.`,
+              "error",
+            );
+          return null;
+        }
       }
 
       const normLower = normPath.toLowerCase();
@@ -2378,25 +2661,28 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const leavingCheck = inspectLeavingTabForOpen(
         targetPane,
         normPath,
-        options?.forceNewTab,
+        effectiveForceNewTab,
+        allowNonEvictingOnBlock,
       );
       if (leavingCheck.blockedTab) {
-        if (fallbackExternalId) {
-          void closeExternalMarkdown(fallbackExternalId).catch(() => {});
+        if (allowNonEvictingOnBlock) {
+          effectiveForceNewTab = true;
+        } else {
+          return null;
         }
-        return null;
-      }
-      if (leavingCheck.flushTabId) {
+      } else if (leavingCheck.flushTabId) {
         const blockedAfterFlush = await flushLeavingTabForOpen(
           leavingCheck.flushTabId,
           leavingCheck.singlePageReplace,
           targetPane,
+          allowNonEvictingOnBlock,
         );
         if (blockedAfterFlush) {
-          if (fallbackExternalId) {
-            void closeExternalMarkdown(fallbackExternalId).catch(() => {});
+          if (allowNonEvictingOnBlock) {
+            effectiveForceNewTab = true;
+          } else {
+            return null;
           }
-          return null;
         }
       }
 
@@ -2405,7 +2691,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
         (expectedVaultHash && get().vaultHash !== expectedVaultHash)
       ) {
         if (fallbackExternalId) {
-          return get().openExternalById(fallbackExternalId, { pane: targetPane });
+          return get().openExternalById(fallbackExternalId, {
+            pane: targetPane,
+            allowNonEvictingOnBlock,
+          });
         }
         return null;
       }
@@ -2418,7 +2707,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             state,
             existing,
             targetPane,
-            options?.forceNewTab,
+            effectiveForceNewTab,
           ),
         );
         recordNavEntry(entryForTab(existing));
@@ -2444,6 +2733,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           if (fallbackExternalId && isVaultMismatch) {
             return get().openExternalById(fallbackExternalId, {
               pane: targetPane,
+              allowNonEvictingOnBlock,
             });
           }
           if (fallbackExternalId) {
@@ -2458,6 +2748,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
           if (fallbackExternalId) {
             return get().openExternalById(fallbackExternalId, {
               pane: targetPane,
+              allowNonEvictingOnBlock,
             });
           }
           return null;
@@ -2465,7 +2756,22 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (opened) {
           let finalTab: OpenNoteTab = opened;
           let blockedOwnerExternalId: string | null = null;
+          let committed = false;
+          let blockedUnverifiedOwnership = false;
           set((state) => {
+            if (
+              state.vaultGeneration !== capturedVaultGeneration ||
+              (expectedVaultHash && state.vaultHash !== expectedVaultHash)
+            ) {
+              return state;
+            }
+            if (
+              !state.externalOwnershipVerified &&
+              state.openTabs.some((t) => isExternalTab(t))
+            ) {
+              blockedUnverifiedOwnership = true;
+              return state;
+            }
             const blockedExtId =
               state.blockedVaultPaths[opened!.relPath.toLowerCase()] ??
               state.blockedVaultPaths[normLower];
@@ -2476,21 +2782,41 @@ export const useVaultStore = create<VaultState>((set, get) => {
               if (existingExt) {
                 blockedOwnerExternalId = blockedExtId;
                 finalTab = existingExt;
+                committed = true;
                 return buildOpenedTabPatch(
                   state,
                   existingExt,
                   targetPane,
-                  options?.forceNewTab,
+                  effectiveForceNewTab,
                 );
               }
             }
+            committed = true;
             return buildOpenedTabPatch(
               state,
               opened!,
               targetPane,
-              options?.forceNewTab,
+              effectiveForceNewTab,
             );
           });
+          if (!committed) {
+            if (blockedUnverifiedOwnership) {
+              useEditorStore
+                .getState()
+                .showToast(
+                  `Cannot open ${normPath}: unable to verify whether an open standalone file already owns this path.`,
+                  "error",
+                );
+              return null;
+            }
+            if (fallbackExternalId) {
+              return get().openExternalById(fallbackExternalId, {
+                pane: targetPane,
+                allowNonEvictingOnBlock,
+              });
+            }
+            return null;
+          }
           recordNavEntry(entryForTab(finalTab));
           if (
             fallbackExternalId &&
@@ -2499,9 +2825,6 @@ export const useVaultStore = create<VaultState>((set, get) => {
             void closeExternalMarkdown(fallbackExternalId).catch(() => {});
           }
           return finalTab;
-        }
-        if (fallbackExternalId) {
-          void closeExternalMarkdown(fallbackExternalId).catch(() => {});
         }
         return null;
       }
@@ -2525,6 +2848,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
               fellBackToExternal = true;
               return get().openExternalById(fallbackExternalId, {
                 pane: targetPane,
+                allowNonEvictingOnBlock,
               });
             }
             if (fallbackExternalId) {
@@ -2541,6 +2865,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
               fellBackToExternal = true;
               return get().openExternalById(fallbackExternalId, {
                 pane: targetPane,
+                allowNonEvictingOnBlock,
               });
             }
             return null;
@@ -2551,12 +2876,20 @@ export const useVaultStore = create<VaultState>((set, get) => {
           let resolvedTab: OpenNoteTab | null = null;
           let committed = false;
           let blockedOwnerExternalId: string | null = null;
+          let blockedUnverifiedOwnership = false;
 
           set((state) => {
             if (
               state.vaultGeneration !== capturedVaultGeneration ||
               (expectedVaultHash && state.vaultHash !== expectedVaultHash)
             ) {
+              return state;
+            }
+            if (
+              !state.externalOwnershipVerified &&
+              state.openTabs.some((t) => isExternalTab(t))
+            ) {
+              blockedUnverifiedOwnership = true;
               return state;
             }
             const blockedExtId =
@@ -2574,7 +2907,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
                   state,
                   existingExt,
                   targetPane,
-                  options?.forceNewTab,
+                  effectiveForceNewTab,
                 );
               }
             }
@@ -2586,7 +2919,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
                 state,
                 resolvedTab,
                 targetPane,
-                options?.forceNewTab,
+                effectiveForceNewTab,
               );
             }
 
@@ -2621,15 +2954,25 @@ export const useVaultStore = create<VaultState>((set, get) => {
               state,
               newTab,
               targetPane,
-              options?.forceNewTab,
+              effectiveForceNewTab,
             );
           });
 
           if (!committed) {
+            if (blockedUnverifiedOwnership) {
+              useEditorStore
+                .getState()
+                .showToast(
+                  `Cannot open ${normPath}: unable to verify whether an open standalone file already owns this path.`,
+                  "error",
+                );
+              return null;
+            }
             if (fallbackExternalId) {
               fellBackToExternal = true;
               return get().openExternalById(fallbackExternalId, {
                 pane: targetPane,
+                allowNonEvictingOnBlock,
               });
             }
             return null;
@@ -2657,17 +3000,24 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     openExternalById: async (
       externalId: string,
-      options?: { pane?: "primary" | "split" },
+      options?: {
+        pane?: "primary" | "split";
+        allowNonEvictingOnBlock?: boolean;
+      },
     ) => {
       if (!externalId) {
         return null;
       }
       const targetPane = options?.pane ?? get().focusedPane;
+      const allowNonEvictingOnBlock = Boolean(options?.allowNonEvictingOnBlock);
 
       const stateNow = get();
       const redirect = stateNow.promotedExternalRedirects[externalId];
       if (redirect && redirect.vaultGeneration === stateNow.vaultGeneration) {
-        return get().openNoteTab(redirect.relPath, { pane: targetPane });
+        return get().openNoteTab(redirect.relPath, {
+          pane: targetPane,
+          allowNonEvictingOnBlock,
+        });
       }
 
       const existing = stateNow.openTabs.find(
@@ -2705,7 +3055,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
             liveRedirect &&
             liveRedirect.vaultGeneration === stateAfterRead.vaultGeneration
           ) {
-            return get().openNoteTab(liveRedirect.relPath, { pane: targetPane });
+            return get().openNoteTab(liveRedirect.relPath, {
+              pane: targetPane,
+              allowNonEvictingOnBlock,
+            });
           }
           const tab = upsertExternalTabFromFile(file, targetPane);
           const liveAfterUpsert = get();
@@ -2737,23 +3090,40 @@ export const useVaultStore = create<VaultState>((set, get) => {
         if (processedOpenRequestIds.has(requestId)) {
           return [];
         }
-        processedOpenRequestIds.add(requestId);
-        if (processedOpenRequestIds.size > 500) {
-          const oldest = processedOpenRequestIds.values().next().value;
-          if (oldest !== undefined) {
-            processedOpenRequestIds.delete(oldest);
-          }
+        const existingFlight = inFlightOpenRequests.get(requestId);
+        if (existingFlight) {
+          return await existingFlight;
         }
       }
 
-      const targetPane = options?.pane ?? get().focusedPane;
-      const seenKeys = new Set<string>();
-      const openedTabs: OpenNoteTab[] = [];
-      const errors: string[] = [];
+      let workPromise!: Promise<OpenNoteTab[]>;
+      workPromise = (async (): Promise<OpenNoteTab[]> => {
+        const targetPane = options?.pane ?? get().focusedPane;
+        const seenKeys = new Set<string>();
+        const openedTabs: OpenNoteTab[] = [];
+        const errors: string[] = [];
 
-      try {
         for (const target of targets) {
           try {
+            if (target.kind === "external_focus") {
+              const dedupeKey = `ext:${target.external_id}`;
+              if (seenKeys.has(dedupeKey)) {
+                continue;
+              }
+              seenKeys.add(dedupeKey);
+
+              const tab = await get().openExternalById(target.external_id, {
+                pane: targetPane,
+                allowNonEvictingOnBlock: targets.length === 1,
+              });
+              if (tab) {
+                openedTabs.push(tab);
+              } else {
+                errors.push(`Unable to open standalone file ${target.external_id}.`);
+              }
+              continue;
+            }
+
             if (target.kind === "external_file") {
               const dedupeKey = `ext:${target.external_id}`;
               if (seenKeys.has(dedupeKey)) {
@@ -2773,6 +3143,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
                 });
                 if (tab) {
                   openedTabs.push(tab);
+                } else {
+                  errors.push(`Unable to open ${redirect.relPath}.`);
                 }
                 continue;
               }
@@ -2808,6 +3180,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
               });
               if (tab) {
                 openedTabs.push(tab);
+              } else {
+                errors.push(`Unable to open ${redirect.relPath}.`);
               }
               continue;
             }
@@ -2815,11 +3189,14 @@ export const useVaultStore = create<VaultState>((set, get) => {
             const tab = await get().openNoteTab(normRel, {
               pane: targetPane,
               forceNewTab: targets.length > 1,
+              allowNonEvictingOnBlock: targets.length === 1,
               expectedVaultHash: target.vault_hash,
               fallbackExternalId: target.fallback_external_id,
             });
             if (tab) {
               openedTabs.push(tab);
+            } else {
+              errors.push(`Unable to open ${normRel}.`);
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -2829,21 +3206,39 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
         if (errors.length > 0) {
           if (openedTabs.length === 0 && targets.length > 0) {
-            if (requestId !== undefined) {
-              processedOpenRequestIds.delete(requestId);
-            }
             throw new Error(errors.join("; "));
           }
           useEditorStore.getState().showToast(errors[0], "error");
         }
 
-        return openedTabs;
-      } catch (err) {
-        if (requestId !== undefined) {
-          processedOpenRequestIds.delete(requestId);
+        if (
+          requestId !== undefined &&
+          inFlightOpenRequests.get(requestId) === workPromise
+        ) {
+          processedOpenRequestIds.add(requestId);
+          if (processedOpenRequestIds.size > 500) {
+            const oldest = processedOpenRequestIds.values().next().value;
+            if (oldest !== undefined) {
+              processedOpenRequestIds.delete(oldest);
+            }
+          }
         }
-        throw err;
+
+        return openedTabs;
+      })();
+
+      if (requestId !== undefined) {
+        inFlightOpenRequests.set(requestId, workPromise);
+        try {
+          return await workPromise;
+        } finally {
+          if (inFlightOpenRequests.get(requestId) === workPromise) {
+            inFlightOpenRequests.delete(requestId);
+          }
+        }
       }
+
+      return workPromise;
     },
 
     openVirtualParentTab: async (
@@ -3070,6 +3465,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
           navCurrent: nextNavCurrent,
           navBackStack: nextNavBackStack,
           blockedVaultPaths: nextBlocked,
+          externalOwnershipVerified: nextTabs.some((t) => isExternalTab(t))
+            ? state.externalOwnershipVerified
+            : true,
         };
       });
 
@@ -3171,11 +3569,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
     navigateForward: async () => enqueueNavigationStep("forward"),
 
     markTabDirty: (tabIdOrPath: string, nextContent: string) => {
-      const idx = findTabIndex(get().openTabs, tabIdOrPath);
+      const stateBefore = get();
+      const idx = findTabIndex(stateBefore.openTabs, tabIdOrPath);
       if (idx === -1) {
         return;
       }
-      const existing = get().openTabs[idx];
+      const existing = stateBefore.openTabs[idx];
+      if (stateBefore.vaultTransitioning && !isExternalTab(existing)) {
+        return;
+      }
       if (!existing.isDirty && nextContent === existing.savedContent) {
         return;
       }
@@ -3270,11 +3672,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     reloadTabFromDisk: async (tabIdOrPath: string) => {
-      const idx = findTabIndex(get().openTabs, tabIdOrPath);
+      const stateBefore = get();
+      const idx = findTabIndex(stateBefore.openTabs, tabIdOrPath);
       if (idx === -1) {
         return;
       }
-      const target = get().openTabs[idx];
+      const target = stateBefore.openTabs[idx];
+      const capturedRevision = target.contentRevision ?? 0;
+      const capturedVaultGeneration = stateBefore.vaultGeneration;
+      const capturedVaultHash = stateBefore.vaultHash;
       clearTimerForTab(target.id);
 
       if (isExternalTab(target) && target.externalId) {
@@ -3285,7 +3691,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
           diskFile.content,
         );
         let applied = false;
+        let skippedDueToEdit = false;
+        const now = Date.now();
         set((state) => {
+          let mutated = false;
           const nextTabs = state.openTabs.map((t) => {
             if (
               t.id !== target.id ||
@@ -3294,7 +3703,24 @@ export const useVaultStore = create<VaultState>((set, get) => {
             ) {
               return t;
             }
+            if ((t.contentRevision ?? 0) !== capturedRevision) {
+              skippedDueToEdit = true;
+              if (t.conflict !== null) {
+                mutated = true;
+                return {
+                  ...t,
+                  conflict: {
+                    diskContent: diskFile.content,
+                    diskHash: diskFile.hash,
+                    diskMtimeMs: diskFile.mtime_ms,
+                    detectedAt: now,
+                  },
+                };
+              }
+              return t;
+            }
             applied = true;
+            mutated = true;
             return {
               ...t,
               externalPath: diskFile.abs_path,
@@ -3315,8 +3741,19 @@ export const useVaultStore = create<VaultState>((set, get) => {
               contentRevision: (t.contentRevision ?? 0) + 1,
             };
           });
-          return applied ? { openTabs: nextTabs, lastFsSyncAt: Date.now() } : state;
+          if (!mutated) {
+            return state;
+          }
+          return applied
+            ? { openTabs: nextTabs, lastFsSyncAt: now }
+            : { openTabs: nextTabs };
         });
+        if (skippedDueToEdit) {
+          useEditorStore
+            .getState()
+            .showToast("Reload skipped because you edited the file.", "info");
+          return;
+        }
         if (applied) {
           const live = get();
           if (
@@ -3337,35 +3774,76 @@ export const useVaultStore = create<VaultState>((set, get) => {
           // Non-fatal outside Tauri or if snapshot fails
         }
       }
+      if (
+        get().vaultGeneration !== capturedVaultGeneration ||
+        get().vaultHash !== capturedVaultHash
+      ) {
+        return;
+      }
       const diskNote = await readNoteFile(target.relPath);
       const chrome = extractNoteChrome(target.relPath, diskNote.content);
 
+      let applied = false;
+      let skippedDueToEdit = false;
+      const now = Date.now();
       set((state) => {
-        const nextTabs = state.openTabs.map((t) =>
-          t.id === target.id
-            ? {
+        if (
+          state.vaultGeneration !== capturedVaultGeneration ||
+          state.vaultHash !== capturedVaultHash
+        ) {
+          return state;
+        }
+        let mutated = false;
+        const nextTabs = state.openTabs.map((t) => {
+          if (t.id !== target.id || isExternalTab(t)) {
+            return t;
+          }
+          if ((t.contentRevision ?? 0) !== capturedRevision) {
+            skippedDueToEdit = true;
+            if (t.conflict !== null) {
+              mutated = true;
+              return {
                 ...t,
-                title: chrome.title,
-                icon: chrome.icon,
-                cover: chrome.cover,
-                fullWidth: chrome.fullWidth,
-                content: diskNote.content,
-                savedContent: diskNote.content,
-                diskHash: diskNote.hash,
-                diskMtimeMs: diskNote.mtime_ms,
-                isDirty: false,
-                isSaving: false,
-                saveError: null,
-                conflict: null,
-                deletedOnDisk: false,
-                isVirtual: false,
-                contentRevision: (t.contentRevision ?? 0) + 1,
-              }
-            : t,
-        );
+                conflict: {
+                  diskContent: diskNote.content,
+                  diskHash: diskNote.hash,
+                  diskMtimeMs: diskNote.mtime_ms,
+                  detectedAt: now,
+                },
+              };
+            }
+            return t;
+          }
+          applied = true;
+          mutated = true;
+          return {
+            ...t,
+            title: chrome.title,
+            icon: chrome.icon,
+            cover: chrome.cover,
+            fullWidth: chrome.fullWidth,
+            content: diskNote.content,
+            savedContent: diskNote.content,
+            diskHash: diskNote.hash,
+            diskMtimeMs: diskNote.mtime_ms,
+            isDirty: false,
+            isSaving: false,
+            saveError: null,
+            conflict: null,
+            deletedOnDisk: false,
+            isVirtual: false,
+            contentRevision: (t.contentRevision ?? 0) + 1,
+          };
+        });
+        if (!mutated) {
+          return state;
+        }
+        if (!applied) {
+          return { openTabs: nextTabs };
+        }
         return {
           openTabs: nextTabs,
-          lastFsSyncAt: Date.now(),
+          lastFsSyncAt: now,
           notesCatalog: mergeNotesCatalog(
             state.tree,
             [],
@@ -3374,6 +3852,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
           ),
         };
       });
+      if (skippedDueToEdit) {
+        useEditorStore
+          .getState()
+          .showToast("Reload skipped because you edited the file.", "info");
+      }
     },
 
     applyRestoredNote: (tabIdOrPath: string, restored: NoteFileContent) => {

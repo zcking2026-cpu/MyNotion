@@ -296,11 +296,16 @@ export type MarkdownOpenTarget =
     }
   | ({
       kind: "external_file";
-    } & ExternalMarkdownFile);
+    } & ExternalMarkdownFile)
+  | {
+      kind: "external_focus";
+      external_id: string;
+    };
 
 export interface PendingOpenEnvelope {
   request_id: number;
   targets: MarkdownOpenTarget[];
+  notices?: string[];
 }
 
 export interface RegisterOpenListenerResult {

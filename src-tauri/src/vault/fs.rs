@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 const STREAM_HASH_BUF_SIZE: usize = 64 * 1024;
+const MAX_UNIQUE_NOTE_ATTEMPTS: usize = 10_000;
 
 pub const ALLOWED_ASSET_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "mp4", "webm", "mov", "m4v", "ogg", "ogv",
@@ -320,13 +321,7 @@ impl VaultFs {
         stem
     }
 
-    /// Allocate a collision-free `.md` path under `dir_rel` derived from `title`,
-    /// appending `-2.md`, `-3.md`, etc. when an existing entry occupies the slot.
-    pub fn allocate_unique_note_path(
-        &self,
-        dir_rel: &str,
-        title: &str,
-    ) -> Result<String, VaultError> {
+    fn validate_note_target_dir(&self, dir_rel: &str) -> Result<(PathBuf, String), VaultError> {
         let (dir_abs, dir_norm) = self.resolve_safe(dir_rel)?;
         if dir_norm
             .split('/')
@@ -344,7 +339,10 @@ impl VaultFs {
                 )));
             }
         }
+        Ok((dir_abs, dir_norm))
+    }
 
+    fn normalize_note_stem(title: &str) -> String {
         let mut stem = Self::sanitize_filename(title);
         if stem.to_ascii_lowercase().ends_with(".md") && stem.len() > 3 {
             let without_ext = stem[..stem.len() - 3]
@@ -354,6 +352,18 @@ impl VaultFs {
                 stem = without_ext;
             }
         }
+        stem
+    }
+
+    /// Allocate a collision-free `.md` path under `dir_rel` derived from `title`,
+    /// appending `-2.md`, `-3.md`, etc. when an existing entry occupies the slot.
+    pub fn allocate_unique_note_path(
+        &self,
+        dir_rel: &str,
+        title: &str,
+    ) -> Result<String, VaultError> {
+        let (dir_abs, dir_norm) = self.validate_note_target_dir(dir_rel)?;
+        let stem = Self::normalize_note_stem(title);
 
         let mut candidate_index: usize = 1;
         loop {
@@ -372,6 +382,130 @@ impl VaultFs {
             }
             candidate_index += 1;
         }
+    }
+
+    /// Create a new note atomically under `target_dir_rel` using create-only publication
+    /// (`hard_link` from an fsynced sibling temp file, falling back to `create_new` on
+    /// filesystems without hard-link support) so an existing Vault note is never overwritten.
+    /// On `AlreadyExists`, automatically advances to `<stem>-2.md`, `<stem>-3.md`, ...
+    /// up to a safe cap and returns `(published_rel_path, write_receipt)`.
+    pub fn create_note_atomic_unique(
+        &self,
+        target_dir_rel: &str,
+        base_stem: &str,
+        content: &str,
+    ) -> Result<(String, WriteReceipt), VaultError> {
+        self.create_note_atomic_unique_with_before_link(
+            target_dir_rel,
+            base_stem,
+            content,
+            |_, _| {},
+        )
+    }
+
+    pub(crate) fn create_note_atomic_unique_with_before_link<F>(
+        &self,
+        target_dir_rel: &str,
+        base_stem: &str,
+        content: &str,
+        mut before_link: F,
+    ) -> Result<(String, WriteReceipt), VaultError>
+    where
+        F: FnMut(&str, &str),
+    {
+        let (dir_abs, dir_norm) = self.validate_note_target_dir(target_dir_rel)?;
+        std::fs::create_dir_all(&dir_abs)?;
+        let stem = Self::normalize_note_stem(base_stem);
+
+        let bytes = content.as_bytes();
+        let hash = sha256_hex(bytes);
+
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir_abs.join(format!(".mynotion-tmp-{}-{seq}.tmp", std::process::id()));
+        let _tmp_guard = TempFileGuard(tmp_path.clone());
+
+        {
+            let mut tmp_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            tmp_file.write_all(bytes)?;
+            tmp_file.flush()?;
+            tmp_file.sync_all()?;
+        }
+
+        for candidate_index in 1..=MAX_UNIQUE_NOTE_ATTEMPTS {
+            let filename = if candidate_index == 1 {
+                format!("{stem}.md")
+            } else {
+                format!("{stem}-{candidate_index}.md")
+            };
+            let candidate_rel = if dir_norm.is_empty() {
+                filename.clone()
+            } else {
+                format!("{dir_norm}/{filename}")
+            };
+            let candidate_abs = dir_abs.join(&filename);
+
+            if std::fs::symlink_metadata(&candidate_abs).is_ok() {
+                continue;
+            }
+
+            before_link(&candidate_rel, &hash);
+
+            match std::fs::hard_link(&tmp_path, &candidate_abs) {
+                Ok(()) => {
+                    let meta = std::fs::metadata(&candidate_abs)?;
+                    let receipt = WriteReceipt {
+                        rel_path: candidate_rel.clone(),
+                        hash,
+                        mtime_ms: metadata_mtime_ms(&meta),
+                    };
+                    return Ok((candidate_rel, receipt));
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err)
+                    if err.kind() == ErrorKind::Unsupported
+                        || (cfg!(windows)
+                            && matches!(err.raw_os_error(), Some(1) | Some(50))) =>
+                {
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&candidate_abs)
+                    {
+                        Ok(mut file) => {
+                            if let Err(io_err) = file
+                                .write_all(bytes)
+                                .and_then(|_| file.flush())
+                                .and_then(|_| file.sync_all())
+                            {
+                                drop(file);
+                                let _ = std::fs::remove_file(&candidate_abs);
+                                return Err(VaultError::Io(io_err));
+                            }
+                            drop(file);
+                            let meta = std::fs::metadata(&candidate_abs)?;
+                            let receipt = WriteReceipt {
+                                rel_path: candidate_rel.clone(),
+                                hash,
+                                mtime_ms: metadata_mtime_ms(&meta),
+                            };
+                            return Ok((candidate_rel, receipt));
+                        }
+                        Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                            continue;
+                        }
+                        Err(create_err) => return Err(VaultError::Io(create_err)),
+                    }
+                }
+                Err(err) => return Err(VaultError::Io(err)),
+            }
+        }
+
+        Err(VaultError::AlreadyExists(format!(
+            "failed to allocate unique note name for '{stem}' after {MAX_UNIQUE_NOTE_ATTEMPTS} attempts"
+        )))
     }
 
     /// Save binary image/media asset bytes into Vault-root `assets/` and return both
@@ -990,6 +1124,14 @@ fn stream_sha256_and_len(reader: &mut impl Read) -> Result<(String, u64), VaultE
     Ok((out, total_len))
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn write_bytes_atomic(abs: &Path, bytes: &[u8]) -> Result<i64, VaultError> {
     write_file_atomically_via_tmp(abs, |file| file.write_all(bytes))
 }
@@ -1554,5 +1696,65 @@ mod tests {
         let (hash, len) = stream_sha256_and_len(&mut reader).unwrap();
         assert_eq!(len, 11);
         assert_eq!(hash, sha256_hex(b"hello world"));
+    }
+
+    #[test]
+    fn test_create_note_atomic_unique_advances_on_existing_and_raced_collision() {
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+
+        let (p1, r1) = vault
+            .create_note_atomic_unique("Imported", "Meeting", "# Existing 1\n")
+            .unwrap();
+        assert_eq!(p1, "Imported/Meeting.md");
+        assert_eq!(r1.rel_path, "Imported/Meeting.md");
+        assert_eq!(r1.hash, sha256_hex(b"# Existing 1\n"));
+        assert!(r1.mtime_ms > 0);
+
+        // Existing primary slot must remain untouched and advance to -2.md.
+        let (p2, r2) = vault
+            .create_note_atomic_unique("Imported", "Meeting", "# Second Copy\n")
+            .unwrap();
+        assert_eq!(p2, "Imported/Meeting-2.md");
+        assert_eq!(r2.rel_path, "Imported/Meeting-2.md");
+        assert_eq!(vault.read_note("Imported/Meeting.md").unwrap().content, "# Existing 1\n");
+        assert_eq!(vault.read_note("Imported/Meeting-2.md").unwrap().content, "# Second Copy\n");
+
+        // Simulate a concurrent race creating -3.md right before hard_link publishes it:
+        // create-only hard_link must fail with AlreadyExists and advance to -4.md without overwrite.
+        let raced_abs = vault.root().join("Imported").join("Meeting-3.md");
+        let mut raced = false;
+        let (p4, r4) = vault
+            .create_note_atomic_unique_with_before_link(
+                "Imported",
+                "Meeting",
+                "# Fourth Copy\n",
+                |cand_rel, _| {
+                    if !raced && cand_rel == "Imported/Meeting-3.md" {
+                        raced = true;
+                        std::fs::write(&raced_abs, "# Raced Concurrent Note\n").unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        assert!(raced);
+        assert_eq!(p4, "Imported/Meeting-4.md");
+        assert_eq!(r4.rel_path, "Imported/Meeting-4.md");
+        assert_eq!(
+            vault.read_note("Imported/Meeting-3.md").unwrap().content,
+            "# Raced Concurrent Note\n"
+        );
+        assert_eq!(
+            vault.read_note("Imported/Meeting-4.md").unwrap().content,
+            "# Fourth Copy\n"
+        );
+
+        // Temp staging files must always be cleaned up.
+        let leftovers: Vec<_> = std::fs::read_dir(vault.root().join("Imported"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".mynotion-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files found: {leftovers:?}");
     }
 }

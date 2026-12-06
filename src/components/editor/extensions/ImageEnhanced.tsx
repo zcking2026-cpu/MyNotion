@@ -16,15 +16,23 @@ import { useEditorStore } from "../../../stores/editorStore";
 import { insertOrFocusParagraphAfter } from "./TrailingBlockInteraction";
 
 const EXTERNAL_MEDIA_CACHE = new Map<string, string>();
+const EXTERNAL_MEDIA_CACHE_GEN = new Map<string, number>();
+let externalMediaGlobalClearGen = 0;
 
 /**
  * Clears cached external media asset URLs for a given `externalId`, or all entries when omitted.
  */
 export function clearExternalMediaCache(externalId?: string): void {
   if (externalId === undefined) {
+    externalMediaGlobalClearGen += 1;
     EXTERNAL_MEDIA_CACHE.clear();
+    EXTERNAL_MEDIA_CACHE_GEN.clear();
     return;
   }
+  EXTERNAL_MEDIA_CACHE_GEN.set(
+    externalId,
+    (EXTERNAL_MEDIA_CACHE_GEN.get(externalId) ?? 0) + 1,
+  );
   const prefix = `${externalId}\0`;
   for (const key of EXTERNAL_MEDIA_CACHE.keys()) {
     if (key.startsWith(prefix)) {
@@ -64,6 +72,8 @@ export async function fetchAndCacheExternalMediaUrl(
   if (cached) {
     return cached;
   }
+  const capturedGlobalGen = externalMediaGlobalClearGen;
+  const capturedIdGen = EXTERNAL_MEDIA_CACHE_GEN.get(externalId) ?? 0;
   const resolvedPath = await resolveExternalMediaAsset(externalId, trimmed);
   if (!resolvedPath) {
     throw new Error("Resolved external media path is empty.");
@@ -71,7 +81,12 @@ export async function fetchAndCacheExternalMediaUrl(
   const finalUrl = isTauriRuntime()
     ? convertFileSrc(resolvedPath)
     : resolvedPath;
-  EXTERNAL_MEDIA_CACHE.set(cacheKey, finalUrl);
+  if (
+    externalMediaGlobalClearGen === capturedGlobalGen &&
+    (EXTERNAL_MEDIA_CACHE_GEN.get(externalId) ?? 0) === capturedIdGen
+  ) {
+    EXTERNAL_MEDIA_CACHE.set(cacheKey, finalUrl);
+  }
   return finalUrl;
 }
 

@@ -1318,7 +1318,7 @@ function findClosingDoubleDelimiter(
 function parseMarkdownLinkAt(
   text: string,
   start: number,
-): { label: string; href: string; nextPos: number } | null {
+): { label: string; href: string; title: string | null; nextPos: number } | null {
   if (text[start] !== "[" || text.startsWith("[^", start)) {
     return null;
   }
@@ -1396,11 +1396,14 @@ function parseMarkdownLinkAt(
   }
 
   let href = rawInside;
+  let title: string | null = null;
   const titleMatch = rawInside.match(
-    /^([\s\S]+?)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')$/,
+    /^([\s\S]+?)\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')$/,
   );
   if (titleMatch) {
     href = titleMatch[1].trim();
+    const rawTitle = titleMatch[2] ?? titleMatch[3] ?? null;
+    title = rawTitle !== null ? rawTitle.replace(/\\(["'\\])/g, "$1") : null;
   }
   if (href.startsWith("<") && href.endsWith(">") && href.length >= 2) {
     href = href.slice(1, -1);
@@ -1409,7 +1412,7 @@ function parseMarkdownLinkAt(
     return null;
   }
 
-  return { label, href, nextPos: p + 1 };
+  return { label, href, title, nextPos: p + 1 };
 }
 
 export function parseInline(
@@ -1546,10 +1549,13 @@ export function parseInline(
       const link = parseMarkdownLinkAt(text, i);
       if (link) {
         flushPlain();
+        const linkAttrs = link.title
+          ? { href: link.href, title: link.title }
+          : { href: link.href };
         out.push(
           ...parseInline(link.label, [
             ...activeMarks,
-            { type: "link", attrs: { href: link.href } },
+            { type: "link", attrs: linkAttrs },
           ]),
         );
         i = link.nextPos;

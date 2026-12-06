@@ -34,6 +34,7 @@ import {
   ensureTrailingParagraphAndFocus,
   HEADING_FOLD_PLUGIN_KEY,
 } from "./extensions";
+import { extractHeadingsWithFold } from "./extensions/HeadingFold";
 import type { ImageEnhancedStorage } from "./extensions/ImageEnhanced";
 import type { VideoNodeStorage } from "./extensions/VideoNode";
 import type {
@@ -510,8 +511,54 @@ export function NotionEditor({
       if (editor.isDestroyed) {
         return;
       }
+      let resolvedHeadingPos = heading.pos;
+      const foldState = HEADING_FOLD_PLUGIN_KEY.getState(editor.state);
+      if (foldState && foldState.collapsedIds.size > 0) {
+        const docHeadings = extractHeadingsWithFold(
+          editor.state.doc,
+          foldState.collapsedIds,
+        );
+        let targetIdx = docHeadings.findIndex((h) => h.pos === heading.pos);
+        if (targetIdx === -1) {
+          targetIdx = docHeadings.findIndex((h) => h.id === heading.id);
+        }
+
+        const coveringIds: string[] = [];
+        if (targetIdx !== -1) {
+          resolvedHeadingPos = docHeadings[targetIdx].pos;
+          let minLevel = docHeadings[targetIdx].level;
+          for (let i = targetIdx - 1; i >= 0; i -= 1) {
+            const ancestor = docHeadings[i];
+            if (ancestor.level < minLevel) {
+              if (ancestor.collapsed) {
+                coveringIds.push(ancestor.id);
+              }
+              minLevel = ancestor.level;
+            }
+          }
+        } else {
+          let minLevel = heading.level;
+          for (let i = docHeadings.length - 1; i >= 0; i -= 1) {
+            const ancestor = docHeadings[i];
+            if (ancestor.pos < heading.pos && ancestor.level < minLevel) {
+              if (ancestor.collapsed) {
+                coveringIds.push(ancestor.id);
+              }
+              minLevel = ancestor.level;
+            }
+          }
+        }
+
+        if (coveringIds.length > 0) {
+          editor.view.dispatch(
+            editor.state.tr
+              .setMeta(HEADING_FOLD_PLUGIN_KEY, { unfoldIds: coveringIds })
+              .setMeta("addToHistory", false),
+          );
+        }
+      }
       const targetPos = Math.min(
-        Math.max(0, heading.pos + 1),
+        Math.max(0, resolvedHeadingPos + 1),
         editor.state.doc.content.size,
       );
       try {

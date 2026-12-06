@@ -2417,4 +2417,142 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       block: "start",
     });
   });
+
+  it("F-006 & F-007 & F-005 UI: Split preview chrome stays on debounced previewRaw snapshot, Split grid uses @container + @[760px]:grid-cols-2, and vaultTransitioning sets Vault editors readOnly while keeping external editable", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+
+    const vaultTab: OpenNoteTab = {
+      id: "tab-split-chrome",
+      sourceKind: "vault",
+      relPath: "Specs/Design.md",
+      title: "Original Snapshot Title",
+      icon: null,
+      cover: "gradient:mist",
+      fullWidth: false,
+      content:
+        "---\ntitle: Original Snapshot Title\ncover: gradient:mist\n---\n\nOld body\n",
+      savedContent:
+        "---\ntitle: Original Snapshot Title\ncover: gradient:mist\n---\n\nOld body\n",
+      diskHash: "h-sc-1",
+      diskMtimeMs: 1000,
+      isDirty: false,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+      contentRevision: 0,
+    };
+
+    const extTab: OpenNoteTab = {
+      id: "tab-ext-frozen-check",
+      sourceKind: "external",
+      externalId: "ext-fc-1",
+      externalPath: "C:/Desktop/Free.md",
+      relPath: "external:ext-fc-1",
+      title: "Free",
+      icon: null,
+      cover: null,
+      fullWidth: false,
+      content: "# Free External\n",
+      savedContent: "# Free External\n",
+      diskHash: "h-fc-1",
+      diskMtimeMs: 1000,
+      isDirty: false,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+      contentRevision: 0,
+    };
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault",
+      vaultHash: "vh-split-chrome",
+      openTabs: [vaultTab, extTab],
+      activeTabId: vaultTab.id,
+      splitTabId: extTab.id,
+      focusedPane: "primary",
+      vaultTransitioning: false,
+    });
+    useEditorStore.setState({
+      editorViewMode: "split",
+      sidebarOpen: true,
+      rightDrawerOpen: false,
+    });
+
+    const { container } = render(<WorkspaceLayout />);
+
+    // 1. F-007: Individual note pane wrapper uses @container and Split grid uses @[760px]:grid-cols-2 (not lg:grid-cols-2)
+    const splitGrids = screen.getAllByTestId("markdown-split-grid");
+    expect(splitGrids.length).toBe(2);
+    const primarySplitGrid = splitGrids[0];
+    expect(primarySplitGrid.className).toContain("@[760px]:grid-cols-2");
+    expect(primarySplitGrid.className).toContain("@[760px]:divide-x");
+    expect(primarySplitGrid.className).toContain("@[760px]:divide-y-0");
+    expect(primarySplitGrid.className).not.toContain("lg:grid-cols-2");
+    const primaryPaneSection = primarySplitGrid.closest("section");
+    expect(primaryPaneSection?.className).toContain("@container");
+
+    // 2. F-006: Live tab metadata updates ahead of 150ms debounce MUST NOT leak into preview chrome
+    const sourceEditors = screen.getAllByLabelText(
+      "Markdown source editor",
+    ) as HTMLTextAreaElement[];
+    const primarySource = sourceEditors[0];
+    const primaryPreviewPane = screen.getAllByTestId("split-preview-pane")[0];
+
+    expect(primaryPreviewPane.querySelector("h1")?.textContent).toBe(
+      "Original Snapshot Title",
+    );
+    expect(primaryPreviewPane.innerHTML).toContain("linear-gradient(135deg, rgb(242, 243, 245)");
+
+    vi.useFakeTimers();
+    // Change frontmatter to remove cover, switch to fullWidth, and replace title via H1 only (no fm title)
+    const nextRaw = "---\nstatus: updated\nfullWidth: true\n---\n\n# Live H1 Title\n\nUpdated body\n";
+    fireEvent.change(primarySource, { target: { value: nextRaw } });
+
+    // Live tab updated immediately, but before 150ms debounce preview chrome MUST remain on snapshot!
+    expect(useVaultStore.getState().openTabs[0].title).toBe("Live H1 Title");
+    expect(useVaultStore.getState().openTabs[0].cover).toBeNull();
+    expect(useVaultStore.getState().openTabs[0].fullWidth).toBe(true);
+
+    expect(primaryPreviewPane.querySelector("h1")?.textContent).toBe(
+      "Original Snapshot Title",
+    );
+    expect(primaryPreviewPane.innerHTML).toContain("linear-gradient(135deg, rgb(242, 243, 245)");
+    expect(primaryPreviewPane.innerHTML).toContain("max-w-[680px]");
+
+    // After 150ms debounce, preview chrome updates atomically with previewRaw!
+    await act(async () => {
+      vi.advanceTimersByTime(160);
+    });
+    expect(primaryPreviewPane.querySelector("h1")?.textContent).toBe(
+      "Live H1 Title",
+    );
+    expect(primaryPreviewPane.innerHTML).not.toContain("linear-gradient(135deg, rgb(242, 243, 245)");
+    expect(primaryPreviewPane.innerHTML).not.toContain("max-w-[680px]");
+    vi.useRealTimers();
+
+    // 3. F-005 UI: When vaultTransitioning=true, Vault pane editor becomes readOnly while external pane stays editable
+    const externalSource = sourceEditors[1];
+    expect(primarySource.readOnly).toBe(false);
+    expect(externalSource.readOnly).toBe(false);
+
+    act(() => {
+      useVaultStore.setState({ vaultTransitioning: true });
+    });
+    expect(primarySource.readOnly).toBe(true);
+    expect(externalSource.readOnly).toBe(false);
+    expect(container.querySelectorAll("section").length).toBe(2);
+
+    act(() => {
+      useVaultStore.setState({ vaultTransitioning: false });
+    });
+    expect(primarySource.readOnly).toBe(false);
+  });
 });

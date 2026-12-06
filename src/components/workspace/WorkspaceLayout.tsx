@@ -23,7 +23,6 @@ import {
   DEFAULT_AI_WORKSPACE_SHORTCUT,
   matchesShortcut,
 } from "../../lib/shortcuts";
-import { parseFrontmatter } from "../../lib/markdown";
 import {
   forceCloseWindow,
   isTauriRuntime,
@@ -42,6 +41,7 @@ import {
 import { useInNoteAiStore } from "../../stores/inNoteAiStore";
 import { useMcpStore } from "../../stores/mcpStore";
 import {
+  extractNoteChrome,
   normalizeVaultPath,
   type OpenNoteTab,
   useVaultStore,
@@ -129,6 +129,7 @@ interface EditorPaneViewProps {
   hasWorkspaceSplit: boolean;
   editorViewMode: EditorViewMode;
   vaultPath: string | null;
+  vaultTransitioning: boolean;
   notesCatalog: NoteSummary[];
   addPropertySignal: number;
   renderDatabaseBlock?: WorkspaceLayoutProps["renderDatabaseBlock"];
@@ -165,6 +166,7 @@ function EditorPaneView({
   hasWorkspaceSplit,
   editorViewMode,
   vaultPath,
+  vaultTransitioning,
   notesCatalog,
   addPropertySignal,
   renderDatabaseBlock,
@@ -186,6 +188,7 @@ function EditorPaneView({
   onEditorReady,
 }: EditorPaneViewProps) {
   const isExternal = tab.sourceKind === "external";
+  const isVaultFrozen = vaultTransitioning && !isExternal;
   const displayLabel = isExternal ? (tab.externalPath ?? tab.title) : tab.relPath;
   const previewScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -225,21 +228,28 @@ function EditorPaneView({
     };
   }, [editorViewMode, pane, tab.id]);
 
-  const previewTab = useMemo(
-    () => ({ ...tab, content: previewRaw }),
-    [tab, previewRaw],
+  const previewFallbackPath = isExternal
+    ? (tab.externalPath ?? tab.relPath)
+    : tab.relPath;
+
+  const previewChrome = useMemo(
+    () => extractNoteChrome(previewFallbackPath, previewRaw),
+    [previewFallbackPath, previewRaw],
   );
 
-  const previewFullWidth = useMemo(() => {
-    const parsed = parseFrontmatter(previewRaw);
-    if (
-      parsed.frontmatterRaw !== null &&
-      typeof parsed.frontmatter.fullWidth === "boolean"
-    ) {
-      return parsed.frontmatter.fullWidth;
-    }
-    return tab.fullWidth;
-  }, [previewRaw, tab.fullWidth]);
+  const previewTab = useMemo<OpenNoteTab>(
+    () => ({
+      ...tab,
+      content: previewRaw,
+      title: previewChrome.title,
+      icon: previewChrome.icon,
+      cover: previewChrome.cover,
+      fullWidth: previewChrome.fullWidth,
+    }),
+    [tab, previewRaw, previewChrome],
+  );
+
+  const previewFullWidth = previewChrome.fullWidth;
 
   const handleSourceScrollRatio = useCallback((ratio: number) => {
     const el = previewScrollRef.current;
@@ -298,7 +308,7 @@ function EditorPaneView({
   return (
     <section
       onMouseDown={() => onFocusPane(pane)}
-      className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--mn-bg)] ${
+      className={`@container flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--mn-bg)] ${
         hasWorkspaceSplit && isFocused
           ? "ring-1 ring-inset ring-[var(--mn-accent)]/20"
           : ""
@@ -403,15 +413,20 @@ function EditorPaneView({
           <MarkdownSourceEditor
             value={tab.content}
             onChange={(nextRaw) => onMarkDirty(tab.id, nextRaw)}
+            readOnly={isVaultFrozen}
             className="min-h-0 flex-1"
           />
         </div>
       ) : editorViewMode === "split" ? (
-        <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--mn-border)] overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+        <div
+          data-testid="markdown-split-grid"
+          className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--mn-border)] overflow-hidden @[760px]:grid-cols-2 @[760px]:divide-x @[760px]:divide-y-0"
+        >
           <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
             <MarkdownSourceEditor
               value={tab.content}
               onChange={(nextRaw) => onMarkDirty(tab.id, nextRaw)}
+              readOnly={isVaultFrozen}
               onScrollRatioChange={handleSourceScrollRatio}
               className="h-full min-h-0 rounded-none border-0"
             />
@@ -475,6 +490,7 @@ function EditorPaneView({
               externalId={isExternal ? (tab.externalId ?? null) : null}
               initialRaw={tab.content}
               notesCatalog={isExternal ? [] : notesCatalog}
+              readOnly={isVaultFrozen}
               onContentChange={(nextRaw) => onMarkDirty(tab.id, nextRaw)}
               onOpenWikilink={(target) => onOpenWikilink(target, pane, tab)}
               onTriggerInlineAi={(trigger) =>
@@ -586,6 +602,7 @@ export function WorkspaceLayout({
 
   const vaultPath = useVaultStore((s) => s.vaultPath);
   const vaultHash = useVaultStore((s) => s.vaultHash);
+  const vaultTransitioning = useVaultStore((s) => s.vaultTransitioning);
   const openTabs = useVaultStore((s) => s.openTabs);
   const activeTabId = useVaultStore((s) => s.activeTabId);
   const splitTabId = useVaultStore((s) => s.splitTabId);
@@ -1820,6 +1837,7 @@ export function WorkspaceLayout({
       hasWorkspaceSplit={Boolean(splitTab)}
       editorViewMode={editorViewMode}
       vaultPath={vaultPath}
+      vaultTransitioning={vaultTransitioning}
       notesCatalog={notesCatalog}
       addPropertySignal={
         addPropertyRequest[pane]?.tabId === tab.id

@@ -55,12 +55,23 @@ pub enum MarkdownOpenTarget {
         hash: String,
         mtime_ms: i64,
     },
+    ExternalFocus {
+        external_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingOpenEnvelope {
     pub request_id: u64,
     pub targets: Vec<MarkdownOpenTarget>,
+    #[serde(default)]
+    pub notices: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestMarkdownReport {
+    pub targets: Vec<MarkdownOpenTarget>,
+    pub notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,13 +165,25 @@ impl OpenDeliveryState {
         &mut self,
         targets: Vec<MarkdownOpenTarget>,
     ) -> Option<(PendingOpenEnvelope, bool)> {
-        if targets.is_empty() {
+        self.enqueue_with_notices(targets, Vec::new())
+    }
+
+    /// Queue a batch of open targets and/or user-facing notices and report
+    /// `(envelope, should_emit_live)`. Retains notices-only envelopes in `pending` until
+    /// a listener registers and acknowledges them.
+    pub fn enqueue_with_notices(
+        &mut self,
+        targets: Vec<MarkdownOpenTarget>,
+        notices: Vec<String>,
+    ) -> Option<(PendingOpenEnvelope, bool)> {
+        if targets.is_empty() && notices.is_empty() {
             return None;
         }
         self.next_request_id += 1;
         let envelope = PendingOpenEnvelope {
             request_id: self.next_request_id,
             targets,
+            notices,
         };
         self.pending.push(envelope.clone());
         let should_emit = self.active_listener_id.is_some();
@@ -232,6 +255,18 @@ pub fn is_external_markdown_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+/// Assert that a canonicalized OS target path itself carries a `.md` or `.markdown` extension,
+/// rejecting `.md` aliases/symlinks that resolve to non-Markdown targets.
+pub fn validate_canonical_markdown_path(canonical_path: &Path) -> Result<(), VaultError> {
+    if !is_external_markdown_extension(canonical_path) {
+        return Err(VaultError::InvalidPath(format!(
+            "canonical markdown target does not have a .md or .markdown extension: {}",
+            canonical_path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Return `true` if `path` has a safe raster image extension allowed for drag-drop media intake.
@@ -753,6 +788,7 @@ impl ExternalFileRegistry {
 
     fn build_grant(canonical_path: &Path) -> Result<Arc<ExternalFileGrant>, VaultError> {
         let clean = strip_windows_verbatim(canonical_path);
+        validate_canonical_markdown_path(&clean)?;
         let parent_dir = clean
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -799,6 +835,7 @@ impl ExternalFileRegistry {
         canonical_path: &Path,
     ) -> Result<(Arc<ExternalFileGrant>, bool), VaultError> {
         let clean = strip_windows_verbatim(canonical_path);
+        validate_canonical_markdown_path(&clean)?;
         let key = canonical_vault_key(&clean);
 
         let mut inner = self.grants.lock().unwrap_or_else(|p| p.into_inner());
@@ -853,7 +890,11 @@ impl ExternalFileRegistry {
         &self,
         canonical_path: &Path,
     ) -> Option<Arc<ExternalFileGrant>> {
-        let key = canonical_vault_key(canonical_path);
+        let clean = strip_windows_verbatim(canonical_path);
+        if !is_external_markdown_extension(&clean) {
+            return None;
+        }
+        let key = canonical_vault_key(&clean);
         let inner = self.grants.lock().unwrap_or_else(|p| p.into_inner());
         let id = inner.by_canonical_key.get(&key)?;
         inner
@@ -1230,17 +1271,21 @@ impl ExternalFileRegistry {
 
         let rewritten_md = rewrite_external_body_media(&content_with_cover, &mut importer);
 
-        let (_, norm) = fs.resolve_safe(&dest_rel_path)?;
-        let expected_hash = sha256_hex(rewritten_md.as_bytes());
-        vault_self_writes.record(&norm, &expected_hash);
-
-        let receipt = fs.write_note_atomic(&dest_rel_path, &rewritten_md)?;
-        let meta = extract_note_meta(&receipt.rel_path, &rewritten_md);
+        let (published_rel_path, receipt) = fs.create_note_atomic_unique_with_before_link(
+            target_folder_rel,
+            raw_stem,
+            &rewritten_md,
+            |candidate_rel, hash| {
+                vault_self_writes.record(candidate_rel, hash);
+            },
+        )?;
+        vault_self_writes.record(&published_rel_path, &receipt.hash);
+        let meta = extract_note_meta(&published_rel_path, &rewritten_md);
         db.index_note(&meta, &receipt.hash, receipt.mtime_ms)?;
 
         Ok(ImportedExternalNote {
             vault_hash: actual_vault_hash,
-            rel_path: receipt.rel_path,
+            rel_path: published_rel_path,
             imported_assets: importer.imported_assets,
         })
     }
@@ -1397,8 +1442,177 @@ impl Drop for IngestGrantRollbackGuard<'_> {
     }
 }
 
-/// Resolve and classify OS-supplied Markdown paths (CLI args, single-instance forwarded args,
-/// drag-and-drop paths, or native file picker paths) against the optional active Vault.
+fn resolve_missing_path_for_active_lookup(path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut probe = normalized.as_path();
+    while !probe.as_os_str().is_empty() {
+        if let Ok(canon) = std::fs::canonicalize(probe) {
+            let mut full = strip_windows_verbatim(&canon);
+            for seg in suffix.into_iter().rev() {
+                full.push(seg);
+            }
+            return Some(full);
+        }
+        let name = probe.file_name()?.to_os_string();
+        suffix.push(name);
+        probe = probe.parent()?;
+    }
+    Some(strip_windows_verbatim(&normalized))
+}
+
+fn format_os_open_error_notice(raw: &OsString, err: &VaultError) -> String {
+    let label = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| Path::new(raw).display().to_string());
+    let detail = match err {
+        VaultError::InvalidPath(msg) | VaultError::PathEscape(msg) => msg.as_str(),
+        VaultError::NotFound(_) => "file not found",
+        _ => return format!("Could not open '{label}': {err}"),
+    };
+    format!("Could not open '{label}': {detail}")
+}
+
+enum SingleIngestOutcome {
+    Skipped,
+    Target {
+        target: MarkdownOpenTarget,
+        minted_grant_id: Option<String>,
+    },
+}
+
+fn ingest_single_markdown_path(
+    registry: &ExternalFileRegistry,
+    active_vault: Option<(&Path, &str)>,
+    raw: &OsString,
+    base_cwd: Option<&Path>,
+    seen_canonical_keys: &mut HashSet<String>,
+) -> Result<SingleIngestOutcome, VaultError> {
+    let raw_path = PathBuf::from(raw);
+    let resolved = if raw_path.is_absolute() {
+        raw_path
+    } else if let Some(cwd) = base_cwd {
+        cwd.join(raw_path)
+    } else {
+        raw_path
+    };
+
+    let looks_like_flag = raw
+        .to_str()
+        .is_some_and(|s| s.starts_with('-'))
+        && !resolved.exists();
+    if looks_like_flag {
+        return Ok(SingleIngestOutcome::Skipped);
+    }
+
+    if !is_external_markdown_extension(&resolved) {
+        return Ok(SingleIngestOutcome::Skipped);
+    }
+
+    let clean_canon = match std::fs::canonicalize(&resolved) {
+        Ok(canon) => {
+            let clean = strip_windows_verbatim(&canon);
+            validate_canonical_markdown_path(&clean)?;
+            clean
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(candidate) = resolve_missing_path_for_active_lookup(&resolved) {
+                if is_external_markdown_extension(&candidate) {
+                    if let Some(existing_grant) = registry.find_active_by_canonical_path(&candidate)
+                    {
+                        if !seen_canonical_keys.insert(existing_grant.canonical_key.clone()) {
+                            return Ok(SingleIngestOutcome::Skipped);
+                        }
+                        return Ok(SingleIngestOutcome::Target {
+                            target: MarkdownOpenTarget::ExternalFocus {
+                                external_id: existing_grant.id.clone(),
+                            },
+                            minted_grant_id: None,
+                        });
+                    }
+                }
+            }
+            return Err(VaultError::NotFound(resolved.display().to_string()));
+        }
+        Err(err) => return Err(VaultError::Io(err)),
+    };
+
+    if let Some(existing_grant) = registry.find_active_by_canonical_path(&clean_canon) {
+        if !seen_canonical_keys.insert(existing_grant.canonical_key.clone()) {
+            return Ok(SingleIngestOutcome::Skipped);
+        }
+        return Ok(SingleIngestOutcome::Target {
+            target: MarkdownOpenTarget::ExternalFocus {
+                external_id: existing_grant.id.clone(),
+            },
+            minted_grant_id: None,
+        });
+    }
+
+    let meta = std::fs::metadata(&clean_canon)?;
+    if !meta.is_file() {
+        return Err(VaultError::InvalidPath(format!(
+            "markdown path is not a regular file: {}",
+            clean_canon.display()
+        )));
+    }
+
+    let canon_key = canonical_vault_key(&clean_canon);
+    if !seen_canonical_keys.insert(canon_key) {
+        return Ok(SingleIngestOutcome::Skipped);
+    }
+
+    if let Some((vault_root, vault_hash)) = active_vault {
+        if let Some(rel_path) = classify_vault_eligible_path(vault_root, &clean_canon) {
+            let fallback = registry.register_fallback(&clean_canon)?;
+            return Ok(SingleIngestOutcome::Target {
+                target: MarkdownOpenTarget::VaultNote {
+                    vault_hash: vault_hash.to_string(),
+                    rel_path,
+                    fallback_external_id: fallback.id.clone(),
+                },
+                minted_grant_id: Some(fallback.id.clone()),
+            });
+        }
+    }
+
+    let (grant, created_new) = registry.register_or_get_active_with_created(&clean_canon)?;
+    let mut item_rollback = IngestGrantRollbackGuard::new(registry);
+    if created_new {
+        item_rollback.record(grant.id.clone());
+    }
+    let file = registry.read_external_markdown(&grant.id)?;
+    item_rollback.disarm();
+    Ok(SingleIngestOutcome::Target {
+        target: MarkdownOpenTarget::ExternalFile {
+            external_id: file.external_id,
+            abs_path: file.abs_path,
+            file_name: file.file_name,
+            content: file.content,
+            hash: file.hash,
+            mtime_ms: file.mtime_ms,
+        },
+        minted_grant_id: created_new.then(|| grant.id.clone()),
+    })
+}
+
+/// Resolve and classify OS-supplied Markdown paths (e.g. native file picker paths) against the
+/// optional active Vault, rolling back all newly minted grants if any path fails validation.
 pub fn ingest_os_markdown_paths(
     registry: &ExternalFileRegistry,
     active_vault: Option<(&Path, &str)>,
@@ -1410,91 +1624,62 @@ pub fn ingest_os_markdown_paths(
     let mut rollback = IngestGrantRollbackGuard::new(registry);
 
     for raw in raw_paths {
-        let raw_path = PathBuf::from(raw);
-        let resolved = if raw_path.is_absolute() {
-            raw_path
-        } else if let Some(cwd) = base_cwd {
-            cwd.join(raw_path)
-        } else {
-            raw_path
-        };
-
-        let looks_like_flag = raw
-            .to_str()
-            .is_some_and(|s| s.starts_with('-'))
-            && !resolved.exists();
-        if looks_like_flag {
-            continue;
-        }
-
-        if !is_external_markdown_extension(&resolved) {
-            continue;
-        }
-
-        let canon = std::fs::canonicalize(&resolved).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                VaultError::NotFound(resolved.display().to_string())
-            } else {
-                VaultError::Io(err)
-            }
-        })?;
-        let clean_canon = strip_windows_verbatim(&canon);
-        let meta = std::fs::metadata(&clean_canon)?;
-        if !meta.is_file() {
-            return Err(VaultError::InvalidPath(format!(
-                "markdown path is not a regular file: {}",
-                clean_canon.display()
-            )));
-        }
-
-        let canon_key = canonical_vault_key(&clean_canon);
-        if !seen_canonical_keys.insert(canon_key) {
-            continue;
-        }
-
-        if let Some(existing_grant) = registry.find_active_by_canonical_path(&clean_canon) {
-            let file = registry.read_external_markdown(&existing_grant.id)?;
-            targets.push(MarkdownOpenTarget::ExternalFile {
-                external_id: file.external_id,
-                abs_path: file.abs_path,
-                file_name: file.file_name,
-                content: file.content,
-                hash: file.hash,
-                mtime_ms: file.mtime_ms,
-            });
-            continue;
-        }
-
-        if let Some((vault_root, vault_hash)) = active_vault {
-            if let Some(rel_path) = classify_vault_eligible_path(vault_root, &clean_canon) {
-                let fallback = registry.register_fallback(&clean_canon)?;
-                rollback.record(fallback.id.clone());
-                targets.push(MarkdownOpenTarget::VaultNote {
-                    vault_hash: vault_hash.to_string(),
-                    rel_path,
-                    fallback_external_id: fallback.id.clone(),
-                });
-                continue;
+        match ingest_single_markdown_path(
+            registry,
+            active_vault,
+            raw,
+            base_cwd,
+            &mut seen_canonical_keys,
+        )? {
+            SingleIngestOutcome::Skipped => {}
+            SingleIngestOutcome::Target {
+                target,
+                minted_grant_id,
+            } => {
+                if let Some(id) = minted_grant_id {
+                    rollback.record(id);
+                }
+                targets.push(target);
             }
         }
-
-        let (grant, created_new) = registry.register_or_get_active_with_created(&clean_canon)?;
-        if created_new {
-            rollback.record(grant.id.clone());
-        }
-        let file = registry.read_external_markdown(&grant.id)?;
-        targets.push(MarkdownOpenTarget::ExternalFile {
-            external_id: file.external_id,
-            abs_path: file.abs_path,
-            file_name: file.file_name,
-            content: file.content,
-            hash: file.hash,
-            mtime_ms: file.mtime_ms,
-        });
     }
 
     rollback.disarm();
     Ok(targets)
+}
+
+/// Validate each OS-supplied Markdown path individually (CLI args, single-instance handoff,
+/// native drag-and-drop): valid files still open while failed paths roll back any partial grants
+/// and append clear user-facing error messages to `notices`.
+pub fn ingest_os_markdown_paths_with_diagnostics(
+    registry: &ExternalFileRegistry,
+    active_vault: Option<(&Path, &str)>,
+    raw_paths: &[OsString],
+    base_cwd: Option<&Path>,
+) -> IngestMarkdownReport {
+    let mut targets = Vec::new();
+    let mut notices = Vec::new();
+    let mut seen_canonical_keys = HashSet::new();
+
+    for raw in raw_paths {
+        match ingest_single_markdown_path(
+            registry,
+            active_vault,
+            raw,
+            base_cwd,
+            &mut seen_canonical_keys,
+        ) {
+            Ok(SingleIngestOutcome::Skipped) => {}
+            Ok(SingleIngestOutcome::Target { target, .. }) => {
+                targets.push(target);
+            }
+            Err(err) => {
+                notices.push(format_os_open_error_notice(raw, &err));
+            }
+        }
+    }
+
+    IngestMarkdownReport { targets, notices }
 }
 
 fn run_external_watcher_loop(
@@ -2307,10 +2492,10 @@ mod tests {
         .unwrap();
         assert_eq!(repeat.len(), 1);
         match &repeat[0] {
-            MarkdownOpenTarget::ExternalFile { external_id, .. } => {
+            MarkdownOpenTarget::ExternalFocus { external_id } => {
                 assert_eq!(external_id, &first_ext_id);
             }
-            other => panic!("expected reused ExternalFile, got {other:?}"),
+            other => panic!("expected reused ExternalFocus, got {other:?}"),
         }
 
         let vault_targets = ingest_os_markdown_paths(
@@ -2361,10 +2546,10 @@ mod tests {
         )
         .unwrap();
         match &reopened_while_vault_active[0] {
-            MarkdownOpenTarget::ExternalFile { external_id, .. } => {
+            MarkdownOpenTarget::ExternalFocus { external_id } => {
                 assert_eq!(external_id, &owned_id);
             }
-            other => panic!("expected existing external owner to win, got {other:?}"),
+            other => panic!("expected existing external owner to win with ExternalFocus, got {other:?}"),
         }
 
         let candidates = registry.list_promotion_candidates(vault.root(), &vault_hash);
@@ -2983,5 +3168,263 @@ mod tests {
         let candidates = registry.list_promotion_candidates(vault.root(), &vault_hash);
         assert_eq!(candidates.candidates.len(), 1);
         assert_eq!(candidates.candidates[0].external_id, active_owner.id);
+    }
+
+    #[test]
+    fn test_f001_open_delivery_retains_notices_only_envelope_and_per_file_diagnostics() {
+        let tmp = tempdir().unwrap();
+        let ext_dir = tmp.path().join("external");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let good_md = ext_dir.join("good.md");
+        let huge_md = ext_dir.join("huge.md");
+        let bad_utf8_md = ext_dir.join("bad.markdown");
+        std::fs::write(&good_md, "# Valid\n").unwrap();
+        std::fs::write(&huge_md, vec![b'x'; MAX_EXTERNAL_MD_BYTES + 1]).unwrap();
+        std::fs::write(&bad_utf8_md, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+
+        let registry = ExternalFileRegistry::new();
+
+        // Notices-only diagnostic batch (oversized + invalid UTF-8) leaves zero grants/watches
+        // and queues a replayable PendingOpenEnvelope until a listener registers and acks.
+        let fail_report = ingest_os_markdown_paths_with_diagnostics(
+            &registry,
+            None,
+            &[
+                huge_md.as_os_str().to_os_string(),
+                bad_utf8_md.as_os_str().to_os_string(),
+            ],
+            None,
+        );
+        assert!(fail_report.targets.is_empty());
+        assert_eq!(fail_report.notices.len(), 2);
+        assert!(fail_report.notices[0].contains("huge.md"));
+        assert!(fail_report.notices[1].contains("bad.markdown"));
+        assert_eq!(registry.watched_dir_count(), 0);
+
+        let mut delivery = OpenDeliveryState::default();
+        let (env, should_emit) = delivery
+            .enqueue_with_notices(fail_report.targets, fail_report.notices)
+            .expect("notices-only envelope must be queued");
+        assert!(!should_emit);
+        assert_eq!(env.request_id, 1);
+        assert!(env.targets.is_empty());
+        assert_eq!(env.notices.len(), 2);
+
+        // Cold-start listener registration replays the notices-only envelope non-destructively.
+        let reg = delivery.register_listener(1);
+        assert!(reg.accepted);
+        assert_eq!(reg.pending.len(), 1);
+        assert_eq!(reg.pending[0].request_id, 1);
+        assert_eq!(reg.pending[0].notices.len(), 2);
+
+        delivery.ack_requests(1, &[1]);
+        let reg2 = delivery.register_listener(2);
+        assert!(reg2.pending.is_empty());
+
+        // Partial-success batch: valid file still opens while invalid sibling yields a notice
+        // and does not retain a leaked grant.
+        let mixed_report = ingest_os_markdown_paths_with_diagnostics(
+            &registry,
+            None,
+            &[
+                good_md.as_os_str().to_os_string(),
+                bad_utf8_md.as_os_str().to_os_string(),
+            ],
+            None,
+        );
+        assert_eq!(mixed_report.targets.len(), 1);
+        assert_eq!(mixed_report.notices.len(), 1);
+        assert!(mixed_report.notices[0].contains("bad.markdown"));
+        assert!(matches!(
+            mixed_report.targets[0],
+            MarkdownOpenTarget::ExternalFile { ref file_name, .. } if file_name == "good.md"
+        ));
+        assert!(registry
+            .find_active_by_canonical_path(&strip_windows_verbatim(
+                &std::fs::canonicalize(&bad_utf8_md).unwrap()
+            ))
+            .is_none());
+    }
+
+    #[test]
+    fn test_f003_import_to_vault_advances_to_dash_2_without_overwriting_existing_note() {
+        let tmp = tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let ext_dir = tmp.path().join("external");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let vault = VaultFs::open(vault_dir).unwrap();
+        let vault_hash = AppPaths::vault_hash(vault.root());
+        let db = VaultDb::open_in_memory().unwrap();
+        let self_writes = SelfWriteTracker::default();
+
+        // Pre-occupy the primary Vault destination path.
+        let existing_body = "# Original Vault Note\nDo not overwrite!\n";
+        let existing_receipt = vault.write_note_atomic("Imported/spec.md", existing_body).unwrap();
+        let existing_meta = extract_note_meta(&existing_receipt.rel_path, existing_body);
+        db.index_note(&existing_meta, &existing_receipt.hash, existing_receipt.mtime_ms)
+            .unwrap();
+
+        let ext_md = ext_dir.join("spec.markdown");
+        std::fs::write(&ext_md, "# Imported External Spec\n").unwrap();
+        let ext_canon = strip_windows_verbatim(&std::fs::canonicalize(&ext_md).unwrap());
+        let registry = ExternalFileRegistry::new();
+        let grant = registry.register_or_get_active(&ext_canon).unwrap();
+
+        let imported = registry
+            .import_to_vault(
+                &grant.id,
+                &vault,
+                &db,
+                &self_writes,
+                &vault_hash,
+                "Imported",
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(imported.rel_path, "Imported/spec-2.md");
+        assert_eq!(
+            vault.read_note("Imported/spec.md").unwrap().content,
+            existing_body
+        );
+        let imported_note = vault.read_note("Imported/spec-2.md").unwrap();
+        assert_eq!(imported_note.content, "# Imported External Spec\n");
+        assert!(self_writes.is_suppressed("Imported/spec-2.md", &imported_note.hash));
+        assert_eq!(db.note_count().unwrap(), 2);
+        let hits = db
+            .search_notes(crate::index::SearchQuery {
+                text: Some("Imported External Spec".to_string()),
+                frontmatter_filters: Vec::new(),
+                tag: None,
+                folder_rel: None,
+                limit: Some(10),
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rel_path, "Imported/spec-2.md");
+    }
+
+    #[test]
+    fn test_f004_canonical_non_markdown_extension_is_rejected_before_grant_or_lookup() {
+        let tmp = tempdir().unwrap();
+        let ext_dir = tmp.path().join("external");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let secret_txt = ext_dir.join("secret.txt");
+        std::fs::write(&secret_txt, "TOP_SECRET").unwrap();
+        let secret_canon = strip_windows_verbatim(&std::fs::canonicalize(&secret_txt).unwrap());
+
+        assert!(matches!(
+            validate_canonical_markdown_path(&secret_canon),
+            Err(VaultError::InvalidPath(_))
+        ));
+        assert!(validate_canonical_markdown_path(&ext_dir.join("ok.md")).is_ok());
+        assert!(validate_canonical_markdown_path(&ext_dir.join("OK.MARKDOWN")).is_ok());
+
+        let registry = ExternalFileRegistry::new();
+        assert!(matches!(
+            registry.register_or_get_active(&secret_canon),
+            Err(VaultError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            registry.register_fallback(&secret_canon),
+            Err(VaultError::InvalidPath(_))
+        ));
+        assert!(registry.find_active_by_canonical_path(&secret_canon).is_none());
+        assert_eq!(registry.watched_dir_count(), 0);
+
+        // If the OS permits creating file symlinks, verify an alias `.md -> secret.txt` is also
+        // rejected cleanly by both strict and diagnostic OS intake.
+        let alias_md = ext_dir.join("alias.md");
+        if try_create_file_symlink(&alias_md, &secret_txt) {
+            assert!(matches!(
+                ingest_os_markdown_paths(
+                    &registry,
+                    None,
+                    &[alias_md.as_os_str().to_os_string()],
+                    None,
+                ),
+                Err(VaultError::InvalidPath(_))
+            ));
+            let report = ingest_os_markdown_paths_with_diagnostics(
+                &registry,
+                None,
+                &[alias_md.as_os_str().to_os_string()],
+                None,
+            );
+            assert!(report.targets.is_empty());
+            assert_eq!(report.notices.len(), 1);
+            assert!(report.notices[0].contains("alias.md"));
+            assert_eq!(registry.watched_dir_count(), 0);
+        }
+    }
+
+    #[test]
+    fn test_f005_repeated_intake_returns_external_focus_even_when_oversized_or_deleted() {
+        let tmp = tempdir().unwrap();
+        let ext_dir = tmp.path().join("external");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let doc_path = ext_dir.join("live.md");
+        std::fs::write(&doc_path, "# Live Tab Content\n").unwrap();
+
+        let registry = ExternalFileRegistry::new();
+        let initial = ingest_os_markdown_paths(
+            &registry,
+            None,
+            &[doc_path.as_os_str().to_os_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(initial.len(), 1);
+        let live_id = match &initial[0] {
+            MarkdownOpenTarget::ExternalFile { external_id, .. } => external_id.clone(),
+            other => panic!("expected ExternalFile on first open, got {other:?}"),
+        };
+
+        // Overwrite the file on disk to > 10 MiB; repeated open must emit ExternalFocus without
+        // rereading or failing.
+        std::fs::write(&doc_path, vec![b'z'; MAX_EXTERNAL_MD_BYTES + 1024]).unwrap();
+        let oversized_repeat = ingest_os_markdown_paths(
+            &registry,
+            None,
+            &[doc_path.as_os_str().to_os_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            oversized_repeat,
+            vec![MarkdownOpenTarget::ExternalFocus {
+                external_id: live_id.clone(),
+            }]
+        );
+
+        let serialized = serde_json::to_value(&oversized_repeat[0]).unwrap();
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "kind": "external_focus",
+                "external_id": live_id,
+            })
+        );
+
+        // Delete the file on disk while open; repeated open must STILL emit ExternalFocus!
+        std::fs::remove_file(&doc_path).unwrap();
+        let deleted_repeat = ingest_os_markdown_paths_with_diagnostics(
+            &registry,
+            None,
+            &[doc_path.as_os_str().to_os_string()],
+            None,
+        );
+        assert!(deleted_repeat.notices.is_empty());
+        assert_eq!(
+            deleted_repeat.targets,
+            vec![MarkdownOpenTarget::ExternalFocus {
+                external_id: live_id,
+            }]
+        );
     }
 }

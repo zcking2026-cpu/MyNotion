@@ -432,35 +432,69 @@ pub mod commands {
         .map_err(|err| VaultError::Io(std::io::Error::other(err.to_string())))?
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DragDropClassification {
+        pub md_paths: Vec<OsString>,
+        pub media_paths: Vec<String>,
+        pub skipped_count: usize,
+    }
+
+    pub fn format_mixed_drop_skipped_notice(skipped_count: usize) -> Option<String> {
+        if skipped_count == 0 {
+            None
+        } else if skipped_count == 1 {
+            Some("Skipped 1 non-Markdown file.".to_string())
+        } else {
+            Some(format!("Skipped {skipped_count} non-Markdown files."))
+        }
+    }
+
     pub fn ingest_and_deliver_markdown_paths<R: tauri::Runtime>(
         state: &AppState,
         app: &AppHandle<R>,
         raw_paths: &[OsString],
         base_cwd: Option<&Path>,
-    ) -> Result<Vec<MarkdownOpenTarget>, VaultError> {
+    ) -> crate::vault::external::IngestMarkdownReport {
+        ingest_and_deliver_markdown_paths_with_notices(
+            state,
+            app,
+            raw_paths,
+            base_cwd,
+            Vec::new(),
+        )
+    }
+
+    pub fn ingest_and_deliver_markdown_paths_with_notices<R: tauri::Runtime>(
+        state: &AppState,
+        app: &AppHandle<R>,
+        raw_paths: &[OsString],
+        base_cwd: Option<&Path>,
+        extra_notices: Vec<String>,
+    ) -> crate::vault::external::IngestMarkdownReport {
         let active_info = active_vault_root_and_hash(state);
-        let targets = ingest_os_markdown_paths(
+        let mut report = crate::vault::external::ingest_os_markdown_paths_with_diagnostics(
             &state.external_files,
             active_info.as_ref().map(|(r, h)| (r.as_path(), h.as_str())),
             raw_paths,
             base_cwd,
-        )?;
-        if !targets.is_empty() {
+        );
+        report.notices.extend(extra_notices);
+        if !report.targets.is_empty() || !report.notices.is_empty() {
             let queued = {
                 let mut delivery = state
                     .open_delivery
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                delivery.enqueue(targets.clone())
+                delivery.enqueue_with_notices(report.targets.clone(), report.notices.clone())
             };
             if let Some((envelope, true)) = queued {
                 let _ = app.emit("app:open-markdown", envelope);
             }
         }
-        Ok(targets)
+        report
     }
 
-    pub fn classify_drag_drop_paths(paths: &[PathBuf]) -> (Vec<OsString>, Vec<String>) {
+    pub fn classify_drag_drop_paths(paths: &[PathBuf]) -> DragDropClassification {
         let md_paths: Vec<OsString> = paths
             .iter()
             .filter(|p| {
@@ -470,7 +504,12 @@ pub mod commands {
             .map(|p| p.as_os_str().to_os_string())
             .collect();
         if !md_paths.is_empty() {
-            return (md_paths, Vec::new());
+            let skipped_count = paths.len().saturating_sub(md_paths.len());
+            return DragDropClassification {
+                md_paths,
+                media_paths: Vec::new(),
+                skipped_count,
+            };
         }
 
         let mut media_paths = Vec::new();
@@ -488,7 +527,12 @@ pub mod commands {
                 }
             }
         }
-        (Vec::new(), media_paths)
+        let skipped_count = paths.len().saturating_sub(media_paths.len());
+        DragDropClassification {
+            md_paths: Vec::new(),
+            media_paths,
+            skipped_count,
+        }
     }
 
     /// Atomically write a Markdown note while suppressing self-write watcher echoes,
@@ -1831,17 +1875,22 @@ pub fn run() {
                                 count: 0,
                             },
                         );
-                        let (md_paths, media_paths) = commands::classify_drag_drop_paths(paths);
-                        if !md_paths.is_empty() {
+                        let classified = commands::classify_drag_drop_paths(paths);
+                        if !classified.md_paths.is_empty() {
                             let state = app_handle.state::<AppState>();
-                            let _ = commands::ingest_and_deliver_markdown_paths(
+                            let extra_notices: Vec<String> =
+                                commands::format_mixed_drop_skipped_notice(classified.skipped_count)
+                                    .into_iter()
+                                    .collect();
+                            let _ = commands::ingest_and_deliver_markdown_paths_with_notices(
                                 &state,
                                 app_handle,
-                                &md_paths,
+                                &classified.md_paths,
                                 None,
+                                extra_notices,
                             );
-                        } else if !media_paths.is_empty() {
-                            let _ = app_handle.emit("app:drop-media-files", media_paths);
+                        } else if !classified.media_paths.is_empty() {
+                            let _ = app_handle.emit("app:drop-media-files", classified.media_paths);
                         }
                     }
                     _ => {}
@@ -2562,21 +2611,121 @@ mod tests {
             "# External Standalone"
         );
 
-        // Mixed drag-drop prefers Markdown; media-only emits safe raster images
-        let (md_only, media_none) = commands::classify_drag_drop_paths(&[
+        // Mixed drag-drop prefers Markdown and counts skipped non-Markdown files;
+        // media-only emits safe raster images.
+        let mixed = commands::classify_drag_drop_paths(&[
             ext_file.clone(),
             ext_img_a.clone(),
             ext_dir.join("ignored.svg"),
         ]);
-        assert_eq!(md_only.len(), 1);
-        assert!(media_none.is_empty());
+        assert_eq!(mixed.md_paths.len(), 1);
+        assert!(mixed.media_paths.is_empty());
+        assert_eq!(mixed.skipped_count, 2);
 
-        let (md_none, media_only) = commands::classify_drag_drop_paths(&[
+        let media_only = commands::classify_drag_drop_paths(&[
             ext_img_a,
             ext_dir.join("ignored.svg"),
         ]);
-        assert!(md_none.is_empty());
-        assert_eq!(media_only.len(), 1);
+        assert!(media_only.md_paths.is_empty());
+        assert_eq!(media_only.media_paths.len(), 1);
+        assert_eq!(media_only.skipped_count, 1);
+    }
+
+    #[test]
+    fn test_f001_os_intake_delivers_notices_only_envelope_and_mixed_drop_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_dir = tmp.path().join("appdata");
+        let ext_dir = tmp.path().join("external");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let state = AppState::new(AppPaths::new(app_dir));
+        let app = tauri::test::mock_builder()
+            .build(tauri::generate_context!())
+            .expect("mock tauri app should build");
+
+        let huge_md = ext_dir.join("huge.md");
+        let bad_utf8 = ext_dir.join("broken.markdown");
+        let good_md = ext_dir.join("readme.md");
+        let extra_png = ext_dir.join("photo.png");
+        let extra_txt = ext_dir.join("notes.txt");
+        std::fs::write(&huge_md, vec![b'a'; crate::vault::MAX_EXTERNAL_MD_BYTES + 1]).unwrap();
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        std::fs::write(&good_md, "# Valid Drop\n").unwrap();
+        std::fs::write(&extra_png, b"PNG").unwrap();
+        std::fs::write(&extra_txt, b"plain").unwrap();
+
+        // Cold-start intake before any frontend listener registers: failed files still enqueue
+        // a notices-only PendingOpenEnvelope that replays upon register_listener.
+        let cold_report = commands::ingest_and_deliver_markdown_paths(
+            &state,
+            app.handle(),
+            &[
+                huge_md.as_os_str().to_os_string(),
+                bad_utf8.as_os_str().to_os_string(),
+            ],
+            None,
+        );
+        assert!(cold_report.targets.is_empty());
+        assert_eq!(cold_report.notices.len(), 2);
+        assert_eq!(state.external_files.watched_dir_count(), 0);
+
+        let replayed = state
+            .open_delivery
+            .lock()
+            .unwrap()
+            .register_listener(1);
+        assert!(replayed.accepted);
+        assert_eq!(replayed.pending.len(), 1);
+        assert!(replayed.pending[0].targets.is_empty());
+        assert_eq!(replayed.pending[0].notices.len(), 2);
+        assert!(replayed.pending[0].notices[0].contains("huge.md"));
+        assert!(replayed.pending[0].notices[1].contains("broken.markdown"));
+
+        let cold_req_id = replayed.pending[0].request_id;
+        state
+            .open_delivery
+            .lock()
+            .unwrap()
+            .ack_requests(1, &[cold_req_id]);
+
+        // Mixed drag-drop delivers the valid `.md` target together with the skipped-files notice.
+        let classified = commands::classify_drag_drop_paths(&[
+            good_md.clone(),
+            extra_png,
+            extra_txt,
+        ]);
+        assert_eq!(classified.md_paths.len(), 1);
+        assert_eq!(classified.skipped_count, 2);
+
+        let extra_notices: Vec<String> =
+            commands::format_mixed_drop_skipped_notice(classified.skipped_count)
+                .into_iter()
+                .collect();
+        let drop_report = commands::ingest_and_deliver_markdown_paths_with_notices(
+            &state,
+            app.handle(),
+            &classified.md_paths,
+            None,
+            extra_notices,
+        );
+        assert_eq!(drop_report.targets.len(), 1);
+        assert_eq!(
+            drop_report.notices,
+            vec!["Skipped 2 non-Markdown files.".to_string()]
+        );
+
+        let drop_pending = state
+            .open_delivery
+            .lock()
+            .unwrap()
+            .register_listener(2);
+        assert!(drop_pending.accepted);
+        assert_eq!(drop_pending.pending.len(), 1);
+        assert_eq!(drop_pending.pending[0].targets.len(), 1);
+        assert_eq!(
+            drop_pending.pending[0].notices,
+            vec!["Skipped 2 non-Markdown files.".to_string()]
+        );
     }
 
     #[test]

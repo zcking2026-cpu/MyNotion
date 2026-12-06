@@ -4,6 +4,7 @@ import { NodeSelection } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { useEffect } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { serializeTiptapToMarkdown } from "../../../lib/markdown";
 import type { JSONContent } from "../../../lib/markdown/types";
 import * as tauriApi from "../../../lib/tauri";
 import { useEditorStore } from "../../../stores/editorStore";
@@ -334,6 +335,12 @@ describe("MarkdownLiveRules & External Media", () => {
         type: "link",
         attrs: { href: "https://example.com", title: "Guide" },
       });
+      expect(
+        serializeTiptapToMarkdown(editor.getJSON() as JSONContent, "").trim(),
+      ).toBe('[Docs](https://example.com "Guide")');
+      expect(editor.view.dom.querySelector("a")?.getAttribute("title")).toBe(
+        "Guide",
+      );
 
       act(() => {
         editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
@@ -724,9 +731,19 @@ describe("MarkdownLiveRules & External Media", () => {
       ).toBe(true);
       expect(
         children.some(
-          (n) => n.text === "Docs" && n.marks?.some((m) => m.type === "link"),
+          (n) =>
+            n.text === "Docs" &&
+            n.marks?.some(
+              (m) =>
+                m.type === "link" &&
+                m.attrs?.href === "https://example.com" &&
+                m.attrs?.title === "Guide",
+            ),
         ),
       ).toBe(true);
+      expect(serializeTiptapToMarkdown(json, "").trim()).toBe(
+        'Prefix *italic* and **bold** and [Docs](https://example.com "Guide")',
+      );
     });
 
     it("leaves 2 * 3 * 4, snake_case_var, and currency text as literal unmarked text", async () => {
@@ -990,14 +1007,16 @@ describe("MarkdownLiveRules & External Media", () => {
       }
     });
 
-    it("guards against stale/unmounted external media resolution", async () => {
-      let resolveImg!: (path: string) => void;
-      vi.spyOn(tauriApi, "resolveExternalMediaAsset").mockImplementation(
-        () =>
-          new Promise<string>((resolve) => {
-            resolveImg = resolve;
-          }),
-      );
+    it("guards against stale/unmounted external media resolution and prevents repopulating evicted cache", async () => {
+      const pendingResolvers: Array<(path: string) => void> = [];
+      const resolveSpy = vi
+        .spyOn(tauriApi, "resolveExternalMediaAsset")
+        .mockImplementation(
+          () =>
+            new Promise<string>((resolve) => {
+              pendingResolvers.push(resolve);
+            }),
+        );
 
       const { unmount } = await mountEditor({
         externalId: "ext-unmount",
@@ -1008,12 +1027,66 @@ describe("MarkdownLiveRules & External Media", () => {
       });
 
       expect(screen.queryByText("Blocked unsafe image source")).toBeNull();
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+
+      // Evict cache while the first IPC is still in flight, then unmount and resolve late
+      clearExternalMediaCache("ext-unmount");
       unmount();
 
       await act(async () => {
-        resolveImg("resolved://ext-unmount/./pending.png");
+        pendingResolvers[0]("resolved://ext-unmount/./stale-pending.png");
+        await Promise.resolve();
         await Promise.resolve();
       });
+
+      // Subsequent mount MUST NOT see the evicted stale result and MUST trigger a fresh IPC
+      const { container: freshContainer } = await mountEditor({
+        externalId: "ext-unmount",
+        initialContent: {
+          type: "doc",
+          content: [{ type: "image", attrs: { src: "./pending.png" } }],
+        },
+      });
+
+      expect(resolveSpy).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        pendingResolvers[1]("resolved://ext-unmount/./fresh-pending.png");
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(freshContainer.querySelector("img")?.getAttribute("src")).toBe(
+          "resolved://ext-unmount/./fresh-pending.png",
+        );
+      });
+
+      // Global cache clear while in flight also prevents late repopulation
+      const { unmount: unmountGlobal } = await mountEditor({
+        externalId: "ext-global-clear",
+        initialContent: {
+          type: "doc",
+          content: [{ type: "image", attrs: { src: "./global.png" } }],
+        },
+      });
+      expect(resolveSpy).toHaveBeenCalledTimes(3);
+      clearExternalMediaCache();
+      unmountGlobal();
+
+      await act(async () => {
+        pendingResolvers[2]("resolved://ext-global-clear/./stale.png");
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await mountEditor({
+        externalId: "ext-global-clear",
+        initialContent: {
+          type: "doc",
+          content: [{ type: "image", attrs: { src: "./global.png" } }],
+        },
+      });
+      expect(resolveSpy).toHaveBeenCalledTimes(4);
     });
 
     it("blocks saveVaultAsset on clipboard paste & DOM drop for external files and shows warning toast", async () => {
