@@ -278,6 +278,86 @@ export type VaultWatchEvent =
   | { kind: "modified"; rel_path: string; hash: string }
   | { kind: "removed"; rel_path: string };
 
+export interface ExternalMarkdownFile {
+  external_id: string;
+  abs_path: string;
+  file_name: string;
+  content: string;
+  hash: string;
+  mtime_ms: number;
+}
+
+export type MarkdownOpenTarget =
+  | {
+      kind: "vault_note";
+      vault_hash: string;
+      rel_path: string;
+      fallback_external_id: string;
+    }
+  | ({
+      kind: "external_file";
+    } & ExternalMarkdownFile);
+
+export interface PendingOpenEnvelope {
+  request_id: number;
+  targets: MarkdownOpenTarget[];
+}
+
+export interface RegisterOpenListenerResult {
+  accepted: boolean;
+  listener_id: number;
+  pending: PendingOpenEnvelope[];
+}
+
+export type ExternalWriteMode =
+  | { kind: "normal"; expected_hash: string }
+  | { kind: "keep_mine"; reviewed_disk_hash: string }
+  | { kind: "restore" };
+
+export type ExternalWriteOutcome =
+  | { kind: "saved"; hash: string; mtime_ms: number }
+  | {
+      kind: "conflict";
+      disk_content: string;
+      disk_hash: string;
+      disk_mtime_ms: number;
+    }
+  | { kind: "deleted_on_disk" }
+  | { kind: "restore_unavailable"; reason: string };
+
+export type ExternalWatchEvent =
+  | { kind: "modified"; external_id: string; hash: string }
+  | { kind: "removed"; external_id: string };
+
+export interface VaultPromotionCandidate {
+  external_id: string;
+  rel_path: string;
+}
+
+export interface VaultPromotionList {
+  vault_hash: string;
+  candidates: VaultPromotionCandidate[];
+}
+
+export interface ImportedExternalNote {
+  vault_hash: string;
+  rel_path: string;
+  imported_assets: string[];
+}
+
+export interface MdDragState {
+  dragging: boolean;
+  count: number;
+}
+
+export interface MarkdownAssociationStatus {
+  supported: boolean;
+  registered: boolean;
+  exe_path: string;
+  registered_exe_path: string | null;
+  path_matches_current: boolean;
+}
+
 export type LlmProviderKind = "openai_compatible" | "anthropic";
 
 export interface LlmProviderConfig {
@@ -536,7 +616,10 @@ export async function listVaultTree(): Promise<VaultTreeNode[]> {
   return invoke<VaultTreeNode[]>("list_vault_tree");
 }
 
-export async function readNoteFile(relPath: string): Promise<NoteFileContent> {
+export async function readNoteFile(
+  relPath: string,
+  expectedVaultHash?: string | null,
+): Promise<NoteFileContent> {
   if (!isTauriRuntime()) {
     return {
       rel_path: relPath,
@@ -545,7 +628,241 @@ export async function readNoteFile(relPath: string): Promise<NoteFileContent> {
       mtime_ms: Date.now(),
     };
   }
-  return invoke<NoteFileContent>("read_note_file", { relPath });
+  return invoke<NoteFileContent>("read_note_file", {
+    relPath,
+    expectedVaultHash: expectedVaultHash ?? null,
+  });
+}
+
+/**
+ * Close the active Vault in Rust (stopping its watcher and DB handles) while keeping
+ * open standalone external Markdown grants and the external watcher intact.
+ */
+export async function closeVaultBackend(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("close_vault");
+}
+
+/**
+ * Register a frontend open-request listener generation and replay pending unacknowledged
+ * `"app:open-markdown"` envelopes non-destructively.
+ */
+export async function registerOpenListener(
+  subscriptionGen: number,
+): Promise<RegisterOpenListenerResult> {
+  if (!isTauriRuntime()) {
+    return {
+      accepted: true,
+      listener_id: subscriptionGen,
+      pending: [],
+    };
+  }
+  return invoke<RegisterOpenListenerResult>("register_open_listener", {
+    subscriptionGen,
+  });
+}
+
+/**
+ * Acknowledge processed `"app:open-markdown"` envelopes for the active listener generation.
+ */
+export async function ackOpenRequests(
+  listenerId: number,
+  requestIds: number[],
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("ack_open_requests", { listenerId, requestIds });
+}
+
+/**
+ * Unregister a frontend open-request listener generation safely (StrictMode-safe).
+ */
+export async function unregisterOpenListener(
+  subscriptionGen: number,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("unregister_open_listener", { subscriptionGen });
+}
+
+/**
+ * List open standalone external `.md` grants that fall inside the active Vault
+ * without revoking any grant.
+ */
+export async function listVaultPromotionCandidates(): Promise<VaultPromotionList> {
+  if (!isTauriRuntime()) {
+    return { vault_hash: "", candidates: [] };
+  }
+  return invoke<VaultPromotionList>("list_vault_promotion_candidates");
+}
+
+/**
+ * Open a native OS multi-select Markdown file picker in Rust and ingest chosen `.md`/`.markdown` files.
+ */
+export async function pickAndOpenMarkdownFiles(): Promise<MarkdownOpenTarget[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<MarkdownOpenTarget[]>("pick_and_open_markdown_files");
+}
+
+/**
+ * Read a granted standalone external Markdown file via opaque `externalId` (handle-validated in Rust).
+ */
+export async function readExternalMarkdown(
+  externalId: string,
+): Promise<ExternalMarkdownFile> {
+  if (!isTauriRuntime()) {
+    return {
+      external_id: externalId,
+      abs_path: externalId,
+      file_name: `${externalId}.md`,
+      content: "",
+      hash: fallbackHash(""),
+      mtime_ms: Date.now(),
+    };
+  }
+  return invoke<ExternalMarkdownFile>("read_external_markdown", { externalId });
+}
+
+/**
+ * Atomically write or restore a granted standalone external Markdown file under explicit
+ * `normal` / `keep_mine` / `restore` commit semantics.
+ */
+export async function writeExternalMarkdown(
+  externalId: string,
+  content: string,
+  mode: ExternalWriteMode,
+): Promise<ExternalWriteOutcome> {
+  if (!isTauriRuntime()) {
+    return {
+      kind: "saved",
+      hash: fallbackHash(content),
+      mtime_ms: Date.now(),
+    };
+  }
+  return invoke<ExternalWriteOutcome>("write_external_markdown", {
+    externalId,
+    content,
+    mode,
+  });
+}
+
+/**
+ * Revoke an open standalone external Markdown grant and unwatch its parent directory if unused.
+ */
+export async function closeExternalMarkdown(externalId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("close_external_markdown", { externalId });
+}
+
+/**
+ * Validate a relative media asset under a granted external `.md` file's parent directory,
+ * allow ONLY that single file in Tauri's asset protocol scope, and return its canonical OS path
+ * (for `convertFileSrc`).
+ */
+export async function resolveExternalMediaAsset(
+  externalId: string,
+  relSrc: string,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return relSrc;
+  }
+  return invoke<string>("resolve_external_media_asset", { externalId, relSrc });
+}
+
+/**
+ * Import a granted standalone external Markdown file (or `contentOverride`) and its safe relative
+ * media into the active Vault while verifying `expectedVaultHash` under the Rust `ActiveVault` lock.
+ */
+export async function importExternalMarkdownToVault(
+  externalId: string,
+  expectedVaultHash: string,
+  targetFolderRel: string,
+  contentOverride?: string | null,
+): Promise<ImportedExternalNote> {
+  if (!isTauriRuntime()) {
+    const stem = externalId.replace(/[:/\\?*<>|"]/g, "-") || "Imported";
+    const relPath = targetFolderRel ? `${targetFolderRel}/${stem}.md` : `${stem}.md`;
+    return {
+      vault_hash: expectedVaultHash,
+      rel_path: relPath,
+      imported_assets: [],
+    };
+  }
+  return invoke<ImportedExternalNote>("import_external_markdown_to_vault", {
+    externalId,
+    expectedVaultHash,
+    targetFolderRel,
+    contentOverride: contentOverride ?? null,
+  });
+}
+
+/**
+ * Inspect Windows HKCU `.md`/`.markdown` file association status for the running executable.
+ */
+export async function getMarkdownAssociationStatus(): Promise<MarkdownAssociationStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      registered: false,
+      exe_path: "",
+      registered_exe_path: null,
+      path_matches_current: false,
+    };
+  }
+  return invoke<MarkdownAssociationStatus>("get_markdown_association_status");
+}
+
+/**
+ * Register MyNotion in per-user Windows HKCU registry for `.md` and `.markdown` files (zero UAC).
+ */
+export async function registerMarkdownAssociation(): Promise<MarkdownAssociationStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      registered: false,
+      exe_path: "",
+      registered_exe_path: null,
+      path_matches_current: false,
+    };
+  }
+  return invoke<MarkdownAssociationStatus>("register_markdown_association");
+}
+
+/**
+ * Remove MyNotion-owned Windows HKCU `.md`/`.markdown` association keys and values.
+ */
+export async function unregisterMarkdownAssociation(): Promise<MarkdownAssociationStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      registered: false,
+      exe_path: "",
+      registered_exe_path: null,
+      path_matches_current: false,
+    };
+  }
+  return invoke<MarkdownAssociationStatus>("unregister_markdown_association");
+}
+
+/**
+ * Open Windows Default Apps settings (`ms-settings:defaultapps`) so users can choose MyNotion
+ * as the double-click default editor for `.md`/`.markdown`.
+ */
+export async function openWindowsDefaultAppsSettings(): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Windows Default Apps settings require the Tauri desktop runtime.",
+    );
+  }
+  await invoke<void>("open_windows_default_apps_settings");
 }
 
 export async function writeNoteFile(
@@ -1574,6 +1891,66 @@ export async function listenVaultFsEvents(
   const unlisten: UnlistenFn = await listen<VaultWatchEvent>("vault:fs-event", (evt) => {
     handler(evt.payload);
   });
+  return unlisten;
+}
+
+export async function listenOpenMarkdownEvents(
+  handler: (envelope: PendingOpenEnvelope) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten: UnlistenFn = await listen<PendingOpenEnvelope>(
+    "app:open-markdown",
+    (evt) => {
+      handler(evt.payload);
+    },
+  );
+  return unlisten;
+}
+
+export async function listenMdDragState(
+  handler: (state: MdDragState) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten: UnlistenFn = await listen<MdDragState>(
+    "app:md-drag-state",
+    (evt) => {
+      handler(evt.payload);
+    },
+  );
+  return unlisten;
+}
+
+export async function listenDropMediaFiles(
+  handler: (paths: string[]) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten: UnlistenFn = await listen<string[]>(
+    "app:drop-media-files",
+    (evt) => {
+      handler(evt.payload);
+    },
+  );
+  return unlisten;
+}
+
+export async function listenExternalFsEvents(
+  handler: (event: ExternalWatchEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten: UnlistenFn = await listen<ExternalWatchEvent>(
+    "external:fs-event",
+    (evt) => {
+      handler(evt.payload);
+    },
+  );
   return unlisten;
 }
 

@@ -1,4 +1,4 @@
-import { AlertCircle, Keyboard, Moon, RotateCcw, Sun } from "lucide-react";
+import { AlertCircle, ExternalLink, Keyboard, Moon, RotateCcw, Sun } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   DEFAULT_AI_WORKSPACE_SHORTCUT,
@@ -7,12 +7,29 @@ import {
   shortcutFromKeyboardEvent,
   validateAiShortcut,
 } from "../../lib/shortcuts";
+import {
+  getMarkdownAssociationStatus,
+  openWindowsDefaultAppsSettings,
+  registerMarkdownAssociation,
+  unregisterMarkdownAssociation,
+  type MarkdownAssociationStatus,
+} from "../../lib/tauri";
 import { useEditorStore } from "../../stores/editorStore";
 import { useVaultStore } from "../../stores/vaultStore";
 
 const VERSION_RETENTION_OPTIONS = [10, 30, 50, 100] as const;
 
 type ShortcutTarget = "ai_workspace" | "in_note_ai";
+
+function formatErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message;
+  }
+  if (typeof err === "string" && err.trim()) {
+    return err;
+  }
+  return fallback;
+}
 
 export function GeneralSettings() {
   const theme = useEditorStore((s) => s.theme);
@@ -32,6 +49,12 @@ export function GeneralSettings() {
   const resetAiShortcuts = useEditorStore((s) => s.resetAiShortcuts);
 
   const togglingTabsRef = useRef(false);
+  const assocBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const [assocStatus, setAssocStatus] =
+    useState<MarkdownAssociationStatus | null>(null);
+  const [assocBusy, setAssocBusy] = useState(false);
+  const [assocError, setAssocError] = useState<string | null>(null);
   const [recordingTarget, setRecordingTarget] = useState<ShortcutTarget | null>(
     null,
   );
@@ -39,6 +62,34 @@ export function GeneralSettings() {
     target: ShortcutTarget;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    let active = true;
+    void getMarkdownAssociationStatus()
+      .then((status) => {
+        if (!active) {
+          return;
+        }
+        setAssocStatus((prev) =>
+          prev === null && !status.supported ? prev : status,
+        );
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setAssocError(
+            formatErrorMessage(
+              err,
+              "Failed to check Windows Markdown file association status.",
+            ),
+          );
+        }
+      });
+    return () => {
+      active = false;
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!recordingTarget) {
@@ -173,6 +224,102 @@ export function GeneralSettings() {
       togglingTabsRef.current = false;
     }
   };
+
+  const handleRegisterAssociation = async () => {
+    if (assocBusyRef.current) {
+      return;
+    }
+    assocBusyRef.current = true;
+    setAssocBusy(true);
+    setAssocError(null);
+    try {
+      const next = await registerMarkdownAssociation();
+      if (mountedRef.current) {
+        setAssocStatus(next);
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setAssocError(
+          formatErrorMessage(
+            err,
+            "Failed to register MyNotion for .md and .markdown files.",
+          ),
+        );
+      }
+    } finally {
+      assocBusyRef.current = false;
+      if (mountedRef.current) {
+        setAssocBusy(false);
+      }
+    }
+  };
+
+  const handleUnregisterAssociation = async () => {
+    if (assocBusyRef.current) {
+      return;
+    }
+    assocBusyRef.current = true;
+    setAssocBusy(true);
+    setAssocError(null);
+    try {
+      const next = await unregisterMarkdownAssociation();
+      if (mountedRef.current) {
+        setAssocStatus(next);
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setAssocError(
+          formatErrorMessage(
+            err,
+            "Failed to unregister MyNotion file associations.",
+          ),
+        );
+      }
+    } finally {
+      assocBusyRef.current = false;
+      if (mountedRef.current) {
+        setAssocBusy(false);
+      }
+    }
+  };
+
+  const handleOpenDefaultApps = async () => {
+    if (assocBusyRef.current) {
+      return;
+    }
+    assocBusyRef.current = true;
+    setAssocBusy(true);
+    setAssocError(null);
+    try {
+      await openWindowsDefaultAppsSettings();
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setAssocError(
+          formatErrorMessage(err, "Failed to open Windows Default Apps settings."),
+        );
+      }
+    } finally {
+      assocBusyRef.current = false;
+      if (mountedRef.current) {
+        setAssocBusy(false);
+      }
+    }
+  };
+
+  const showAssociationRow = Boolean(assocStatus?.supported) || assocError !== null;
+  const assocPathChanged = Boolean(
+    assocStatus?.registered && !assocStatus.path_matches_current,
+  );
+  const assocBadgeLabel = assocStatus?.registered
+    ? assocStatus.path_matches_current
+      ? "Registered"
+      : "Path changed — update needed"
+    : "Not registered";
+  const assocBadgeClass = assocStatus?.registered
+    ? assocStatus.path_matches_current
+      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+      : "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+    : "border-[var(--mn-border)] bg-[var(--mn-sidebar)] text-[var(--mn-muted)]";
 
   return (
     <div className="space-y-5">
@@ -313,6 +460,86 @@ export function GeneralSettings() {
             </div>
           </div>
         </div>
+
+        {/* Windows Markdown File Association Row */}
+        {showAssociationRow && (
+          <div className="space-y-3 px-4 py-3.5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[13px] font-medium text-[var(--mn-text)]">
+                    Markdown File Association (Windows)
+                  </span>
+                  {assocStatus?.supported && (
+                    <span
+                      className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${assocBadgeClass}`}
+                    >
+                      {assocBadgeLabel}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs leading-relaxed text-[var(--mn-muted)]">
+                  Right-click &ldquo;Open with → MyNotion&rdquo; works immediately
+                  after registering (per-user, no admin required). Use Windows
+                  Default Apps to set MyNotion as your double-click default for{" "}
+                  <code className="font-mono text-[11px]">.md</code> and{" "}
+                  <code className="font-mono text-[11px]">.markdown</code> files.
+                </p>
+                {assocPathChanged && assocStatus?.registered_exe_path && (
+                  <p className="truncate font-mono text-[11px] text-[var(--mn-muted)]">
+                    Registered: {assocStatus.registered_exe_path}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {assocStatus?.supported && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={assocBusy}
+                  onClick={() => void handleRegisterAssociation()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--mn-accent)] px-3 py-1.5 text-xs font-medium text-[var(--mn-accent-fg)] shadow-[var(--mn-shadow-sm)] transition-opacity duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span>
+                    {assocPathChanged
+                      ? "Update registration"
+                      : "Register for .md & .markdown"}
+                  </span>
+                </button>
+                {assocStatus.registered && (
+                  <button
+                    type="button"
+                    disabled={assocBusy}
+                    onClick={() => void handleUnregisterAssociation()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-3 py-1.5 text-xs font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] transition-colors duration-150 hover:bg-[var(--mn-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span>Unregister</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={assocBusy}
+                  onClick={() => void handleOpenDefaultApps()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-3 py-1.5 text-xs font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] transition-colors duration-150 hover:bg-[var(--mn-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <span>Open Default Apps</span>
+                </button>
+              </div>
+            )}
+
+            {assocError && (
+              <div
+                role="alert"
+                className="flex items-center gap-1.5 text-xs text-[#d70015] dark:text-[#ff453a]"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+                <span>{assocError}</span>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Keyboard Shortcuts Section */}

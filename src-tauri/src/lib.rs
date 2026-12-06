@@ -3,6 +3,7 @@ pub mod app_paths;
 pub mod index;
 pub mod llm;
 pub mod mcp;
+pub mod os_assoc;
 pub mod secrets;
 pub mod vault;
 
@@ -106,6 +107,7 @@ pub mod commands {
         export_mcp_servers_json, McpCapabilitiesSnapshot, McpGetPromptResult,
         McpReadResourceResult, McpServerStatusInfo, McpToolCallResult,
     };
+    use crate::os_assoc::MarkdownAssociationStatus;
     use crate::vault::fs::is_markdown_filename;
     use crate::vault::{
         apply_move_plan, export_note_bundle as export_note_bundle_impl, extract_note_meta,
@@ -164,6 +166,30 @@ pub mod commands {
             version: env!("CARGO_PKG_VERSION").to_string(),
             platform: std::env::consts::OS.to_string(),
         }
+    }
+
+    /// Inspect Windows HKCU `.md`/`.markdown` file association status for the running executable.
+    #[tauri::command]
+    pub fn get_markdown_association_status() -> Result<MarkdownAssociationStatus, String> {
+        crate::os_assoc::get_markdown_association_status()
+    }
+
+    /// Register MyNotion in per-user Windows HKCU registry for `.md` and `.markdown` files (zero UAC).
+    #[tauri::command]
+    pub fn register_markdown_association() -> Result<MarkdownAssociationStatus, String> {
+        crate::os_assoc::register_markdown_association()
+    }
+
+    /// Remove MyNotion-owned Windows HKCU `.md`/`.markdown` association keys and values.
+    #[tauri::command]
+    pub fn unregister_markdown_association() -> Result<MarkdownAssociationStatus, String> {
+        crate::os_assoc::unregister_markdown_association()
+    }
+
+    /// Open Windows Default Apps settings (`ms-settings:defaultapps`) without spawning a console window.
+    #[tauri::command]
+    pub fn open_windows_default_apps_settings() -> Result<(), String> {
+        crate::os_assoc::open_windows_default_apps_settings()
     }
 
     /// Open an existing directory as the active Vault, sync its SQLite index, and start its watcher.
@@ -1703,21 +1729,24 @@ pub use commands::{
     create_folder, create_note_file, create_starter_vault, delete_llm_provider,
     delete_note_version, delete_vault_entry, execute_vault_tool, export_note_bundle, extract_tasks,
     fetch_bookmark_metadata, get_backlinks, get_fold_state, get_folder_view_schema,
-    get_global_setting, get_note_version, get_recent_vaults, get_tool_approval_policy,
-    import_external_markdown_to_vault, import_vault_asset_from_path, list_llm_providers,
-    list_note_versions, list_tool_approval_policies, list_vault_promotion_candidates,
-    list_vault_tool_definitions, list_vault_tree, llm_abort_stream, llm_stream_chat,
-    llm_test_connection, mcp_call_tool, mcp_connect, mcp_disconnect, mcp_get_config_json,
-    mcp_get_prompt, mcp_get_vault_overrides, mcp_list_capabilities, mcp_list_servers,
-    mcp_oauth_login, mcp_oauth_logout, mcp_read_resource, mcp_save_config_json,
-    mcp_set_vault_override, move_page_subtree, open_vault, patch_note_frontmatter,
+    get_global_setting, get_markdown_association_status, get_note_version, get_recent_vaults,
+    get_tool_approval_policy, import_external_markdown_to_vault, import_vault_asset_from_path,
+    list_llm_providers, list_note_versions, list_tool_approval_policies,
+    list_vault_promotion_candidates, list_vault_tool_definitions, list_vault_tree,
+    llm_abort_stream, llm_stream_chat, llm_test_connection, mcp_call_tool, mcp_connect,
+    mcp_disconnect, mcp_get_config_json, mcp_get_prompt, mcp_get_vault_overrides,
+    mcp_list_capabilities, mcp_list_servers, mcp_oauth_login, mcp_oauth_logout,
+    mcp_read_resource, mcp_save_config_json, mcp_set_vault_override, move_page_subtree,
+    open_vault, open_windows_default_apps_settings, patch_note_frontmatter,
     pick_and_open_markdown_files, plan_move_note, query_database_notes, read_external_markdown,
-    read_note_file, register_open_listener, resolve_external_media_asset, restore_note_version,
-    revert_ai_snapshot, save_folder_view_schema, save_llm_provider, save_note_version,
-    save_vault_asset, search_notes, set_fold_state, set_global_setting, set_tool_approval_policy,
-    set_version_retention_limit, unregister_open_listener, web_fetch, web_search,
+    read_note_file, register_markdown_association, register_open_listener,
+    resolve_external_media_asset, restore_note_version, revert_ai_snapshot,
+    save_folder_view_schema, save_llm_provider, save_note_version, save_vault_asset, search_notes,
+    set_fold_state, set_global_setting, set_tool_approval_policy, set_version_retention_limit,
+    unregister_markdown_association, unregister_open_listener, web_fetch, web_search,
     write_external_markdown, write_note_file, AppHealthInfo, VaultInfo,
 };
+pub use os_assoc::MarkdownAssociationStatus;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -1821,6 +1850,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_health,
+            commands::get_markdown_association_status,
+            commands::register_markdown_association,
+            commands::unregister_markdown_association,
+            commands::open_windows_default_apps_settings,
             commands::open_vault,
             commands::create_starter_vault,
             commands::close_vault,
@@ -2544,5 +2577,28 @@ mod tests {
         ]);
         assert!(md_none.is_empty());
         assert_eq!(media_only.len(), 1);
+    }
+
+    #[test]
+    fn test_tauri_conf_declares_markdown_bundle_file_associations() {
+        let conf_json: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let associations = conf_json["bundle"]["fileAssociations"]
+            .as_array()
+            .expect("bundle.fileAssociations must be an array");
+        let md_assoc = associations
+            .iter()
+            .find(|entry| {
+                entry["ext"]
+                    .as_array()
+                    .is_some_and(|exts| {
+                        let strs: Vec<&str> = exts.iter().filter_map(|v| v.as_str()).collect();
+                        strs.contains(&"md") && strs.contains(&"markdown")
+                    })
+            })
+            .expect("bundle.fileAssociations must declare md and markdown");
+        assert_eq!(md_assoc["name"], "Markdown Document");
+        assert_eq!(md_assoc["description"], "Markdown text document");
+        assert_eq!(md_assoc["role"], "Editor");
     }
 }

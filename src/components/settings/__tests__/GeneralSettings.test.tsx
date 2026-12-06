@@ -327,4 +327,131 @@ describe("SettingsModal & GeneralSettings", () => {
       "Ctrl+J",
     );
   });
+
+  it("test_windows_markdown_association_status_register_update_unregister_and_default_apps", async () => {
+    const getStatusSpy = vi
+      .spyOn(tauriApi, "getMarkdownAssociationStatus")
+      .mockResolvedValue({
+        supported: true,
+        registered: false,
+        exe_path: "C:\\My Apps\\测试\\mynotion.exe",
+        registered_exe_path: null,
+        path_matches_current: false,
+      });
+    const registerSpy = vi
+      .spyOn(tauriApi, "registerMarkdownAssociation")
+      .mockResolvedValueOnce({
+        supported: true,
+        registered: true,
+        exe_path: "C:\\My Apps\\测试\\mynotion.exe",
+        registered_exe_path: "C:\\My Apps\\测试\\mynotion.exe",
+        path_matches_current: true,
+      });
+    const unregisterSpy = vi
+      .spyOn(tauriApi, "unregisterMarkdownAssociation")
+      .mockResolvedValueOnce({
+        supported: true,
+        registered: false,
+        exe_path: "C:\\My Apps\\测试\\mynotion.exe",
+        registered_exe_path: null,
+        path_matches_current: false,
+      });
+    const openDefaultAppsSpy = vi
+      .spyOn(tauriApi, "openWindowsDefaultAppsSettings")
+      .mockResolvedValueOnce();
+
+    render(<SettingsModal open={true} initialTab="general" onClose={vi.fn()} />);
+
+    expect(await screen.findByText("Markdown File Association (Windows)")).toBeTruthy();
+    expect(getStatusSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Not registered")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Unregister" })).toBeNull();
+
+    // Register
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Register for .md & .markdown" }),
+      );
+    });
+    expect(registerSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Registered")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Unregister" })).toBeTruthy();
+
+    // Open Default Apps
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open Default Apps" }));
+    });
+    expect(openDefaultAppsSpy).toHaveBeenCalledTimes(1);
+
+    // Unregister
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Unregister" }));
+    });
+    expect(unregisterSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Not registered")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Unregister" })).toBeNull();
+  });
+
+  it("test_windows_markdown_association_path_changed_and_error_feedback", async () => {
+    vi.spyOn(tauriApi, "getMarkdownAssociationStatus").mockResolvedValue({
+      supported: true,
+      registered: true,
+      exe_path: "D:\\Portable\\MyNotion\\mynotion.exe",
+      registered_exe_path: "C:\\Old\\mynotion.exe",
+      path_matches_current: false,
+    });
+    const registerSpy = vi
+      .spyOn(tauriApi, "registerMarkdownAssociation")
+      .mockRejectedValueOnce(new Error("Registry write denied"))
+      .mockResolvedValueOnce({
+        supported: true,
+        registered: true,
+        exe_path: "D:\\Portable\\MyNotion\\mynotion.exe",
+        registered_exe_path: "D:\\Portable\\MyNotion\\mynotion.exe",
+        path_matches_current: true,
+      });
+
+    render(<SettingsModal open={true} initialTab="general" onClose={vi.fn()} />);
+
+    expect(
+      await screen.findByText("Path changed — update needed"),
+    ).toBeTruthy();
+    const updateBtn = screen.getByRole("button", {
+      name: "Update registration",
+    });
+    expect(updateBtn).toBeTruthy();
+
+    // Failed update surfaces inline error alert
+    await act(async () => {
+      fireEvent.click(updateBtn);
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Registry write denied",
+    );
+
+    // Retry clears error and marks Registered
+    await act(async () => {
+      fireEvent.click(updateBtn);
+    });
+    expect(registerSpy).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("Registered")).toBeTruthy();
+  });
+
+  it("test_windows_markdown_association_hidden_when_unsupported", async () => {
+    vi.spyOn(tauriApi, "getMarkdownAssociationStatus").mockResolvedValue({
+      supported: false,
+      registered: false,
+      exe_path: "",
+      registered_exe_path: null,
+      path_matches_current: false,
+    });
+
+    render(<SettingsModal open={true} initialTab="general" onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(tauriApi.getMarkdownAssociationStatus).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByText("Markdown File Association (Windows)")).toBeNull();
+  });
 });
