@@ -425,4 +425,133 @@ describe("App shell", () => {
     });
     expect(pickSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("buffers and deduplicates early app:open-markdown envelopes before registerOpenListener resolves, ignores accepted=false with pending without acking, and renders statusToast on WelcomeScreen", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getRecentVaults").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenExternalFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenMdDragState").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenDropMediaFiles").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "unregisterOpenListener").mockResolvedValue();
+
+    let openHandler: ((env: tauriApi.PendingOpenEnvelope) => void) | null = null;
+    const unlistenSpy = vi.fn();
+    vi.spyOn(tauriApi, "listenOpenMarkdownEvents").mockImplementation(async (cb) => {
+      openHandler = cb;
+      return unlistenSpy;
+    });
+
+    const ackSpy = vi.spyOn(tauriApi, "ackOpenRequests").mockResolvedValue();
+
+    // 1. accepted: false with non-empty pending -> must NOT ack, must NOT open, and must unlisten!
+    vi.spyOn(tauriApi, "registerOpenListener").mockResolvedValueOnce({
+      accepted: false,
+      listener_id: 99,
+      pending: [
+        {
+          request_id: 501,
+          targets: [
+            {
+              kind: "external_file",
+              external_id: "ext-rejected",
+              abs_path: "C:/Docs/Rejected.md",
+              file_name: "Rejected.md",
+              content: "# Rejected\n",
+              hash: "h-rej",
+              mtime_ms: 1000,
+            },
+          ],
+        },
+      ],
+    });
+
+    const rejectedView = render(<App />);
+    await waitFor(() => {
+      expect(unlistenSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(ackSpy).not.toHaveBeenCalled();
+    expect(useVaultStore.getState().openTabs).toHaveLength(0);
+
+    // WelcomeScreen visibly renders statusToast (e.g., when Open .md File fails)
+    vi.spyOn(tauriApi, "pickAndOpenMarkdownFiles").mockRejectedValueOnce(
+      new Error("File picker cancelled by OS policy"),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Open \.md File/i }));
+    });
+    expect(
+      await screen.findByText("File picker cancelled by OS policy"),
+    ).toBeTruthy();
+
+    rejectedView.unmount();
+    useEditorStore.getState().clearToast();
+    unlistenSpy.mockClear();
+
+    // 2. Early app:open-markdown arriving before registerOpenListener resolves -> buffered & deduplicated with pending
+    let resolveReg!: (res: tauriApi.RegisterOpenListenerResult) => void;
+    vi.spyOn(tauriApi, "registerOpenListener").mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.RegisterOpenListenerResult>((resolve) => {
+          resolveReg = resolve;
+        }),
+    );
+
+    render(<App />);
+    await waitFor(() => {
+      expect(openHandler).not.toBeNull();
+    });
+
+    const sharedEnv: tauriApi.PendingOpenEnvelope = {
+      request_id: 601,
+      targets: [
+        {
+          kind: "external_file",
+          external_id: "ext-early-1",
+          abs_path: "C:/Docs/Early1.md",
+          file_name: "Early1.md",
+          content: "# Early 1\n",
+          hash: "h-e1",
+          mtime_ms: 1000,
+        },
+      ],
+    };
+    const uniqueEarlyEnv: tauriApi.PendingOpenEnvelope = {
+      request_id: 602,
+      targets: [
+        {
+          kind: "external_file",
+          external_id: "ext-early-2",
+          abs_path: "C:/Docs/Early2.md",
+          file_name: "Early2.md",
+          content: "# Early 2\n",
+          hash: "h-e2",
+          mtime_ms: 1000,
+        },
+      ],
+    };
+
+    // Emit both before registerOpenListener resolves
+    act(() => {
+      openHandler?.(sharedEnv);
+      openHandler?.(uniqueEarlyEnv);
+    });
+    expect(ackSpy).not.toHaveBeenCalled();
+
+    // Resolve registerOpenListener with sharedEnv also in pending -> dedupes 601 cleanly!
+    await act(async () => {
+      resolveReg({
+        accepted: true,
+        listener_id: 42,
+        pending: [sharedEnv],
+      });
+    });
+
+    await waitFor(() => {
+      expect(useVaultStore.getState().openTabs).toHaveLength(2);
+      expect(ackSpy).toHaveBeenCalledWith(42, [601, 602]);
+    });
+  });
 });

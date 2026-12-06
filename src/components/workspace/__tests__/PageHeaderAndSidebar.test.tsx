@@ -34,9 +34,11 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     useVaultStore.getState().resetStore?.();
     useEditorStore.setState({
       tabsEnabled: false,
+      editorViewMode: "visual",
       sidebarOpen: true,
       rightDrawerOpen: false,
       commandPaletteOpen: false,
+      headingsByTab: {},
       focusTitleTabId: null,
       versionRetentionLimit: 30,
       aiWorkspaceShortcut: "Ctrl+Shift+I",
@@ -2327,5 +2329,92 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
     });
     fireEvent.click(discardBtn);
     expect(forceCloseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("scrolls Split preview on Outline heading click, guards Ctrl+J in Split/Source mode, and skips Vault fold IPC on external Visual tab", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    const getFoldSpy = vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+    const setFoldSpy = vi.spyOn(tauriApi, "setFoldState").mockResolvedValue();
+
+    const scrollIntoViewSpy = vi.fn();
+
+    const extTab: OpenNoteTab = {
+      id: "tab-ext-outline-split",
+      sourceKind: "external",
+      externalId: "ext-outline-1",
+      externalPath: "C:/Desktop/OutlineDoc.md",
+      relPath: "external:ext-outline-1",
+      title: "OutlineDoc",
+      icon: null,
+      cover: null,
+      fullWidth: false,
+      content: "# First Heading\n\nIntro\n\n## Second Section\n\nDetails\n",
+      savedContent:
+        "# First Heading\n\nIntro\n\n## Second Section\n\nDetails\n",
+      diskHash: "h-out-1",
+      diskMtimeMs: 1000,
+      isDirty: false,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+      contentRevision: 0,
+    };
+
+    useVaultStore.setState({
+      vaultPath: null,
+      vaultHash: null,
+      openTabs: [extTab],
+      activeTabId: extTab.id,
+    });
+    useEditorStore.setState({
+      editorViewMode: "visual",
+      rightDrawerOpen: true,
+      rightDrawerTab: "outline",
+    });
+
+    render(<WorkspaceLayout />);
+
+    // External Visual tab skips Vault getFoldState/setFoldState
+    await waitFor(() => {
+      expect(screen.getByText("Second Section")).toBeTruthy();
+    });
+    expect(getFoldSpy).not.toHaveBeenCalled();
+    expect(setFoldSpy).not.toHaveBeenCalled();
+
+    // Switch to Split mode -> Ctrl+J shows toast instead of mounting InNoteAiOverlay
+    act(() => {
+      void useEditorStore.getState().setEditorViewMode("split");
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("split-preview-pane")).toBeTruthy();
+    });
+
+    fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+    expect(useEditorStore.getState().statusToast?.message).toBe(
+      "Switch to Visual mode to use In-Note AI",
+    );
+    expect(screen.queryByRole("dialog", { name: /AI/i })).toBeNull();
+
+    // Clicking heading in OutlineBacklinksDrawer invokes Split preview scroll handler
+    expect(getTabEditor(extTab.id, "primary")).toBeNull();
+    const previewHeadingEl = screen
+      .getByTestId("split-preview-pane")
+      .querySelector("h2") as HTMLElement | null;
+    expect(previewHeadingEl).toBeTruthy();
+    previewHeadingEl!.scrollIntoView = scrollIntoViewSpy;
+    const outlineBtn = await screen.findByRole("button", {
+      name: /^Second Section$/i,
+    });
+    fireEvent.click(outlineBtn);
+    expect(scrollIntoViewSpy).toHaveBeenCalledWith({
+      behavior: "smooth",
+      block: "start",
+    });
   });
 });

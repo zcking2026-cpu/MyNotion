@@ -101,10 +101,19 @@ export default function App() {
 
         const res = await registerOpenListener(myGen);
         if (!active || !res.accepted) {
+          unlistenOpen?.();
+          unlistenOpen = null;
           return;
         }
         registeredListenerId = res.listener_id;
-        const combined = [...res.pending, ...earlyEnvelopes];
+        const seenRequestIds = new Set<number>();
+        const combined: PendingOpenEnvelope[] = [];
+        for (const env of [...res.pending, ...earlyEnvelopes]) {
+          if (!seenRequestIds.has(env.request_id)) {
+            seenRequestIds.add(env.request_id);
+            combined.push(env);
+          }
+        }
         earlyEnvelopes.length = 0;
         if (combined.length > 0) {
           await processEnvelopes(res.listener_id, combined);
@@ -130,25 +139,29 @@ export default function App() {
       if (active) {
         void useVaultStore.getState().handleExternalFileEvent(event);
       }
-    }).then((fn) => {
-      if (active) {
-        cleanups.push(fn);
-      } else {
-        fn();
-      }
-    });
+    })
+      .then((fn) => {
+        if (active) {
+          cleanups.push(fn);
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
 
     void listenMdDragState((state) => {
       if (active) {
         setMdDragState(state);
       }
-    }).then((fn) => {
-      if (active) {
-        cleanups.push(fn);
-      } else {
-        fn();
-      }
-    });
+    })
+      .then((fn) => {
+        if (active) {
+          cleanups.push(fn);
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
 
     void listenDropMediaFiles((paths) => {
       if (!active || paths.length === 0) {
@@ -220,13 +233,15 @@ export default function App() {
           }
         }
       })();
-    }).then((fn) => {
-      if (active) {
-        cleanups.push(fn);
-      } else {
-        fn();
-      }
-    });
+    })
+      .then((fn) => {
+        if (active) {
+          cleanups.push(fn);
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
 
     return () => {
       active = false;

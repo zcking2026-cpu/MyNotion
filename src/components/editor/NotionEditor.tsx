@@ -398,7 +398,7 @@ export function NotionEditor({
       onFoldChange: previewMode
         ? undefined
         : (collapsedIds) => {
-            if (previewModeRef.current) {
+            if (previewModeRef.current || externalIdRef.current) {
               return;
             }
             userToggledFoldForNoteRef.current = notePathRef.current;
@@ -458,9 +458,6 @@ export function NotionEditor({
     },
     onDestroy: () => {
       editorInstanceRef.current = null;
-      if (!previewModeRef.current) {
-        onEditorReadyRef.current?.(null);
-      }
     },
     onUpdate: ({ editor: updated, transaction }) => {
       if (
@@ -486,6 +483,20 @@ export function NotionEditor({
     }
     editor.setEditable(!readOnly && !previewMode, false);
   }, [editor, readOnly, previewMode]);
+
+  useEffect(() => {
+    if (previewMode || !editor || editor.isDestroyed) {
+      return;
+    }
+    editorInstanceRef.current = editor;
+    onEditorReadyRef.current?.(editor);
+    return () => {
+      if (editorInstanceRef.current === editor) {
+        editorInstanceRef.current = null;
+      }
+      onEditorReadyRef.current?.(null);
+    };
+  }, [editor, previewMode, tabId]);
 
   useEffect(() => {
     if (!previewMode || !editor || editor.isDestroyed) {
@@ -655,7 +666,7 @@ export function NotionEditor({
 
   // Hydrate persisted outline heading folds for the active notePath.
   useEffect(() => {
-    if (previewMode || !editor || editor.isDestroyed) {
+    if (previewMode || externalId || !editor || editor.isDestroyed) {
       return;
     }
     let cancelled = false;
@@ -682,7 +693,7 @@ export function NotionEditor({
     return () => {
       cancelled = true;
     };
-  }, [editor, notePath, previewMode]);
+  }, [editor, externalId, notePath, previewMode]);
 
   const handleInsertImageUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -708,6 +719,13 @@ export function NotionEditor({
   const handleUploadImageFile = async (
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
+    if (externalIdRef.current) {
+      setImageUrlError(
+        "Import this file into a Vault to upload local images, or embed an image URL.",
+      );
+      e.target.value = "";
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file || !editor) {
       return;
@@ -765,6 +783,12 @@ export function NotionEditor({
   };
 
   const handlePickLocalVideo = async () => {
+    if (externalIdRef.current) {
+      setVideoUrlError(
+        "Import this file into a Vault to upload local videos, or embed a video URL.",
+      );
+      return;
+    }
     if (!editor || videoImporting) {
       return;
     }
@@ -796,6 +820,13 @@ export function NotionEditor({
   const handleUploadVideoFile = async (
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
+    if (externalIdRef.current) {
+      setVideoUrlError(
+        "Import this file into a Vault to upload local videos, or embed a video URL.",
+      );
+      e.target.value = "";
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file || !editor) {
       return;
@@ -1042,17 +1073,27 @@ export function NotionEditor({
                   {imageUrlError}
                 </p>
               )}
+              {externalId && (
+                <p className="text-[11px] leading-snug text-[var(--mn-muted)]">
+                  Embed by URL or relative path. Import this file into a Vault
+                  to upload local images.
+                </p>
+              )}
               <div className="flex items-center justify-between gap-2">
-                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]">
-                  <Upload className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
-                  <span>Upload File</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => void handleUploadImageFile(e)}
-                  />
-                </label>
+                {externalId ? (
+                  <span />
+                ) : (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)]">
+                    <Upload className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+                    <span>Upload File</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => void handleUploadImageFile(e)}
+                    />
+                  </label>
+                )}
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
@@ -1119,25 +1160,39 @@ export function NotionEditor({
                   {videoUrlError}
                 </p>
               )}
+              {externalId && (
+                <p className="text-[11px] leading-snug text-[var(--mn-muted)]">
+                  Embed by URL or relative path. Import this file into a Vault
+                  to upload local videos.
+                </p>
+              )}
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <button
-                    type="button"
-                    disabled={videoImporting}
-                    onClick={() => void handlePickLocalVideo()}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
-                  >
-                    <Upload className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
-                    <span>{videoImporting ? "Importing..." : "Choose Local Video..."}</span>
-                  </button>
-                  <input
-                    ref={videoFileInputRef}
-                    type="file"
-                    aria-label="Upload local video"
-                    accept="video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogg,.ogv"
-                    className="hidden"
-                    onChange={(e) => void handleUploadVideoFile(e)}
-                  />
+                  {!externalId && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={videoImporting}
+                        onClick={() => void handlePickLocalVideo()}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-xs text-[var(--mn-text)] transition-colors hover:bg-[var(--mn-hover)] disabled:opacity-50"
+                      >
+                        <Upload className="h-3.5 w-3.5 text-[var(--mn-muted)]" />
+                        <span>
+                          {videoImporting
+                            ? "Importing..."
+                            : "Choose Local Video..."}
+                        </span>
+                      </button>
+                      <input
+                        ref={videoFileInputRef}
+                        type="file"
+                        aria-label="Upload local video"
+                        accept="video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg,.mp4,.webm,.mov,.m4v,.ogg,.ogv"
+                        className="hidden"
+                        onChange={(e) => void handleUploadVideoFile(e)}
+                      />
+                    </>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button

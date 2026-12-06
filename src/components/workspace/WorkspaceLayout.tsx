@@ -191,14 +191,18 @@ function EditorPaneView({
 
   const [previewRaw, setPreviewRaw] = useState(tab.content);
   const lastPreviewTabIdRef = useRef(tab.id);
+  const prevEditorViewModeRef = useRef(editorViewMode);
 
   useEffect(() => {
+    const enteredSplit =
+      editorViewMode === "split" && prevEditorViewModeRef.current !== "split";
+    prevEditorViewModeRef.current = editorViewMode;
+
     if (editorViewMode !== "split") {
       lastPreviewTabIdRef.current = tab.id;
-      setPreviewRaw(tab.content);
       return;
     }
-    if (lastPreviewTabIdRef.current !== tab.id) {
+    if (enteredSplit || lastPreviewTabIdRef.current !== tab.id) {
       lastPreviewTabIdRef.current = tab.id;
       setPreviewRaw(tab.content);
       return;
@@ -210,6 +214,9 @@ function EditorPaneView({
   }, [editorViewMode, tab.id, tab.content]);
 
   useEffect(() => {
+    if (editorViewMode !== "visual") {
+      registerTabEditor(tab.id, null, pane);
+    }
     if (editorViewMode !== "split") {
       registerTabPreviewScrollHandler(tab.id, null, pane);
     }
@@ -671,13 +678,15 @@ export function WorkspaceLayout({
     let active = true;
     void listenVaultFsEvents((event) => {
       void handleExternalFsEvent(event);
-    }).then((fn) => {
-      if (active) {
-        unlisten = fn;
-      } else {
-        fn();
-      }
-    });
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
     return () => {
       active = false;
       unlisten?.();
@@ -845,6 +854,12 @@ export function WorkspaceLayout({
           : undefined;
         if (!state.aiHubOpen && !isDbView && targetTab) {
           e.preventDefault();
+          if (useEditorStore.getState().editorViewMode !== "visual") {
+            useEditorStore
+              .getState()
+              .showToast("Switch to Visual mode to use In-Note AI", "info");
+            return;
+          }
           const editor = getTabEditor(targetTab.id, targetPane);
           let trigger: InlineAiTrigger = {
             selectionText: "",
@@ -1067,13 +1082,15 @@ export function WorkspaceLayout({
         setWindowCloseBlocked(!canClose);
       }
       return canClose;
-    }).then((fn) => {
-      if (active) {
-        unlistenWindowClose = fn;
-      } else {
-        fn();
-      }
-    });
+    })
+      .then((fn) => {
+        if (active) {
+          unlistenWindowClose = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       const hasBlocking = useVaultStore
@@ -1081,6 +1098,7 @@ export function WorkspaceLayout({
         .openTabs.some(
           (t) =>
             t.isDirty ||
+            t.isSaving ||
             t.conflict !== null ||
             t.deletedOnDisk ||
             t.saveError !== null ||
@@ -1109,6 +1127,7 @@ export function WorkspaceLayout({
     const stillBlocking = openTabs.some(
       (t) =>
         t.isDirty ||
+        t.isSaving ||
         t.conflict !== null ||
         t.deletedOnDisk ||
         t.saveError !== null ||
@@ -1151,7 +1170,12 @@ export function WorkspaceLayout({
       inlineAiSession.tabId === splitTabId;
     const inFolderDbView =
       Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
-    if (!tabStillVisible || inFolderDbView || aiHubOpen) {
+    if (
+      !tabStillVisible ||
+      inFolderDbView ||
+      aiHubOpen ||
+      editorViewMode !== "visual"
+    ) {
       closeInlineAiSession();
     }
   }, [
@@ -1159,6 +1183,7 @@ export function WorkspaceLayout({
     activeTabId,
     aiHubOpen,
     closeInlineAiSession,
+    editorViewMode,
     inlineAiSession,
     splitTabId,
   ]);

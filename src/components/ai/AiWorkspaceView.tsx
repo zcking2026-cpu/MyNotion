@@ -729,7 +729,11 @@ export function AiWorkspaceView({
     const targetId =
       focusedPane === "split" && splitTabId ? splitTabId : activeTabId;
     const targetTab = openTabs.find((t) => t.id === targetId) ?? null;
-    return targetTab && !targetTab.isVirtual ? targetTab : null;
+    return targetTab &&
+      !targetTab.isVirtual &&
+      targetTab.sourceKind !== "external"
+      ? targetTab
+      : null;
   }, [activeTabId, focusedPane, openTabs, splitTabId]);
 
   const currentMessages = useMemo<AgentChatMessage[]>(() => {

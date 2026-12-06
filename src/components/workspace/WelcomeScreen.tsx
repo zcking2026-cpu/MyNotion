@@ -30,6 +30,8 @@ export function WelcomeScreen() {
   const theme = useEditorStore((s) => s.theme);
   const toggleTheme = useEditorStore((s) => s.toggleTheme);
   const showToast = useEditorStore((s) => s.showToast);
+  const statusToast = useEditorStore((s) => s.statusToast);
+  const clearToast = useEditorStore((s) => s.clearToast);
 
   const [health, setHealth] = useState<AppHealthInfo | null>(null);
   const [manualMode, setManualMode] = useState<"open" | "create" | null>(null);
@@ -139,6 +141,28 @@ export function WelcomeScreen() {
         </button>
         <WindowControls showDivider />
       </div>
+
+      {statusToast && (
+        <div
+          role="status"
+          className={`mn-animate-toast flex items-center justify-between border-y px-4 py-1.5 text-xs ${
+            statusToast.kind === "error"
+              ? "border-red-500/20 bg-red-500/8 text-red-700 dark:text-red-300"
+              : statusToast.kind === "warning"
+                ? "border-amber-500/20 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                : "border-[var(--mn-border)] bg-[var(--mn-elevated)] text-[var(--mn-text-secondary)]"
+          }`}
+        >
+          <span>{statusToast.message}</span>
+          <button
+            type="button"
+            onClick={clearToast}
+            className="ml-3 text-[11px] font-medium text-[var(--mn-muted)] hover:text-[var(--mn-text)]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Airy centered editorial onboarding */}
       <div className="flex flex-1 flex-col items-center justify-center px-6 py-12">

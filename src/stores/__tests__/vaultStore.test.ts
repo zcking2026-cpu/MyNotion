@@ -4750,4 +4750,713 @@ describe("vaultStore auto-save and conflict protection", () => {
     expect(keptTab2.content).toBe("# Second with newer unsaved edits\n");
     expect(useEditorStore.getState().statusToast?.message).toContain("Second.md");
   });
+
+  it("importExternalTabToVault preserves external tab when a save is in flight, vaultGeneration switches, or handleExternalFileEvent clean-reloads mid-import", async () => {
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault-1",
+      vault_hash: "vh-1",
+      app_data_dir: "D:/appdata/vh-1",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
+      vault_hash: "vh-1",
+      candidates: [],
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-1");
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-inflight",
+          abs_path: "C:/Desktop/InFlight.md",
+          file_name: "InFlight.md",
+          content: "# Initial\n",
+          hash: "h-1",
+          mtime_ms: 1000,
+        },
+        {
+          kind: "external_file",
+          external_id: "ext-reload",
+          abs_path: "C:/Desktop/Reload.md",
+          file_name: "Reload.md",
+          content: "# Clean\n",
+          hash: "h-r1",
+          mtime_ms: 1000,
+        },
+        {
+          kind: "external_file",
+          external_id: "ext-switch",
+          abs_path: "C:/Desktop/Switch.md",
+          file_name: "Switch.md",
+          content: "# Switch\n",
+          hash: "h-s1",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+
+    // 1. In-flight saveSingleTab prevents in-place replacement during import
+    const tabInFlight = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.externalId === "ext-inflight")!;
+    act(() => {
+      useVaultStore.getState().markTabDirty(tabInFlight.id, "# Edited\n");
+    });
+
+    let resolveWrite!: (outcome: tauriApi.ExternalWriteOutcome) => void;
+    vi.spyOn(tauriApi, "writeExternalMarkdown").mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.ExternalWriteOutcome>((resolve) => {
+          resolveWrite = resolve;
+        }),
+    );
+    const saveFlight = useVaultStore.getState().flushSave(tabInFlight.id);
+
+    const importSpy = vi
+      .spyOn(tauriApi, "importExternalMarkdownToVault")
+      .mockResolvedValueOnce({
+        vault_hash: "vh-1",
+        rel_path: "InFlight.md",
+        imported_assets: [],
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().importExternalTabToVault(tabInFlight.id);
+    });
+    expect(closeExtSpy).not.toHaveBeenCalledWith("ext-inflight");
+    expect(
+      useVaultStore.getState().openTabs.find((t) => t.id === tabInFlight.id)
+        ?.sourceKind,
+    ).toBe("external");
+
+    await act(async () => {
+      resolveWrite({ kind: "saved", hash: "h-2", mtime_ms: 2000 });
+      await saveFlight;
+    });
+
+    // 2. Clean external watcher reload mid-import increments contentRevision and blocks replacement
+    const tabReload = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.externalId === "ext-reload")!;
+    let resolveReloadImport!: (res: tauriApi.ImportedExternalNote) => void;
+    importSpy.mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.ImportedExternalNote>((resolve) => {
+          resolveReloadImport = resolve;
+        }),
+    );
+    vi.spyOn(tauriApi, "readExternalMarkdown").mockResolvedValueOnce({
+      external_id: "ext-reload",
+      abs_path: "C:/Desktop/Reload.md",
+      file_name: "Reload.md",
+      content: "# Reloaded on disk\n",
+      hash: "h-r2",
+      mtime_ms: 2500,
+    });
+
+    const reloadImportPromise = useVaultStore
+      .getState()
+      .importExternalTabToVault(tabReload.id);
+
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFileEvent({
+        kind: "modified",
+        external_id: "ext-reload",
+        hash: "h-r2",
+      });
+    });
+
+    await act(async () => {
+      resolveReloadImport({
+        vault_hash: "vh-1",
+        rel_path: "Reload.md",
+        imported_assets: [],
+      });
+      await reloadImportPromise;
+    });
+    expect(closeExtSpy).not.toHaveBeenCalledWith("ext-reload");
+    const afterReload = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === tabReload.id)!;
+    expect(afterReload.sourceKind).toBe("external");
+    expect(afterReload.content).toBe("# Reloaded on disk\n");
+    expect(afterReload.contentRevision).toBeGreaterThan(0);
+
+    // 3. Switching vault mid-import increments vaultGeneration and blocks replacement
+    const tabSwitch = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.externalId === "ext-switch")!;
+    let resolveSwitchImport!: (res: tauriApi.ImportedExternalNote) => void;
+    importSpy.mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.ImportedExternalNote>((resolve) => {
+          resolveSwitchImport = resolve;
+        }),
+    );
+    const switchImportPromise = useVaultStore
+      .getState()
+      .importExternalTabToVault(tabSwitch.id);
+
+    vi.spyOn(tauriApi, "openVault").mockResolvedValueOnce({
+      root_path: "D:/vault-2",
+      vault_hash: "vh-2",
+      app_data_dir: "D:/appdata/vh-2",
+    });
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValueOnce({
+      vault_hash: "vh-2",
+      candidates: [],
+    });
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-2");
+    });
+
+    await act(async () => {
+      resolveSwitchImport({
+        vault_hash: "vh-1",
+        rel_path: "Switch.md",
+        imported_assets: [],
+      });
+      await switchImportPromise;
+    });
+    expect(closeExtSpy).not.toHaveBeenCalledWith("ext-switch");
+    expect(
+      useVaultStore.getState().openTabs.find((t) => t.id === tabSwitch.id)
+        ?.sourceKind,
+    ).toBe("external");
+  });
+
+  it("restoreDeletedTab re-triggers promotion for blockedVaultPaths and watcher removed clears stale conflict", async () => {
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-restore-promo",
+      app_data_dir: "D:/appdata/vh-rp",
+    });
+    const treeSpy = vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-del",
+          abs_path: "D:/vault/DeletedInside.md",
+          file_name: "DeletedInside.md",
+          content: "# Draft\n",
+          hash: "h-del-1",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+    const tabId = useVaultStore.getState().openTabs[0].id;
+
+    // Put tab into conflict first, then watcher removed clears conflict + marks deletedOnDisk
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                isDirty: true,
+                conflict: {
+                  diskContent: "old disk",
+                  diskHash: "h-old",
+                  diskMtimeMs: 1200,
+                  detectedAt: 1200,
+                },
+              }
+            : t,
+        ),
+      }));
+    });
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFileEvent({
+        kind: "removed",
+        external_id: "ext-del",
+      });
+    });
+    expect(useVaultStore.getState().openTabs[0].deletedOnDisk).toBe(true);
+    expect(useVaultStore.getState().openTabs[0].conflict).toBeNull();
+
+    // Open Vault containing DeletedInside.md -> remains blocked while deletedOnDisk
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
+      vault_hash: "vh-restore-promo",
+      candidates: [{ external_id: "ext-del", rel_path: "DeletedInside.md" }],
+    });
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "DeletedInside.md",
+      content: "# Draft\n",
+      hash: "h-restored",
+      mtime_ms: 2000,
+    });
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+    expect(useVaultStore.getState().blockedVaultPaths["deletedinside.md"]).toBe(
+      "ext-del",
+    );
+
+    // Restoring deleted tab cleanly re-triggers promotion & refreshes Vault tree
+    treeSpy.mockClear();
+    vi.spyOn(tauriApi, "writeExternalMarkdown").mockResolvedValueOnce({
+      kind: "saved",
+      hash: "h-restored",
+      mtime_ms: 2000,
+    });
+    await act(async () => {
+      expect(await useVaultStore.getState().restoreDeletedTab(tabId)).toBe(true);
+    });
+    const promoted = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === tabId)!;
+    expect(promoted.sourceKind).toBe("vault");
+    expect(promoted.relPath).toBe("DeletedInside.md");
+    expect(closeExtSpy).toHaveBeenCalledWith("ext-del");
+    expect(treeSpy).toHaveBeenCalled();
+  });
+
+  it("enforces single-owner blockedVaultPaths mid-flight, cleans up fallbackExternalId on non-VaultMismatch failure, separates expectedVaultHash openKeys, and rolls back failed requestId", async () => {
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-f2",
+      app_data_dir: "D:/appdata/vh-f2",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
+      vault_hash: "vh-f2",
+      candidates: [],
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+
+    // 1. Mid-flight blockedVaultPaths population prevents duplicate Vault tab & preserves external owner
+    let resolveSlowNote!: (file: tauriApi.NoteFileContent) => void;
+    const readNoteSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockImplementationOnce(
+        () =>
+          new Promise<tauriApi.NoteFileContent>((resolve) => {
+            resolveSlowNote = resolve;
+          }),
+      );
+
+    const openBlockedRace = useVaultStore.getState().openNoteTab("Owned.md", {
+      expectedVaultHash: "vh-f2",
+      fallbackExternalId: "fb-ext-owner",
+    });
+
+    // Simulate external owner arriving mid-flight and populating blockedVaultPaths
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: [
+          ...s.openTabs,
+          {
+            id: "tab-ext-owner",
+            sourceKind: "external",
+            externalId: "fb-ext-owner",
+            externalPath: "D:/vault/Owned.md",
+            relPath: "external:fb-ext-owner",
+            title: "Owned",
+            icon: null,
+            cover: null,
+            fullWidth: false,
+            content: "# Local Dirty Owner\n",
+            savedContent: "# Base\n",
+            diskHash: "h-o",
+            diskMtimeMs: 1000,
+            isDirty: true,
+            isSaving: false,
+            lastSavedAt: null,
+            saveError: null,
+            conflict: null,
+            deletedOnDisk: false,
+            contentRevision: 1,
+          },
+        ],
+        blockedVaultPaths: { ...s.blockedVaultPaths, "owned.md": "fb-ext-owner" },
+      }));
+    });
+
+    await act(async () => {
+      resolveSlowNote({
+        rel_path: "Owned.md",
+        content: "# Base\n",
+        hash: "h-o",
+        mtime_ms: 1000,
+      });
+      const result = await openBlockedRace;
+      expect(result?.id).toBe("tab-ext-owner");
+      expect(result?.sourceKind).toBe("external");
+    });
+    // Must NOT create duplicate Vault tab and must NOT revoke external owner!
+    expect(
+      useVaultStore.getState().openTabs.filter((t) => t.relPath === "Owned.md"),
+    ).toHaveLength(0);
+    expect(closeExtSpy).not.toHaveBeenCalledWith("fb-ext-owner");
+
+    // 2. Non-VaultMismatch failure closes fallbackExternalId and rolls back requestId (no poisoning)
+    closeExtSpy.mockClear();
+    readNoteSpy.mockRejectedValueOnce(new Error("Permission denied reading file"));
+    await act(async () => {
+      await expect(
+        useVaultStore.getState().openMarkdownTargets(
+          [
+            {
+              kind: "vault_note",
+              vault_hash: "vh-f2",
+              rel_path: "Broken.md",
+              fallback_external_id: "fb-broken",
+            },
+          ],
+          { requestId: 909 },
+        ),
+      ).rejects.toThrow("Permission denied");
+    });
+    expect(closeExtSpy).toHaveBeenCalledWith("fb-broken");
+
+    // Retrying same requestId=909 succeeds (was rolled back cleanly)
+    readNoteSpy.mockResolvedValueOnce({
+      rel_path: "Broken.md",
+      content: "# Recovered\n",
+      hash: "h-rec",
+      mtime_ms: 2000,
+    });
+    await act(async () => {
+      const opened = await useVaultStore.getState().openMarkdownTargets(
+        [
+          {
+            kind: "vault_note",
+            vault_hash: "vh-f2",
+            rel_path: "Broken.md",
+            fallback_external_id: "fb-broken-2",
+          },
+        ],
+        { requestId: 909 },
+      );
+      expect(opened).toHaveLength(1);
+    });
+
+    // 3. Partial multi-file drop opens valid sibling target even when one target fails
+    readNoteSpy.mockRejectedValueOnce(new Error("Missing file"));
+    await act(async () => {
+      const opened = await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "vault_note",
+          vault_hash: "vh-f2",
+          rel_path: "Missing.md",
+          fallback_external_id: "fb-missing",
+        },
+        {
+          kind: "external_file",
+          external_id: "ext-sibling",
+          abs_path: "C:/Desktop/Sibling.md",
+          file_name: "Sibling.md",
+          content: "# Sibling\n",
+          hash: "h-sib",
+          mtime_ms: 1500,
+        },
+      ]);
+      expect(opened).toHaveLength(1);
+      expect(opened[0].externalId).toBe("ext-sibling");
+    });
+    expect(closeExtSpy).toHaveBeenCalledWith("fb-missing");
+
+    // 4. 1-arg Sidebar openNoteTab and 2-arg expectedVaultHash openNoteTab do NOT coalesce
+    readNoteSpy.mockClear();
+    let resolve1Arg!: (file: tauriApi.NoteFileContent) => void;
+    let resolve2Arg!: (file: tauriApi.NoteFileContent) => void;
+    readNoteSpy
+      .mockImplementationOnce(
+        () =>
+          new Promise<tauriApi.NoteFileContent>((resolve) => {
+            resolve1Arg = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<tauriApi.NoteFileContent>((resolve) => {
+            resolve2Arg = resolve;
+          }),
+      );
+
+    const p1Arg = useVaultStore.getState().openNoteTab("RaceHash.md");
+    const p2Arg = useVaultStore.getState().openNoteTab("RaceHash.md", {
+      expectedVaultHash: "vh-f2",
+      fallbackExternalId: "fb-rh",
+    });
+    expect(readNoteSpy).toHaveBeenCalledTimes(2);
+    expect(readNoteSpy).toHaveBeenNthCalledWith(1, "RaceHash.md");
+    expect(readNoteSpy).toHaveBeenNthCalledWith(2, "RaceHash.md", "vh-f2");
+
+    await act(async () => {
+      resolve1Arg({
+        rel_path: "RaceHash.md",
+        content: "# RH\n",
+        hash: "h-rh",
+        mtime_ms: 1000,
+      });
+      resolve2Arg({
+        rel_path: "RaceHash.md",
+        content: "# RH\n",
+        hash: "h-rh",
+        mtime_ms: 1000,
+      });
+      await Promise.all([p1Arg, p2Arg]);
+    });
+
+    // 5. openExternalById checks promotedExternalRedirects[file.external_id] for coalesced owner IDs,
+    //    and external_file opened while Vault is active triggers reconcileVaultPromotions
+    useVaultStore.setState((s) => ({
+      promotedExternalRedirects: {
+        ...s.promotedExternalRedirects,
+        "ext-canonical": {
+          vaultGeneration: s.vaultGeneration,
+          relPath: "RaceHash.md",
+        },
+      },
+    }));
+    vi.spyOn(tauriApi, "readExternalMarkdown").mockResolvedValueOnce({
+      external_id: "ext-canonical",
+      abs_path: "D:/vault/RaceHash.md",
+      file_name: "RaceHash.md",
+      content: "# RH\n",
+      hash: "h-rh",
+      mtime_ms: 1000,
+    });
+    await act(async () => {
+      const redirected = await useVaultStore
+        .getState()
+        .openExternalById("ext-alias");
+      expect(redirected?.sourceKind).toBe("vault");
+      expect(redirected?.relPath).toBe("RaceHash.md");
+    });
+
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValueOnce({
+      vault_hash: "vh-f2",
+      candidates: [{ external_id: "ext-in-vault", rel_path: "InsideNow.md" }],
+    });
+    readNoteSpy.mockResolvedValueOnce({
+      rel_path: "InsideNow.md",
+      content: "# Inside Now\n",
+      hash: "h-in",
+      mtime_ms: 2000,
+    });
+    await act(async () => {
+      const opened = await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-in-vault",
+          abs_path: "D:/vault/InsideNow.md",
+          file_name: "InsideNow.md",
+          content: "# Inside Now\n",
+          hash: "h-in",
+          mtime_ms: 2000,
+        },
+      ]);
+      expect(opened[0]?.sourceKind).toBe("vault");
+      expect(opened[0]?.relPath).toBe("InsideNow.md");
+    });
+    expect(closeExtSpy).toHaveBeenCalledWith("ext-in-vault");
+  });
+
+  it("activateNavEntry supports in_note_ai_chat and anchored note navigation on external:<id> tabs without deleting chat sessions", async () => {
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-ai-nav",
+          abs_path: "C:/Desktop/Discuss.md",
+          file_name: "Discuss.md",
+          content: "# Discuss\n\nTarget paragraph.\n",
+          hash: "h-ai-nav",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+
+    const extTab = useVaultStore.getState().openTabs[0];
+    useInNoteAiStore.getState().saveSession({
+      chatId: "chat-ext-1",
+      relPath: extTab.relPath,
+      tabId: extTab.id,
+      pane: "primary",
+      messages: [
+        { id: "m1", role: "user", text: "Explain this", createdAt: 1000 },
+      ],
+      lastAnchorBlockId: "blk-1",
+      updatedAt: 1000,
+    });
+
+    const readNoteSpy = vi.spyOn(tauriApi, "readNoteFile");
+
+    act(() => {
+      useVaultStore.getState().jumpToNoteAnchorFromDiscuss({
+        relPath: extTab.relPath,
+        tabId: extTab.id,
+        pane: "primary",
+        chatId: "chat-ext-1",
+        anchorBlockId: "blk-1",
+        anchorSnippet: "Target paragraph.",
+      });
+    });
+
+    // Navigate back to in_note_ai_chat -> must succeed & keep session intact without calling readNoteFile
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateBack()).toBe(true);
+    });
+    expect(readNoteSpy).not.toHaveBeenCalled();
+    expect(useInNoteAiStore.getState().getSession("chat-ext-1")).toBeTruthy();
+    expect(useVaultStore.getState().pendingInNoteChatRestore?.chatId).toBe(
+      "chat-ext-1",
+    );
+    expect(useVaultStore.getState().pendingInNoteChatRestore?.relPath).toBe(
+      "external:ext-ai-nav",
+    );
+
+    // Navigate forward back to anchored note -> sets pendingAnchorHighlight cleanly
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateForward()).toBe(true);
+    });
+    expect(readNoteSpy).not.toHaveBeenCalled();
+    expect(useVaultStore.getState().pendingAnchorHighlight?.relPath).toBe(
+      "external:ext-ai-nav",
+    );
+    expect(useVaultStore.getState().pendingAnchorHighlight?.blockId).toBe("blk-1");
+  });
+
+  it("flushSaveForWindowClose awaits in-flight KeepMine and Restore writes and focuses splitTabId without duplicating it into activeTabId", async () => {
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-primary",
+          abs_path: "C:/Desktop/Primary.md",
+          file_name: "Primary.md",
+          content: "# Primary\n",
+          hash: "h-p",
+          mtime_ms: 1000,
+        },
+        {
+          kind: "external_file",
+          external_id: "ext-split-km",
+          abs_path: "C:/Desktop/SplitKM.md",
+          file_name: "SplitKM.md",
+          content: "# Split KM\n",
+          hash: "h-skm",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+
+    const [primaryTab, splitTab] = useVaultStore.getState().openTabs;
+    act(() => {
+      useVaultStore.setState({
+        activeTabId: primaryTab.id,
+        splitTabId: splitTab.id,
+        focusedPane: "primary",
+        openTabs: useVaultStore.getState().openTabs.map((t) =>
+          t.id === splitTab.id
+            ? {
+                ...t,
+                isDirty: true,
+                conflict: {
+                  diskContent: "disk",
+                  diskHash: "h-disk",
+                  diskMtimeMs: 1200,
+                  detectedAt: 1200,
+                },
+              }
+            : t,
+        ),
+      });
+    });
+
+    let resolveKeepMine!: (outcome: tauriApi.ExternalWriteOutcome) => void;
+    const writeSpy = vi
+      .spyOn(tauriApi, "writeExternalMarkdown")
+      .mockImplementationOnce(
+        () =>
+          new Promise<tauriApi.ExternalWriteOutcome>((resolve) => {
+            resolveKeepMine = resolve;
+          }),
+      );
+
+    const keepMineFlight = useVaultStore
+      .getState()
+      .resolveConflictKeepMine(splitTab.id);
+
+    // Trigger window close while KeepMine is still in flight -> must await KeepMine before returning!
+    let closeResolved = false;
+    const closeFlight = useVaultStore
+      .getState()
+      .flushSaveForWindowClose()
+      .then((res) => {
+        closeResolved = true;
+        return res;
+      });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(closeResolved).toBe(false);
+
+    let canClose = false;
+    await act(async () => {
+      resolveKeepMine({ kind: "saved", hash: "h-km-ok", mtime_ms: 2000 });
+      await keepMineFlight;
+      canClose = await closeFlight;
+    });
+    expect(canClose).toBe(true);
+
+    // Now test in-flight Restore failing with restore_unavailable -> awaits Restore and focuses split pane cleanly
+    act(() => {
+      useVaultStore.setState({
+        openTabs: useVaultStore.getState().openTabs.map((t) =>
+          t.id === splitTab.id ? { ...t, deletedOnDisk: true } : t,
+        ),
+      });
+    });
+    let resolveRestore!: (outcome: tauriApi.ExternalWriteOutcome) => void;
+    writeSpy.mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.ExternalWriteOutcome>((resolve) => {
+          resolveRestore = resolve;
+        }),
+    );
+    const restoreFlight = useVaultStore.getState().restoreDeletedTab(splitTab.id);
+    const closeFlight2 = useVaultStore.getState().flushSaveForWindowClose();
+
+    let canClose2 = true;
+    await act(async () => {
+      resolveRestore({
+        kind: "restore_unavailable",
+        reason: "Cannot recreate deleted path.",
+      });
+      await restoreFlight;
+      canClose2 = await closeFlight2;
+    });
+
+    expect(canClose2).toBe(false);
+    // Split tab focused in split pane WITHOUT duplicating splitTab.id into activeTabId!
+    expect(useVaultStore.getState().activeTabId).toBe(primaryTab.id);
+    expect(useVaultStore.getState().splitTabId).toBe(splitTab.id);
+    expect(useVaultStore.getState().focusedPane).toBe("split");
+  });
 });
