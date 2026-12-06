@@ -23,7 +23,9 @@ import {
   DEFAULT_AI_WORKSPACE_SHORTCUT,
   matchesShortcut,
 } from "../../lib/shortcuts";
+import { parseFrontmatter } from "../../lib/markdown";
 import {
+  forceCloseWindow,
   isTauriRuntime,
   listenVaultFsEvents,
   registerWindowCloseFlush,
@@ -31,8 +33,10 @@ import {
 } from "../../lib/tauri";
 import { buildLiveAppWorkspaceSnapshot, useAiStore } from "../../stores/aiStore";
 import {
+  type EditorViewMode,
   getTabEditor,
   registerTabEditor,
+  registerTabPreviewScrollHandler,
   useEditorStore,
 } from "../../stores/editorStore";
 import { useInNoteAiStore } from "../../stores/inNoteAiStore";
@@ -61,8 +65,11 @@ import {
 } from "../editor/extensions/WikilinkNode";
 import {
   type InlineAiTrigger,
+  type NoteSummary,
   NotionEditor,
+  type TocHeading,
 } from "../editor/NotionEditor";
+import { MarkdownSourceEditor } from "../editor/MarkdownSourceEditor";
 import type { PageTreeNode } from "../../lib/pageTree";
 import { SettingsModal, type SettingsTabId } from "../settings/SettingsModal";
 import { CommandPalette } from "./CommandPalette";
@@ -80,6 +87,7 @@ export interface WorkspaceLayoutProps {
   renderDatabaseBlock?: (
     configYaml: string,
     onChangeYaml: (nextYaml: string) => void,
+    options?: { readOnly?: boolean },
   ) => ReactNode;
   renderAiWorkspace?: () => ReactNode;
   renderMcpSettingsTab?: () => ReactNode;
@@ -105,11 +113,376 @@ interface InlineAiSession {
   tabId: string;
   pane: "primary" | "split";
   notePath: string;
+  isExternal: boolean;
+  capturedVaultGeneration: number;
   noteContext: string;
   trigger: InlineAiTrigger;
   anchorRect: { left: number; top: number; bottom: number } | null;
   restoredChatId?: string | null;
   restoredMessages?: InNoteChatMessage[] | null;
+}
+
+interface EditorPaneViewProps {
+  tab: OpenNoteTab;
+  pane: "primary" | "split";
+  isFocused: boolean;
+  hasWorkspaceSplit: boolean;
+  editorViewMode: EditorViewMode;
+  vaultPath: string | null;
+  notesCatalog: NoteSummary[];
+  addPropertySignal: number;
+  renderDatabaseBlock?: WorkspaceLayoutProps["renderDatabaseBlock"];
+  onFocusPane: (pane: "primary" | "split") => void;
+  onMarkDirty: (tabId: string, nextRaw: string) => void;
+  onReload: (tabId: string) => void;
+  onKeepMine: (tabId: string) => void;
+  onRestoreDeleted: (tabId: string) => void;
+  onRetrySave: (tabId: string) => void;
+  onDiscardClose: (tabId: string) => void;
+  onImportExternal: (tabId: string) => void;
+  onOpenWikilink: (target: string, pane: "primary" | "split", tab: OpenNoteTab) => void;
+  onTriggerInlineAi: (
+    tab: OpenNoteTab,
+    pane: "primary" | "split",
+    trigger: InlineAiTrigger,
+  ) => void;
+  onHeadingsChange: (tabId: string, headings: TocHeading[]) => void;
+  onAiDiffInvalidated: () => void;
+  onRequestExport: (tab: OpenNoteTab) => void;
+  onRequestAddProperty: (pane: "primary" | "split", tabId: string) => void;
+  onOpenNote: (relPath: string, pane: "primary" | "split") => void;
+  onEditorReady: (
+    tabId: string,
+    pane: "primary" | "split",
+    editor: Parameters<typeof registerTabEditor>[1],
+  ) => void;
+}
+
+function EditorPaneView({
+  tab,
+  pane,
+  isFocused,
+  hasWorkspaceSplit,
+  editorViewMode,
+  vaultPath,
+  notesCatalog,
+  addPropertySignal,
+  renderDatabaseBlock,
+  onFocusPane,
+  onMarkDirty,
+  onReload,
+  onKeepMine,
+  onRestoreDeleted,
+  onRetrySave,
+  onDiscardClose,
+  onImportExternal,
+  onOpenWikilink,
+  onTriggerInlineAi,
+  onHeadingsChange,
+  onAiDiffInvalidated,
+  onRequestExport,
+  onRequestAddProperty,
+  onOpenNote,
+  onEditorReady,
+}: EditorPaneViewProps) {
+  const isExternal = tab.sourceKind === "external";
+  const displayLabel = isExternal ? (tab.externalPath ?? tab.title) : tab.relPath;
+  const previewScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const [previewRaw, setPreviewRaw] = useState(tab.content);
+  const lastPreviewTabIdRef = useRef(tab.id);
+
+  useEffect(() => {
+    if (editorViewMode !== "split") {
+      lastPreviewTabIdRef.current = tab.id;
+      setPreviewRaw(tab.content);
+      return;
+    }
+    if (lastPreviewTabIdRef.current !== tab.id) {
+      lastPreviewTabIdRef.current = tab.id;
+      setPreviewRaw(tab.content);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPreviewRaw(tab.content);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [editorViewMode, tab.id, tab.content]);
+
+  useEffect(() => {
+    if (editorViewMode !== "split") {
+      registerTabPreviewScrollHandler(tab.id, null, pane);
+    }
+    return () => {
+      registerTabPreviewScrollHandler(tab.id, null, pane);
+    };
+  }, [editorViewMode, pane, tab.id]);
+
+  const previewTab = useMemo(
+    () => ({ ...tab, content: previewRaw }),
+    [tab, previewRaw],
+  );
+
+  const previewFullWidth = useMemo(() => {
+    const parsed = parseFrontmatter(previewRaw);
+    if (
+      parsed.frontmatterRaw !== null &&
+      typeof parsed.frontmatter.fullWidth === "boolean"
+    ) {
+      return parsed.frontmatter.fullWidth;
+    }
+    return tab.fullWidth;
+  }, [previewRaw, tab.fullWidth]);
+
+  const handleSourceScrollRatio = useCallback((ratio: number) => {
+    const el = previewScrollRef.current;
+    if (!el) {
+      return;
+    }
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    el.scrollTop = Math.round(ratio * maxScroll);
+  }, []);
+
+  const paneRenderDatabaseBlock = useCallback(
+    (
+      configYaml: string,
+      onChangeYaml: (nextYaml: string) => void,
+      options?: { readOnly?: boolean },
+    ) => {
+      if (isExternal || vaultPath === null) {
+        return (
+          <div
+            data-testid="external-database-notice"
+            className="rounded-xl border border-[var(--mn-border)] bg-[var(--mn-elevated)]/60 px-4 py-3 text-xs text-[var(--mn-muted)]"
+          >
+            Database embeds require a Vault. Import this file into a Vault to
+            view live database tables and boards.
+          </div>
+        );
+      }
+      if (renderDatabaseBlock) {
+        return renderDatabaseBlock(configYaml, onChangeYaml, options);
+      }
+      return (
+        <EmbeddedDatabaseView
+          configYaml={configYaml}
+          onChangeYaml={onChangeYaml}
+          readOnly={Boolean(options?.readOnly)}
+          onOpenNote={(relPath) => onOpenNote(relPath, pane)}
+        />
+      );
+    },
+    [isExternal, onOpenNote, pane, renderDatabaseBlock, vaultPath],
+  );
+
+  const editorWidthClass = tab.fullWidth
+    ? "w-full px-8 sm:px-14 pb-28"
+    : "mx-auto w-full max-w-[680px] px-8 sm:px-14 pb-28";
+
+  const previewEditorWidthClass = previewFullWidth
+    ? "w-full px-8 sm:px-14 pb-28"
+    : "mx-auto w-full max-w-[680px] px-8 sm:px-14 pb-28";
+
+  const showSaveErrorBanner =
+    !tab.conflict &&
+    !tab.deletedOnDisk &&
+    Boolean(tab.saveError || tab.restoreUnavailableReason);
+
+  return (
+    <section
+      onMouseDown={() => onFocusPane(pane)}
+      className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--mn-bg)] ${
+        hasWorkspaceSplit && isFocused
+          ? "ring-1 ring-inset ring-[var(--mn-accent)]/20"
+          : ""
+      }`}
+    >
+      {tab.conflict && (
+        <ConflictBanner
+          relPath={displayLabel}
+          localContent={tab.content}
+          conflict={tab.conflict}
+          onReload={() => onReload(tab.id)}
+          onKeepMine={() => onKeepMine(tab.id)}
+          onDiscardAndClose={
+            isExternal ? () => onDiscardClose(tab.id) : undefined
+          }
+        />
+      )}
+
+      {tab.deletedOnDisk && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-red-500/20 bg-red-500/8 px-4 py-2 text-xs text-red-700 dark:text-red-300"
+        >
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+              <span className="truncate">
+                <strong>{displayLabel}</strong> was deleted on disk, but your
+                unsaved buffer is preserved.
+              </span>
+            </div>
+            {tab.restoreUnavailableReason && (
+              <span className="pl-6 text-[11px] text-red-700/90 dark:text-red-200/90">
+                {tab.restoreUnavailableReason}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onRestoreDeleted(tab.id)}
+              className="rounded-md bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700"
+            >
+              Save to Restore
+            </button>
+            {isExternal && vaultPath !== null && (
+              <button
+                type="button"
+                onClick={() => onImportExternal(tab.id)}
+                className="rounded-md border border-red-500/30 bg-[var(--mn-surface)] px-2.5 py-1 font-medium text-[var(--mn-text)] hover:bg-[var(--mn-hover)]"
+              >
+                Import to Vault
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onDiscardClose(tab.id)}
+              className="inline-flex items-center gap-1 rounded-md border border-red-500/30 px-2 py-1 hover:bg-red-500/10"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>Discard &amp; Close</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showSaveErrorBanner && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-red-500/20 bg-red-500/8 px-4 py-2 text-xs text-red-700 dark:text-red-300"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+            <span className="truncate">
+              {tab.restoreUnavailableReason ?? tab.saveError}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onRetrySave(tab.id)}
+              className="rounded-md bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700"
+            >
+              Retry Save
+            </button>
+            {isExternal && (
+              <button
+                type="button"
+                onClick={() => onDiscardClose(tab.id)}
+                className="inline-flex items-center gap-1 rounded-md border border-red-500/30 px-2 py-1 hover:bg-red-500/10"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>Discard &amp; Close</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {editorViewMode === "source" ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-4">
+          <MarkdownSourceEditor
+            value={tab.content}
+            onChange={(nextRaw) => onMarkDirty(tab.id, nextRaw)}
+            className="min-h-0 flex-1"
+          />
+        </div>
+      ) : editorViewMode === "split" ? (
+        <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--mn-border)] overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+          <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
+            <MarkdownSourceEditor
+              value={tab.content}
+              onChange={(nextRaw) => onMarkDirty(tab.id, nextRaw)}
+              onScrollRatioChange={handleSourceScrollRatio}
+              className="h-full min-h-0 rounded-none border-0"
+            />
+          </div>
+
+          <div
+            ref={previewScrollRef}
+            data-testid="split-preview-pane"
+            className="min-h-0 min-w-0 overflow-y-auto scroll-smooth bg-[var(--mn-bg)]"
+          >
+            <PageHeader
+              key={`preview-hdr:${pane}:${tab.id}`}
+              tab={previewTab}
+              pane={pane}
+              previewMode
+            />
+            <PropertiesBar
+              key={`preview-props:${pane}:${tab.id}`}
+              tab={previewTab}
+              previewMode
+            />
+            <div className={previewEditorWidthClass}>
+              <NotionEditor
+                key={`preview-ed:${pane}:${tab.id}`}
+                tabId={tab.id}
+                notePath={tab.relPath}
+                vaultPath={isExternal ? null : vaultPath}
+                externalId={isExternal ? (tab.externalId ?? null) : null}
+                initialRaw={previewRaw}
+                notesCatalog={isExternal ? [] : notesCatalog}
+                previewMode
+                onContentChange={() => {}}
+                onHeadingsChange={(headings) => onHeadingsChange(tab.id, headings)}
+                onPreviewScrollHandlerReady={(handler) =>
+                  registerTabPreviewScrollHandler(tab.id, handler, pane)
+                }
+                renderDatabaseBlock={paneRenderDatabaseBlock}
+              />
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <PageHeader
+            key={`hdr:${pane}:${tab.id}`}
+            tab={tab}
+            pane={pane}
+            onRequestExport={isExternal ? undefined : () => onRequestExport(tab)}
+            onRequestAddProperty={() => onRequestAddProperty(pane, tab.id)}
+          />
+          <PropertiesBar
+            key={`props:${pane}:${tab.id}`}
+            tab={tab}
+            openAddSignal={addPropertySignal}
+          />
+          <div className={editorWidthClass}>
+            <NotionEditor
+              tabId={tab.id}
+              notePath={tab.relPath}
+              vaultPath={isExternal ? null : vaultPath}
+              externalId={isExternal ? (tab.externalId ?? null) : null}
+              initialRaw={tab.content}
+              notesCatalog={isExternal ? [] : notesCatalog}
+              onContentChange={(nextRaw) => onMarkDirty(tab.id, nextRaw)}
+              onOpenWikilink={(target) => onOpenWikilink(target, pane, tab)}
+              onTriggerInlineAi={(trigger) =>
+                onTriggerInlineAi(tab, pane, trigger)
+              }
+              onHeadingsChange={(headings) => onHeadingsChange(tab.id, headings)}
+              onAiDiffInvalidated={onAiDiffInvalidated}
+              renderDatabaseBlock={paneRenderDatabaseBlock}
+              onEditorReady={(editor) => onEditorReady(tab.id, pane, editor)}
+            />
+          </div>
+        </div>
+      )}
+    </section>
+  );
 }
 
 interface AnchorReturnChipState {
@@ -202,6 +575,7 @@ export function WorkspaceLayout({
     primary: { tabId: string; nonce: number } | null;
     split: { tabId: string; nonce: number } | null;
   }>({ primary: null, split: null });
+  const [windowCloseBlocked, setWindowCloseBlocked] = useState(false);
 
   const vaultPath = useVaultStore((s) => s.vaultPath);
   const vaultHash = useVaultStore((s) => s.vaultHash);
@@ -242,11 +616,15 @@ export function WorkspaceLayout({
   );
   const restoreDeletedTab = useVaultStore((s) => s.restoreDeletedTab);
   const handleExternalFsEvent = useVaultStore((s) => s.handleExternalFsEvent);
+  const importExternalTabToVault = useVaultStore(
+    (s) => s.importExternalTabToVault,
+  );
   const setFolderViewMode = useVaultStore((s) => s.setFolderViewMode);
   const navigateBack = useVaultStore((s) => s.navigateBack);
   const navigateForward = useVaultStore((s) => s.navigateForward);
 
   const sidebarOpen = useEditorStore((s) => s.sidebarOpen);
+  const editorViewMode = useEditorStore((s) => s.editorViewMode);
   const toggleCommandPalette = useEditorStore((s) => s.toggleCommandPalette);
   const setCommandPaletteOpen = useEditorStore((s) => s.setCommandPaletteOpen);
   const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
@@ -339,6 +717,7 @@ export function WorkspaceLayout({
 
       setAnchorReturnChip(null);
       const sessionId = ++inlineAiSessionIdRef.current;
+      const capturedVaultGeneration = useVaultStore.getState().vaultGeneration;
       setInlineAiSession((prev) => {
         if (prev) {
           const prevEd = getTabEditor(prev.tabId, prev.pane);
@@ -351,6 +730,8 @@ export function WorkspaceLayout({
           tabId: tab.id,
           pane,
           notePath: tab.relPath,
+          isExternal: tab.sourceKind === "external",
+          capturedVaultGeneration,
           noteContext,
           trigger,
           anchorRect,
@@ -380,6 +761,9 @@ export function WorkspaceLayout({
 
   const toggleAiHubFromShortcut = useCallback(() => {
     const vs = useVaultStore.getState();
+    if (!vs.vaultPath) {
+      return;
+    }
     if (vs.aiHubOpen) {
       vs.closeAiHub();
     } else {
@@ -520,6 +904,34 @@ export function WorkspaceLayout({
         return;
       }
       const mod = e.ctrlKey || e.metaKey;
+      if (
+        mod &&
+        e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "m" &&
+        !settingsOpen &&
+        !useEditorStore.getState().commandPaletteOpen
+      ) {
+        const state = useVaultStore.getState();
+        const isDb =
+          Boolean(state.activeFolderView) &&
+          state.activeFolderView?.mode !== "documents";
+        const targetId =
+          state.focusedPane === "split" && state.splitTabId
+            ? state.splitTabId
+            : state.activeTabId;
+        const hasActiveNote = Boolean(
+          !state.aiHubOpen &&
+            !isDb &&
+            targetId &&
+            state.openTabs.some((t) => t.id === targetId),
+        );
+        if (hasActiveNote) {
+          e.preventDefault();
+          void useEditorStore.getState().cycleEditorViewMode();
+          return;
+        }
+      }
       if (!mod || e.shiftKey || e.altKey) {
         return;
       }
@@ -544,8 +956,10 @@ export function WorkspaceLayout({
             ? stateAfter.openTabs.find((t) => t.id === targetId)
             : undefined;
           if (
+            stateAfter.vaultPath !== null &&
             !isDbView &&
             targetTab &&
+            targetTab.sourceKind !== "external" &&
             !targetTab.isVirtual &&
             !targetTab.isDirty &&
             targetTab.conflict === null &&
@@ -642,12 +1056,18 @@ export function WorkspaceLayout({
     };
   }, [flushSave]);
 
-  // Flush dirty non-conflicted tabs on Tauri window close & browser beforeunload
+  // Flush dirty tabs on Tauri window close (aborting destroy if any tab blocks) & browser beforeunload
   useEffect(() => {
     let unlistenWindowClose: (() => void) | null = null;
     let active = true;
 
-    void registerWindowCloseFlush(() => flushSave()).then((fn) => {
+    void registerWindowCloseFlush(async () => {
+      const canClose = await useVaultStore.getState().flushSaveForWindowClose();
+      if (active) {
+        setWindowCloseBlocked(!canClose);
+      }
+      return canClose;
+    }).then((fn) => {
       if (active) {
         unlistenWindowClose = fn;
       } else {
@@ -656,10 +1076,17 @@ export function WorkspaceLayout({
     });
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      const hasDirty = useVaultStore
+      const hasBlocking = useVaultStore
         .getState()
-        .openTabs.some((t) => t.isDirty);
-      if (hasDirty) {
+        .openTabs.some(
+          (t) =>
+            t.isDirty ||
+            t.conflict !== null ||
+            t.deletedOnDisk ||
+            t.saveError !== null ||
+            Boolean(t.restoreUnavailableReason),
+        );
+      if (hasBlocking) {
         void flushSave();
         if (!isTauriRuntime()) {
           e.preventDefault();
@@ -675,8 +1102,31 @@ export function WorkspaceLayout({
     };
   }, [flushSave]);
 
+  useEffect(() => {
+    if (!windowCloseBlocked) {
+      return;
+    }
+    const stillBlocking = openTabs.some(
+      (t) =>
+        t.isDirty ||
+        t.conflict !== null ||
+        t.deletedOnDisk ||
+        t.saveError !== null ||
+        Boolean(t.restoreUnavailableReason),
+    );
+    if (!stillBlocking) {
+      setWindowCloseBlocked(false);
+    }
+  }, [openTabs, windowCloseBlocked]);
+
   const handleOpenWikilink = useCallback(
-    (target: string, pane: "primary" | "split") => {
+    (target: string, pane: "primary" | "split", sourceTab?: OpenNoteTab) => {
+      if (sourceTab?.sourceKind === "external" || !useVaultStore.getState().vaultPath) {
+        useEditorStore
+          .getState()
+          .showToast("Import this file into a Vault to use wikilinks.", "info");
+        return;
+      }
       const { notePart } = splitWikilinkTarget(target);
       if (!notePart) {
         return;
@@ -691,7 +1141,7 @@ export function WorkspaceLayout({
     [createNote, notesCatalog, openNoteTab],
   );
 
-  // Close active Inline AI overlay if its tab closes, vault switches, AI Hub opens, or folder Database view opens.
+  // Close active Inline AI overlay if its tab closes, AI Hub opens, or folder Database view opens.
   useEffect(() => {
     if (!inlineAiSession) {
       return;
@@ -701,7 +1151,7 @@ export function WorkspaceLayout({
       inlineAiSession.tabId === splitTabId;
     const inFolderDbView =
       Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
-    if (!tabStillVisible || !vaultPath || inFolderDbView || aiHubOpen) {
+    if (!tabStillVisible || inFolderDbView || aiHubOpen) {
       closeInlineAiSession();
     }
   }, [
@@ -711,7 +1161,6 @@ export function WorkspaceLayout({
     closeInlineAiSession,
     inlineAiSession,
     splitTabId,
-    vaultPath,
   ]);
 
   // Consume pendingAnchorHighlight -> resolve block, scroll & flash highlight, show corner return chip.
@@ -723,7 +1172,7 @@ export function WorkspaceLayout({
     const inDbView =
       Boolean(state.activeFolderView) &&
       state.activeFolderView?.mode !== "documents";
-    if (!state.vaultPath || state.aiHubOpen || inDbView) {
+    if (state.openTabs.length === 0 || state.aiHubOpen || inDbView) {
       return;
     }
 
@@ -823,7 +1272,7 @@ export function WorkspaceLayout({
     const inDbView =
       Boolean(state.activeFolderView) &&
       state.activeFolderView?.mode !== "documents";
-    if (!state.vaultPath || state.aiHubOpen || inDbView) {
+    if (state.openTabs.length === 0 || state.aiHubOpen || inDbView) {
       return;
     }
 
@@ -903,6 +1352,8 @@ export function WorkspaceLayout({
       tabId: match.tab.id,
       pane: match.pane,
       notePath: match.tab.relPath,
+      isExternal: match.tab.sourceKind === "external",
+      capturedVaultGeneration: useVaultStore.getState().vaultGeneration,
       noteContext,
       trigger,
       anchorRect,
@@ -928,7 +1379,7 @@ export function WorkspaceLayout({
     }
     const inDbView =
       Boolean(activeFolderView) && activeFolderView?.mode !== "documents";
-    if (!vaultPath || aiHubOpen || inDbView || inlineAiSession) {
+    if (openTabs.length === 0 || aiHubOpen || inDbView || inlineAiSession) {
       setAnchorReturnChip(null);
       return;
     }
@@ -991,7 +1442,12 @@ export function WorkspaceLayout({
   const handleOpenHistoryForTab = useCallback(
     (tab?: OpenNoteTab | null) => {
       const target = tab ?? activeNoteTab;
-      if (!target || target.isVirtual) {
+      if (
+        !target ||
+        target.isVirtual ||
+        target.sourceKind === "external" ||
+        !useVaultStore.getState().vaultPath
+      ) {
         return;
       }
       setHistoryTarget({ noteRelPath: target.relPath, tabId: target.id });
@@ -1024,7 +1480,12 @@ export function WorkspaceLayout({
   const handleOpenExportForTab = useCallback(
     (tab?: OpenNoteTab | null) => {
       const target = tab ?? activeNoteTab;
-      if (!target || target.isVirtual) {
+      if (
+        !target ||
+        target.isVirtual ||
+        target.sourceKind === "external" ||
+        !useVaultStore.getState().vaultPath
+      ) {
         return;
       }
       setExportTarget({
@@ -1291,129 +1752,78 @@ export function WorkspaceLayout({
     setFolderViewMode,
   ]);
 
-  const renderEditorPane = (
-    tab: OpenNoteTab,
-    pane: "primary" | "split",
-  ) => {
-    const editorWidthClass = tab.fullWidth
-      ? "w-full px-8 sm:px-14 pb-28"
-      : "mx-auto w-full max-w-[680px] px-8 sm:px-14 pb-28";
+  const handleRequestAddProperty = useCallback(
+    (pane: "primary" | "split", tabId: string) => {
+      setAddPropertyRequest((prev) => ({
+        ...prev,
+        [pane]: {
+          tabId,
+          nonce: prev[pane]?.tabId === tabId ? prev[pane]!.nonce + 1 : 1,
+        },
+      }));
+    },
+    [],
+  );
 
-    const isFocused = focusedPane === pane;
+  const handleOpenNoteInPane = useCallback(
+    (relPath: string, pane: "primary" | "split") => {
+      void openNoteTab(relPath, { pane });
+    },
+    [openNoteTab],
+  );
 
-    return (
-      <section
-        key={`${pane}:${tab.id}`}
-        onMouseDown={() => setFocusedPane(pane)}
-        className={`flex min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--mn-bg)] ${
-          splitTab && isFocused ? "ring-1 ring-inset ring-[var(--mn-accent)]/20" : ""
-        }`}
-      >
-        {tab.conflict && (
-          <ConflictBanner
-            relPath={tab.relPath}
-            localContent={tab.content}
-            conflict={tab.conflict}
-            onReload={() => void reloadTabFromDisk(tab.id)}
-            onKeepMine={() => void resolveConflictKeepMine(tab.id)}
-          />
-        )}
+  const handleEditorReady = useCallback(
+    (
+      tabId: string,
+      pane: "primary" | "split",
+      editor: Parameters<typeof registerTabEditor>[1],
+    ) => {
+      registerTabEditor(tabId, editor, pane);
+      if (editor) {
+        setEditorReadyNonce((prev) => prev + 1);
+      }
+    },
+    [],
+  );
 
-        {tab.deletedOnDisk && (
-          <div
-            role="alert"
-            className="flex items-center justify-between gap-2 border-b border-red-500/20 bg-red-500/8 px-4 py-2 text-xs text-red-700 dark:text-red-300"
-          >
-            <div className="flex items-center gap-2">
-              <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
-              <span>
-                <strong>{tab.relPath}</strong> was deleted on disk, but your
-                unsaved buffer is preserved.
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => void restoreDeletedTab(tab.id)}
-                className="rounded-md bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700"
-              >
-                Save to Restore
-              </button>
-              <button
-                type="button"
-                onClick={() => void closeTab(tab.id)}
-                className="inline-flex items-center gap-1 rounded-md border border-red-500/30 px-2 py-1 hover:bg-red-500/10"
-              >
-                <Trash2 className="h-3 w-3" />
-                <span>Discard &amp; Close</span>
-              </button>
-            </div>
-          </div>
-        )}
+  const renderEditorPane = (tab: OpenNoteTab, pane: "primary" | "split") => (
+    <EditorPaneView
+      key={`${pane}:${tab.id}`}
+      tab={tab}
+      pane={pane}
+      isFocused={focusedPane === pane}
+      hasWorkspaceSplit={Boolean(splitTab)}
+      editorViewMode={editorViewMode}
+      vaultPath={vaultPath}
+      notesCatalog={notesCatalog}
+      addPropertySignal={
+        addPropertyRequest[pane]?.tabId === tab.id
+          ? addPropertyRequest[pane]!.nonce
+          : 0
+      }
+      renderDatabaseBlock={renderDatabaseBlock}
+      onFocusPane={setFocusedPane}
+      onMarkDirty={markTabDirty}
+      onReload={(tabId) => void reloadTabFromDisk(tabId)}
+      onKeepMine={(tabId) => void resolveConflictKeepMine(tabId)}
+      onRestoreDeleted={(tabId) => void restoreDeletedTab(tabId)}
+      onRetrySave={(tabId) => void flushSave(tabId)}
+      onDiscardClose={(tabId) => void closeTab(tabId, { forceDiscard: true })}
+      onImportExternal={(tabId) => void importExternalTabToVault(tabId)}
+      onOpenWikilink={handleOpenWikilink}
+      onTriggerInlineAi={handleTriggerInlineAi}
+      onHeadingsChange={setHeadingsForTab}
+      onAiDiffInvalidated={() => setDiffInvalidatedNonce((prev) => prev + 1)}
+      onRequestExport={handleOpenExportForTab}
+      onRequestAddProperty={handleRequestAddProperty}
+      onOpenNote={handleOpenNoteInPane}
+      onEditorReady={handleEditorReady}
+    />
+  );
 
-        <PageHeader
-          key={`hdr:${pane}:${tab.id}`}
-          tab={tab}
-          pane={pane}
-          onRequestExport={() => handleOpenExportForTab(tab)}
-          onRequestAddProperty={() =>
-            setAddPropertyRequest((prev) => ({
-              ...prev,
-              [pane]: {
-                tabId: tab.id,
-                nonce:
-                  prev[pane]?.tabId === tab.id ? prev[pane]!.nonce + 1 : 1,
-              },
-            }))
-          }
-        />
-        <PropertiesBar
-          key={`props:${pane}:${tab.id}`}
-          tab={tab}
-          openAddSignal={
-            addPropertyRequest[pane]?.tabId === tab.id
-              ? addPropertyRequest[pane]!.nonce
-              : 0
-          }
-        />
-
-        <div className={editorWidthClass}>
-          <NotionEditor
-            tabId={tab.id}
-            notePath={tab.relPath}
-            vaultPath={vaultPath}
-            initialRaw={tab.content}
-            notesCatalog={notesCatalog}
-            onContentChange={(nextRaw) => markTabDirty(tab.id, nextRaw)}
-            onOpenWikilink={(target) => handleOpenWikilink(target, pane)}
-            onTriggerInlineAi={(trigger) =>
-              handleTriggerInlineAi(tab, pane, trigger)
-            }
-            onHeadingsChange={(headings) => setHeadingsForTab(tab.id, headings)}
-            onAiDiffInvalidated={() =>
-              setDiffInvalidatedNonce((prev) => prev + 1)
-            }
-            renderDatabaseBlock={
-              renderDatabaseBlock ??
-              ((configYaml, onChangeYaml) => (
-                <EmbeddedDatabaseView
-                  configYaml={configYaml}
-                  onChangeYaml={onChangeYaml}
-                  onOpenNote={(relPath) => void openNoteTab(relPath, { pane })}
-                />
-              ))
-            }
-            onEditorReady={(editor) => {
-              registerTabEditor(tab.id, editor, pane);
-              if (editor) {
-                setEditorReadyNonce((prev) => prev + 1);
-              }
-            }}
-          />
-        </div>
-      </section>
-    );
-  };
+  const canShowVaultNoteModals = Boolean(
+    activeNoteTab && activeNoteTab.sourceKind !== "external" && vaultPath !== null,
+  );
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--mn-bg)] text-[var(--mn-text)]">
@@ -1426,7 +1836,44 @@ export function WorkspaceLayout({
       )}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TabBar onOpenHistory={() => handleOpenHistoryForTab()} />
+        <TabBar
+          onOpenHistory={() => handleOpenHistoryForTab()}
+          onImportExternalTab={(tab) => void importExternalTabToVault(tab.id)}
+        />
+
+        {windowCloseBlocked && (
+          <div
+            role="alert"
+            data-testid="window-close-guard-banner"
+            className="mn-animate-toast flex flex-wrap items-center justify-between gap-2 border-b border-red-500/25 bg-red-500/10 px-4 py-2 text-xs text-red-700 dark:text-red-300"
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle
+                className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400"
+                strokeWidth={1.7}
+              />
+              <span className="font-medium">
+                Unsaved changes or conflicts could not be saved before closing.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setWindowCloseBlocked(false)}
+                className="rounded-lg border border-[var(--mn-border-strong)] bg-[var(--mn-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mn-text)] shadow-[var(--mn-shadow-sm)] transition-colors hover:bg-[var(--mn-hover)]"
+              >
+                Stay &amp; Resolve
+              </button>
+              <button
+                type="button"
+                onClick={() => void forceCloseWindow()}
+                className="rounded-lg bg-red-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-red-700"
+              >
+                Discard Unsaved &amp; Close Window
+              </button>
+            </div>
+          </div>
+        )}
 
         {statusToast && (
           <div
@@ -1614,6 +2061,7 @@ export function WorkspaceLayout({
           editor={getTabEditor(inlineAiSession.tabId, inlineAiSession.pane)}
           trigger={inlineAiSession.trigger}
           notePath={inlineAiSession.notePath}
+          isExternalNote={inlineAiSession.isExternal || vaultPath === null}
           noteContext={inlineAiSession.noteContext}
           anchorRect={inlineAiSession.anchorRect}
           restoredChatId={inlineAiSession.restoredChatId}
@@ -1630,10 +2078,16 @@ export function WorkspaceLayout({
               preCommitEditor && !preCommitEditor.isDestroyed
                 ? preCommitEditor.state.doc
                 : null;
-            const currentTab = useVaultStore
-              .getState()
-              .openTabs.find((t) => t.id === capturedSession.tabId);
-            if (currentTab && !currentTab.isVirtual) {
+            const preState = useVaultStore.getState();
+            const currentTab = preState.openTabs.find(
+              (t) => t.id === capturedSession.tabId,
+            );
+            if (
+              currentTab &&
+              !currentTab.isVirtual &&
+              currentTab.sourceKind !== "external" &&
+              preState.vaultPath !== null
+            ) {
               await saveNoteVersion(
                 currentTab.relPath,
                 "pre_ai",
@@ -1648,9 +2102,14 @@ export function WorkspaceLayout({
             const postIsDbView =
               Boolean(postState.activeFolderView) &&
               postState.activeFolderView?.mode !== "documents";
+            const vaultTabSwitchedVault =
+              !capturedSession.isExternal &&
+              (!postState.vaultPath ||
+                postState.vaultGeneration !==
+                  capturedSession.capturedVaultGeneration);
             if (
               inlineAiSessionIdRef.current !== capturedSessionId ||
-              !postState.vaultPath ||
+              vaultTabSwitchedVault ||
               postState.aiHubOpen ||
               postIsDbView ||
               expectedActiveTabId !== capturedSession.tabId
@@ -1744,10 +2203,14 @@ export function WorkspaceLayout({
       <CommandPalette
         onOpenSettings={() => handleOpenSettings("general")}
         onOpenHistory={
-          activeNoteTab ? () => handleOpenHistoryForTab(activeNoteTab) : undefined
+          canShowVaultNoteModals && activeNoteTab
+            ? () => handleOpenHistoryForTab(activeNoteTab)
+            : undefined
         }
         onOpenExport={
-          activeNoteTab ? () => handleOpenExportForTab(activeNoteTab) : undefined
+          canShowVaultNoteModals && activeNoteTab
+            ? () => handleOpenExportForTab(activeNoteTab)
+            : undefined
         }
       />
       <SettingsModal

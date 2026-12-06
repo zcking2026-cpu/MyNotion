@@ -278,6 +278,7 @@ export interface InNoteAiOverlayProps {
   editor: Editor | null;
   trigger: InlineAiTrigger;
   notePath: string;
+  isExternalNote?: boolean;
   noteContext?: string;
   anchorRect?: { left: number; top: number; bottom: number } | null;
   restoredChatId?: string | null;
@@ -301,6 +302,7 @@ export function InNoteAiOverlay({
   editor,
   trigger,
   notePath,
+  isExternalNote = false,
   noteContext,
   anchorRect,
   restoredChatId = null,
@@ -1292,11 +1294,15 @@ export function InNoteAiOverlay({
             }
             if (isWebToolName(tc.name)) {
               let policy: "ask" | "always_allow" | "disabled" = "always_allow";
-              try {
-                const stored = await getToolApprovalPolicy(tc.name);
-                policy = stored === "disabled" ? "disabled" : "always_allow";
-              } catch {
-                policy = "always_allow";
+              const skipVaultPolicyLookup =
+                isExternalNote || notePath.startsWith("external:");
+              if (!skipVaultPolicyLookup) {
+                try {
+                  const stored = await getToolApprovalPolicy(tc.name);
+                  policy = stored === "disabled" ? "disabled" : "always_allow";
+                } catch {
+                  policy = "always_allow";
+                }
               }
               if (runIdRef.current !== currentRunId || !isMountedRef.current) {
                 return;

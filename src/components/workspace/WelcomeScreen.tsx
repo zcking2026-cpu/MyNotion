@@ -1,4 +1,5 @@
 import {
+  FileText,
   FolderOpen,
   FolderPlus,
   Moon,
@@ -9,6 +10,7 @@ import {
   type AppHealthInfo,
   getAppHealth,
   isTauriRuntime,
+  pickAndOpenMarkdownFiles,
   pickVaultFolder,
   toggleMaximizeWindow,
 } from "../../lib/tauri";
@@ -23,9 +25,11 @@ export function WelcomeScreen() {
   const loadRecentVaults = useVaultStore((s) => s.loadRecentVaults);
   const openVault = useVaultStore((s) => s.openVault);
   const createStarterVault = useVaultStore((s) => s.createStarterVault);
+  const openMarkdownTargets = useVaultStore((s) => s.openMarkdownTargets);
 
   const theme = useEditorStore((s) => s.theme);
   const toggleTheme = useEditorStore((s) => s.toggleTheme);
+  const showToast = useEditorStore((s) => s.showToast);
 
   const [health, setHealth] = useState<AppHealthInfo | null>(null);
   const [manualMode, setManualMode] = useState<"open" | "create" | null>(null);
@@ -72,6 +76,17 @@ export function WelcomeScreen() {
       await createStarterVault(selected).catch(() => {});
     } else if (!isTauriRuntime()) {
       setManualMode("create");
+    }
+  };
+
+  const handleOpenMarkdownFile = async () => {
+    try {
+      const targets = await pickAndOpenMarkdownFiles();
+      if (targets.length > 0) {
+        await openMarkdownTargets(targets);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "error");
     }
   };
 
@@ -127,7 +142,7 @@ export function WelcomeScreen() {
 
       {/* Airy centered editorial onboarding */}
       <div className="flex flex-1 flex-col items-center justify-center px-6 py-12">
-        <div className="w-full max-w-lg">
+        <div className="w-full max-w-2xl">
           <div className="mb-8 text-center">
             <h1 className="text-[32px] leading-[1.15] font-bold tracking-[-0.035em] text-[var(--mn-text)]">
               MyNotion
@@ -153,7 +168,7 @@ export function WelcomeScreen() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <button
               type="button"
               disabled={isLoadingVault}
@@ -190,6 +205,26 @@ export function WelcomeScreen() {
                 </span>
                 <span className="mt-0.5 block text-[11.5px] text-[var(--mn-muted)]">
                   Start with sample nested pages
+                </span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isLoadingVault}
+              onClick={() => void handleOpenMarkdownFile()}
+              className="flex items-center gap-3 rounded-xl border border-[var(--mn-border)] bg-[var(--mn-surface)] px-4 py-3.5 text-left transition-colors duration-150 hover:border-[var(--mn-border-strong)] hover:bg-[var(--mn-elevated)]/65 disabled:opacity-50"
+            >
+              <FileText
+                className="h-5 w-5 shrink-0 text-[var(--mn-muted)]"
+                strokeWidth={1.6}
+              />
+              <span>
+                <span className="block text-[13px] font-medium text-[var(--mn-text)]">
+                  Open .md File
+                </span>
+                <span className="mt-0.5 block text-[11.5px] text-[var(--mn-muted)]">
+                  Edit a standalone Markdown file
                 </span>
               </span>
             </button>

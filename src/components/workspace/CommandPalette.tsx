@@ -18,7 +18,11 @@ import {
   Terminal,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { type SearchHit, searchNotes } from "../../lib/tauri";
+import {
+  pickAndOpenMarkdownFiles,
+  type SearchHit,
+  searchNotes,
+} from "../../lib/tauri";
 import { formatShortcutLabel } from "../../lib/shortcuts";
 import { useAiStore } from "../../stores/aiStore";
 import { useEditorStore } from "../../stores/editorStore";
@@ -66,11 +70,19 @@ export function CommandPalette({
   const toggleTheme = useEditorStore((s) => s.toggleTheme);
   const toggleSidebar = useEditorStore((s) => s.toggleSidebar);
   const toggleRightDrawer = useEditorStore((s) => s.toggleRightDrawer);
+  const cycleEditorViewMode = useEditorStore((s) => s.cycleEditorViewMode);
   const setFocusTitleTabId = useEditorStore((s) => s.setFocusTitleTabId);
+  const showToast = useEditorStore((s) => s.showToast);
   const aiWorkspaceShortcut = useEditorStore((s) => s.aiWorkspaceShortcut);
 
+  const vaultPath = useVaultStore((s) => s.vaultPath);
+  const openTabs = useVaultStore((s) => s.openTabs);
+  const activeTabId = useVaultStore((s) => s.activeTabId);
+  const splitTabId = useVaultStore((s) => s.splitTabId);
+  const focusedPane = useVaultStore((s) => s.focusedPane);
   const notesCatalog = useVaultStore((s) => s.notesCatalog);
   const openNoteTab = useVaultStore((s) => s.openNoteTab);
+  const openMarkdownTargets = useVaultStore((s) => s.openMarkdownTargets);
   const createNote = useVaultStore((s) => s.createNote);
   const toggleSplitPane = useVaultStore((s) => s.toggleSplitPane);
   const flushSave = useVaultStore((s) => s.flushSave);
@@ -78,6 +90,11 @@ export function CommandPalette({
   const navigateBack = useVaultStore((s) => s.navigateBack);
   const navigateForward = useVaultStore((s) => s.navigateForward);
   const openAiHub = useVaultStore((s) => s.openAiHub);
+
+  const targetTabId =
+    focusedPane === "split" && splitTabId ? splitTabId : activeTabId;
+  const activeTab = openTabs.find((t) => t.id === targetTabId) ?? null;
+  const isExternalActive = activeTab?.sourceKind === "external";
 
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
@@ -90,6 +107,10 @@ export function CommandPalette({
       setSelectedIndex(0);
       return;
     }
+    if (!vaultPath) {
+      setHits([]);
+      return;
+    }
 
     const cleanQuery = query.trim().replace(/^>\s*/, "");
     const timer = setTimeout(() => {
@@ -99,30 +120,63 @@ export function CommandPalette({
     }, 100);
 
     return () => clearTimeout(timer);
-  }, [commandPaletteOpen, query]);
+  }, [commandPaletteOpen, query, vaultPath]);
 
   const commands = useMemo<PaletteCommand[]>(() => {
     const list: PaletteCommand[] = [
       {
-        id: "cmd:ai-workspace",
-        label: "Open AI Workspace",
-        shortcut: formatShortcutLabel(aiWorkspaceShortcut),
-        icon: <Sparkles className="h-4 w-4" strokeWidth={1.6} />,
-        run: () => {
-          openAiHub(useAiStore.getState().activeSessionId);
-        },
-      },
-      {
-        id: "cmd:new-note",
-        label: "Create New Note",
-        icon: <FilePlus className="h-4 w-4" strokeWidth={1.6} />,
+        id: "cmd:open-md-file",
+        label: "Open .md File...",
+        shortcut: "Ctrl+O",
+        icon: <FileText className="h-4 w-4" strokeWidth={1.6} />,
         run: async () => {
-          const created = await createNote("", "Untitled");
-          if (created) {
-            setFocusTitleTabId(created.id);
+          try {
+            const targets = await pickAndOpenMarkdownFiles();
+            if (targets.length > 0) {
+              await openMarkdownTargets(targets);
+            }
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err), "error");
           }
         },
       },
+      {
+        id: "cmd:editor-view-mode",
+        label: "Switch Editor Mode (Visual / Split / Source)",
+        shortcut: "Ctrl+Shift+M",
+        icon: <Columns2 className="h-4 w-4" strokeWidth={1.6} />,
+        run: async () => {
+          await cycleEditorViewMode();
+        },
+      },
+    ];
+
+    if (vaultPath !== null) {
+      list.push(
+        {
+          id: "cmd:ai-workspace",
+          label: "Open AI Workspace",
+          shortcut: formatShortcutLabel(aiWorkspaceShortcut),
+          icon: <Sparkles className="h-4 w-4" strokeWidth={1.6} />,
+          run: () => {
+            openAiHub(useAiStore.getState().activeSessionId);
+          },
+        },
+        {
+          id: "cmd:new-note",
+          label: "Create New Note",
+          icon: <FilePlus className="h-4 w-4" strokeWidth={1.6} />,
+          run: async () => {
+            const created = await createNote("", "Untitled");
+            if (created) {
+              setFocusTitleTabId(created.id);
+            }
+          },
+        },
+      );
+    }
+
+    list.push(
       {
         id: "cmd:save",
         label: "Save All Open Notes",
@@ -189,17 +243,20 @@ export function CommandPalette({
           toggleRightDrawer();
         },
       },
-      {
+    );
+
+    if (vaultPath !== null) {
+      list.push({
         id: "cmd:switch-vault",
         label: "Switch Vault / Return to Welcome",
         icon: <FolderOpen className="h-4 w-4" strokeWidth={1.6} />,
         run: async () => {
           await closeVault();
         },
-      },
-    ];
+      });
+    }
 
-    if (onOpenHistory) {
+    if (onOpenHistory && !isExternalActive && vaultPath !== null) {
       list.push({
         id: "cmd:history",
         label: "Version History",
@@ -210,7 +267,7 @@ export function CommandPalette({
       });
     }
 
-    if (onOpenExport) {
+    if (onOpenExport && !isExternalActive && vaultPath !== null) {
       list.push({
         id: "cmd:export",
         label: "Export Current Note...",
@@ -237,19 +294,24 @@ export function CommandPalette({
     aiWorkspaceShortcut,
     closeVault,
     createNote,
+    cycleEditorViewMode,
     flushSave,
+    isExternalActive,
     navigateBack,
     navigateForward,
     onOpenExport,
     onOpenHistory,
     onOpenSettings,
     openAiHub,
+    openMarkdownTargets,
     setFocusTitleTabId,
+    showToast,
     theme,
     toggleRightDrawer,
     toggleSidebar,
     toggleSplitPane,
     toggleTheme,
+    vaultPath,
   ]);
 
   const mergedNotes = useMemo(() => {

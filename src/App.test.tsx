@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -81,6 +82,7 @@ describe("App shell", () => {
     vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
     vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
     vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    useVaultStore.setState({ vaultPath: "D:/vault", vaultHash: "vh-app-test" });
 
     render(<WorkspaceLayout />);
 
@@ -151,6 +153,8 @@ describe("App shell", () => {
     vi.spyOn(tauriApi, "getBacklinks").mockResolvedValue([]);
 
     useVaultStore.setState({
+      vaultPath: "D:/vault",
+      vaultHash: "vh-arch",
       openTabs: [
         {
           id: "tab-arch",
@@ -198,5 +202,227 @@ describe("App shell", () => {
     // Outline drawer header displays quiet word & char count for the active note body
     const statsEl = screen.getByTestId("outline-note-stats");
     expect(statsEl.textContent).toContain("3 words · 21 chars");
+  });
+
+  it("handles StrictMode double-mount with delayed mount #1 registration, renders Zero-Vault WorkspaceLayout, acks requests, shows drag overlay, and returns to WelcomeScreen on last close", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getRecentVaults").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenExternalFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenDropMediaFiles").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "closeExternalMarkdown").mockResolvedValue();
+
+    let openEventHandler: ((env: tauriApi.PendingOpenEnvelope) => void) | null = null;
+    vi.spyOn(tauriApi, "listenOpenMarkdownEvents").mockImplementation(async (cb) => {
+      openEventHandler = cb;
+      return () => {
+        if (openEventHandler === cb) {
+          openEventHandler = null;
+        }
+      };
+    });
+
+    let dragStateHandler: ((s: tauriApi.MdDragState) => void) | null = null;
+    vi.spyOn(tauriApi, "listenMdDragState").mockImplementation(async (cb) => {
+      dragStateHandler = cb;
+      return () => {};
+    });
+
+    const pendingEnv: tauriApi.PendingOpenEnvelope = {
+      request_id: 7,
+      targets: [
+        {
+          kind: "external_file",
+          external_id: "ext-cold",
+          abs_path: "C:/Desktop/Cold.md",
+          file_name: "Cold.md",
+          content: "# Cold Start Doc\n\nLoaded directly.\n",
+          hash: "h-cold",
+          mtime_ms: 1000,
+        },
+      ],
+    };
+
+    const recordedGens: number[] = [];
+    const regSpy = vi
+      .spyOn(tauriApi, "registerOpenListener")
+      .mockImplementation((gen) => {
+        recordedGens.push(gen);
+        return Promise.resolve({
+          accepted: true,
+          listener_id: gen,
+          pending: recordedGens.length === 1 ? [pendingEnv] : [],
+        });
+      });
+
+    const ackSpy = vi.spyOn(tauriApi, "ackOpenRequests").mockResolvedValue();
+    const unregSpy = vi
+      .spyOn(tauriApi, "unregisterOpenListener")
+      .mockResolvedValue();
+
+    // 1. StrictMode double-mount: mount #1 unregisters cleanly without leaking listener; mount #2 registers & acks cold start
+    const strictView = render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(useVaultStore.getState().openTabs).toHaveLength(1);
+    });
+    expect(unregSpy).toHaveBeenCalledTimes(1);
+    const strictMount1Gen = unregSpy.mock.calls[0][0];
+    const strictMount2Gen = recordedGens[0];
+    expect(strictMount2Gen).toBeGreaterThan(strictMount1Gen);
+    expect(ackSpy).toHaveBeenCalledWith(strictMount2Gen, [7]);
+    expect(useVaultStore.getState().vaultPath).toBeNull();
+    expect(screen.getByText("Standalone Files")).toBeTruthy();
+
+    // 2. Explicit remount race: mount A starts registerOpenListener(genA) in-flight, unmounts,
+    //    mount B registers registerOpenListener(genB) first, and delayed genA resolves afterward!
+    strictView.unmount();
+    regSpy.mockReset();
+    ackSpy.mockClear();
+
+    let resolveDelayedMountA!: (res: tauriApi.RegisterOpenListenerResult) => void;
+    let remountCallCount = 0;
+    const remountGens: number[] = [];
+    regSpy.mockImplementation((gen) => {
+      remountCallCount += 1;
+      remountGens.push(gen);
+      if (remountCallCount === 1) {
+        return new Promise<tauriApi.RegisterOpenListenerResult>((resolve) => {
+          resolveDelayedMountA = resolve;
+        });
+      }
+      return Promise.resolve({
+        accepted: true,
+        listener_id: gen,
+        pending: [],
+      });
+    });
+
+    const mountA = render(<App />);
+    await waitFor(() => {
+      expect(regSpy).toHaveBeenCalledTimes(1);
+    });
+    mountA.unmount();
+
+    render(<App />);
+    await waitFor(() => {
+      expect(regSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(remountGens[1]).toBeGreaterThan(remountGens[0]);
+
+    // Delayed resolution of mount A arrives AFTER mount B -> rejected/ignored cleanly
+    await act(async () => {
+      resolveDelayedMountA({
+        accepted: false,
+        listener_id: remountGens[0],
+        pending: [],
+      });
+      await Promise.resolve();
+    });
+
+    // Warm single-instance open arrives on active mount B listener
+    await act(async () => {
+      openEventHandler?.({
+        request_id: 8,
+        targets: [
+          {
+            kind: "external_file",
+            external_id: "ext-warm",
+            abs_path: "C:/Desktop/Warm.md",
+            file_name: "Warm.md",
+            content: "# Warm Doc\n",
+            hash: "h-warm",
+            mtime_ms: 1100,
+          },
+        ],
+      });
+    });
+    await waitFor(() => {
+      expect(useVaultStore.getState().openTabs).toHaveLength(2);
+      expect(ackSpy).toHaveBeenCalledWith(remountGens[1], [8]);
+    });
+
+    // Drag-and-drop overlay renders cleanly on app:md-drag-state
+    act(() => {
+      dragStateHandler?.({ dragging: true, count: 1 });
+    });
+    expect(screen.getByTestId("md-drag-overlay")).toBeTruthy();
+    expect(screen.getByText(/Drop \.md file to open in MyNotion/i)).toBeTruthy();
+    act(() => {
+      dragStateHandler?.({ dragging: false, count: 0 });
+    });
+    expect(screen.queryByTestId("md-drag-overlay")).toBeNull();
+
+    // Closing all external tabs with vaultPath === null returns cleanly to WelcomeScreen
+    const tabIds = useVaultStore.getState().openTabs.map((t) => t.id);
+    for (const id of tabIds) {
+      await act(async () => {
+        await useVaultStore.getState().closeTab(id);
+      });
+    }
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Open Existing Folder/i }),
+      ).toBeTruthy();
+    });
+  });
+
+  it("WelcomeScreen offers Open .md File card and Ctrl+O invokes pickAndOpenMarkdownFiles", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getRecentVaults").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listenOpenMarkdownEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenExternalFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenMdDragState").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenDropMediaFiles").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerOpenListener").mockResolvedValue({
+      accepted: true,
+      listener_id: 1,
+      pending: [],
+    });
+    vi.spyOn(tauriApi, "unregisterOpenListener").mockResolvedValue();
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+
+    const pickSpy = vi
+      .spyOn(tauriApi, "pickAndOpenMarkdownFiles")
+      .mockResolvedValueOnce([
+        {
+          kind: "external_file",
+          external_id: "ext-pick",
+          abs_path: "C:/Docs/Picked.md",
+          file_name: "Picked.md",
+          content: "# Picked\n",
+          hash: "h-pick",
+          mtime_ms: 1000,
+        },
+      ]);
+
+    await act(async () => {
+      render(<App />);
+    });
+
+    const openMdBtn = screen.getByRole("button", { name: /Open \.md File/i });
+    expect(openMdBtn).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(openMdBtn);
+    });
+
+    await waitFor(() => {
+      expect(pickSpy).toHaveBeenCalledTimes(1);
+      expect(useVaultStore.getState().openTabs).toHaveLength(1);
+      expect(useVaultStore.getState().openTabs[0].title).toBe("Picked");
+    });
+
+    // Global Ctrl+O triggers pickAndOpenMarkdownFiles inside WorkspaceLayout too
+    pickSpy.mockResolvedValueOnce([]);
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "o", ctrlKey: true });
+    });
+    expect(pickSpy).toHaveBeenCalledTimes(2);
   });
 });

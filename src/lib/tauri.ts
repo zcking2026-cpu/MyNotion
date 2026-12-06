@@ -1969,12 +1969,24 @@ export async function registerWindowCloseFlush(
     }
     closing = true;
     try {
-      await onFlushBeforeClose();
-    } finally {
-      await win.destroy();
+      const canClose = await onFlushBeforeClose();
+      if (canClose) {
+        await win.destroy();
+      } else {
+        closing = false;
+      }
+    } catch {
+      closing = false;
     }
   });
   return unlisten;
+}
+
+export async function forceCloseWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await getCurrentWindow().destroy();
 }
 
 export async function minimizeWindow(): Promise<void> {

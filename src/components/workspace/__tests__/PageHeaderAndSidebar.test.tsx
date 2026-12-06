@@ -2082,4 +2082,250 @@ describe("PageHeader, PropertiesBar, TabBar, WindowControls & Notion Sidebar", (
       });
     }
   });
+
+  it("Sidebar renders Open Files in Vault and Zero-Vault modes, adapts header/menu, and hides Vault-only actions when vaultPath is null", async () => {
+    const extTab: OpenNoteTab = {
+      id: "tab-ext-sb",
+      sourceKind: "external",
+      externalId: "ext-sb-1",
+      externalPath: "C:/Desktop/Notes.md",
+      relPath: "external:ext-sb-1",
+      title: "Notes",
+      icon: null,
+      cover: null,
+      fullWidth: false,
+      content: "# Notes\n",
+      savedContent: "# Notes\n",
+      diskHash: "h-sb-1",
+      diskMtimeMs: 1000,
+      isDirty: true,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+      contentRevision: 1,
+    };
+
+    // 1. Zero-Vault mode (vaultPath === null)
+    useVaultStore.setState({
+      vaultPath: null,
+      vaultHash: null,
+      openTabs: [extTab],
+      activeTabId: extTab.id,
+      recentVaults: [
+        {
+          vault_hash: "rv-1",
+          root_path: "D:/MyVault",
+          display_name: "MyVault",
+          last_opened_at: 1000,
+        },
+      ],
+    });
+
+    const { rerender } = render(<Sidebar />);
+    expect(screen.getByText("Standalone Files")).toBeTruthy();
+    expect(screen.getByText("Open Files")).toBeTruthy();
+    expect(screen.getByText("Notes")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^New Page$/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^AI$/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Vault Table view" })).toBeNull();
+
+    // Switcher dropdown offers Open Vault Folder..., Create New Vault..., Recent Vaults
+    fireEvent.click(screen.getByRole("button", { name: /Standalone Files/i }));
+    expect(screen.getByText("Open Vault Folder...")).toBeTruthy();
+    expect(screen.getByText("Create New Vault...")).toBeTruthy();
+    expect(screen.getByText("MyVault")).toBeTruthy();
+    // Close dropdown before switching state
+    fireEvent.click(screen.getByRole("button", { name: /Standalone Files/i }));
+
+    // 2. Vault open alongside external tab -> shows Open Files AND labels vault close as "Close Vault"
+    act(() => {
+      useVaultStore.setState({
+        vaultPath: "D:/MyVault",
+        vaultHash: "rv-1",
+        openTabs: [extTab],
+        activeTabId: extTab.id,
+      });
+    });
+    rerender(<Sidebar />);
+    expect(screen.getByText("Open Files")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^MyVault$/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^New Page$/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^MyVault$/i }));
+    expect(screen.getByText("Close Vault")).toBeTruthy();
+    expect(screen.queryByText("Return to Welcome Screen")).toBeNull();
+  });
+
+  it("WorkspaceLayout wires Split 150ms debounced passive preview, scroll sync, Ctrl+Shift+M, external isolation, and window-close guard banner", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    const saveVersionSpy = vi
+      .spyOn(tauriApi, "saveNoteVersion")
+      .mockResolvedValue(null);
+    const getBacklinksSpy = vi
+      .spyOn(tauriApi, "getBacklinks")
+      .mockResolvedValue([]);
+    const forceCloseSpy = vi
+      .spyOn(tauriApi, "forceCloseWindow")
+      .mockResolvedValue();
+
+    let registeredCloseFlush: (() => Promise<boolean>) | null = null;
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockImplementation(async (cb) => {
+      registeredCloseFlush = cb;
+      return () => {};
+    });
+
+    const extTab: OpenNoteTab = {
+      id: "tab-ext-split",
+      sourceKind: "external",
+      externalId: "ext-split-1",
+      externalPath: "C:/Desktop/Spec.md",
+      relPath: "external:ext-split-1",
+      title: "Spec",
+      icon: null,
+      cover: null,
+      fullWidth: false,
+      content: "# Spec Heading\n\n```database\nview: table\n```\n\nSee [[OtherNote]].\n",
+      savedContent:
+        "# Spec Heading\n\n```database\nview: table\n```\n\nSee [[OtherNote]].\n",
+      diskHash: "h-sp-1",
+      diskMtimeMs: 1000,
+      isDirty: false,
+      isSaving: false,
+      lastSavedAt: null,
+      saveError: null,
+      conflict: null,
+      deletedOnDisk: false,
+      contentRevision: 0,
+    };
+
+    useVaultStore.setState({
+      vaultPath: null,
+      vaultHash: null,
+      openTabs: [extTab],
+      activeTabId: extTab.id,
+    });
+    useEditorStore.setState({
+      editorViewMode: "visual",
+      rightDrawerOpen: true,
+      rightDrawerTab: "backlinks",
+    });
+
+    render(<WorkspaceLayout />);
+
+    // External database embed renders read-only notice and Backlinks drawer skips getBacklinks
+    const dbNotice = await screen.findByTestId("external-database-notice");
+    expect(dbNotice.textContent).toContain("Database embeds require a Vault");
+    expect(
+      screen.getByText("Backlinks are available for notes inside a Vault."),
+    ).toBeTruthy();
+    expect(getBacklinksSpy).not.toHaveBeenCalled();
+
+    // Clicking a wikilink in an external tab shows non-destructive info toast
+    const wikiNode = await screen.findByText("OtherNote");
+    fireEvent.click(wikiNode);
+    expect(useEditorStore.getState().statusToast?.message).toContain(
+      "Import this file into a Vault to use wikilinks.",
+    );
+
+    // In-Note AI (Ctrl+J) opens cleanly in Zero-Vault mode on an external tab
+    fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+    expect(
+      await screen.findByRole("dialog", { name: /AI/i }),
+    ).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Ctrl+S on external tab skips saveNoteVersion
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(saveVersionSpy).not.toHaveBeenCalled();
+
+    // Ctrl+Shift+M cycles Visual -> Split -> Source -> Visual
+    fireEvent.keyDown(window, { key: "M", ctrlKey: true, shiftKey: true });
+    expect(useEditorStore.getState().editorViewMode).toBe("split");
+
+    // In Split mode: MarkdownSourceEditor and passive preview pane are both visible
+    const sourceArea = screen.getByLabelText(
+      "Markdown source editor",
+    ) as HTMLTextAreaElement;
+    const previewPane = screen.getByTestId("split-preview-pane");
+    expect(sourceArea).toBeTruthy();
+    expect(previewPane).toBeTruthy();
+
+    // Scroll ratio sync from source editor drives preview pane scrollTop
+    Object.defineProperty(sourceArea, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(sourceArea, "clientHeight", { value: 200, configurable: true });
+    Object.defineProperty(sourceArea, "scrollTop", { value: 400, writable: true, configurable: true });
+    Object.defineProperty(previewPane, "scrollHeight", { value: 1200, configurable: true });
+    Object.defineProperty(previewPane, "clientHeight", { value: 200, configurable: true });
+    Object.defineProperty(previewPane, "scrollTop", { value: 0, writable: true, configurable: true });
+    fireEvent.scroll(sourceArea);
+    expect(previewPane.scrollTop).toBe(500);
+
+    // 150ms debounced preview update reflects Source edits without mutating buffer back
+    vi.useFakeTimers();
+    fireEvent.change(sourceArea, {
+      target: { value: "# Updated Split Title\n\nLive body text\n" },
+    });
+    expect(useVaultStore.getState().openTabs[0].content).toBe(
+      "# Updated Split Title\n\nLive body text\n",
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(160);
+    });
+    expect(previewPane.textContent).toContain("Updated Split Title");
+    vi.useRealTimers();
+
+    // Ctrl+Shift+M again -> Source mode (preview pane unmounts)
+    fireEvent.keyDown(window, { key: "M", ctrlKey: true, shiftKey: true });
+    expect(useEditorStore.getState().editorViewMode).toBe("source");
+    expect(screen.queryByTestId("split-preview-pane")).toBeNull();
+
+    // CommandPalette exposes Open .md File & Switch Editor Mode, and hides Export on external tab
+    useEditorStore.setState({ commandPaletteOpen: true });
+    expect(await screen.findByText(/Open \.md File/i)).toBeTruthy();
+    expect(screen.getByText(/Switch Editor Mode/i)).toBeTruthy();
+    expect(screen.queryByText(/Export Current Note/i)).toBeNull();
+    useEditorStore.setState({ commandPaletteOpen: false });
+
+    // Window-Close Guard banner appears when flushSaveForWindowClose returns false
+    act(() => {
+      useVaultStore.setState((s) => ({
+        openTabs: s.openTabs.map((t) =>
+          t.id === extTab.id
+            ? {
+                ...t,
+                conflict: {
+                  diskContent: "disk",
+                  diskHash: "h-conflict",
+                  diskMtimeMs: 2000,
+                  detectedAt: Date.now(),
+                },
+              }
+            : t,
+        ),
+      }));
+    });
+
+    await act(async () => {
+      const canClose = await registeredCloseFlush?.();
+      expect(canClose).toBe(false);
+    });
+
+    expect(screen.getByTestId("window-close-guard-banner")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /Stay & Resolve/i }),
+    ).toBeTruthy();
+    const discardBtn = screen.getByRole("button", {
+      name: /Discard Unsaved & Close Window/i,
+    });
+    fireEvent.click(discardBtn);
+    expect(forceCloseSpy).toHaveBeenCalledTimes(1);
+  });
 });

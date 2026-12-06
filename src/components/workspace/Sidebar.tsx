@@ -1,9 +1,11 @@
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
   Columns2,
   Download,
+  FileText,
   History,
   Kanban,
   Moon,
@@ -28,7 +30,11 @@ import {
   isReservedAssetsChildDir,
   type PageTreeNode,
 } from "../../lib/pageTree";
-import { pickVaultFolder, toggleMaximizeWindow } from "../../lib/tauri";
+import {
+  pickAndOpenMarkdownFiles,
+  pickVaultFolder,
+  toggleMaximizeWindow,
+} from "../../lib/tauri";
 import { formatShortcutLabel } from "../../lib/shortcuts";
 import { useAiStore } from "../../stores/aiStore";
 import { useEditorStore } from "../../stores/editorStore";
@@ -145,7 +151,10 @@ export function Sidebar({
   const createStarterVault = useVaultStore((s) => s.createStarterVault);
   const closeVault = useVaultStore((s) => s.closeVault);
   const openNoteTab = useVaultStore((s) => s.openNoteTab);
+  const openMarkdownTargets = useVaultStore((s) => s.openMarkdownTargets);
   const openVirtualParentTab = useVaultStore((s) => s.openVirtualParentTab);
+  const setActiveTab = useVaultStore((s) => s.setActiveTab);
+  const closeTab = useVaultStore((s) => s.closeTab);
   const createNote = useVaultStore((s) => s.createNote);
   const moveOrRenamePageNode = useVaultStore((s) => s.moveOrRenamePageNode);
   const deletePageNode = useVaultStore((s) => s.deletePageNode);
@@ -268,10 +277,18 @@ export function Sidebar({
       map.set(item.relPath, { title: item.title });
     }
     for (const tab of openTabs) {
-      map.set(tab.relPath, { title: tab.title });
+      if (tab.sourceKind !== "external") {
+        map.set(tab.relPath, { title: tab.title });
+      }
     }
     return map;
   }, [notesCatalog, openTabs]);
+
+  const externalTabs = useMemo(
+    () => openTabs.filter((t) => t.sourceKind === "external"),
+    [openTabs],
+  );
+  const isZeroVault = vaultPath === null;
 
   const pageTree = useMemo(
     () => buildPageTree(tree, catalogMap),
@@ -287,11 +304,22 @@ export function Sidebar({
 
   const vaultName = useMemo(() => {
     if (!vaultPath) {
-      return "MyNotion";
+      return "Standalone Files";
     }
     const parts = vaultPath.replace(/\\/g, "/").split("/").filter(Boolean);
     return parts[parts.length - 1] ?? vaultPath;
   }, [vaultPath]);
+
+  const handleOpenExternalMarkdown = useCallback(async () => {
+    try {
+      const targets = await pickAndOpenMarkdownFiles();
+      if (targets.length > 0) {
+        await openMarkdownTargets(targets);
+      }
+    } catch (err) {
+      reportSidebarError(err);
+    }
+  }, [openMarkdownTargets]);
 
   const isNodeExpanded = (node: PageTreeNode, depth: number): boolean => {
     if (node.childDirRel in expandedDirs) {
@@ -1002,7 +1030,7 @@ export function Sidebar({
         {switcherOpen && (
           <div className="mn-animate-pop absolute top-10 left-2 right-2 z-40 rounded-xl border border-[var(--mn-border-strong)] bg-[var(--mn-glass)] p-1.5 text-xs shadow-[var(--mn-shadow-lg)] backdrop-blur-md">
             <div className="mb-1 truncate px-2 py-1 text-[11px] text-[var(--mn-muted)]">
-              {vaultPath}
+              {vaultPath ?? "No Vault open"}
             </div>
             {recentVaults.length > 0 && (
               <div className="mb-1.5 max-h-36 overflow-y-auto border-b border-[var(--mn-border)] pb-1.5">
@@ -1041,7 +1069,7 @@ export function Sidebar({
               }}
               className="flex w-full items-center rounded-lg px-2 py-1.5 text-left hover:bg-[var(--mn-hover)]"
             >
-              Open Another Folder...
+              {isZeroVault ? "Open Vault Folder..." : "Open Another Folder..."}
             </button>
             <button
               type="button"
@@ -1063,87 +1091,93 @@ export function Sidebar({
             >
               Create New Vault...
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSwitcherOpen(false);
-                void closeVault();
-              }}
-              className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-            >
-              Return to Welcome Screen
-            </button>
+            {!isZeroVault && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSwitcherOpen(false);
+                  void closeVault();
+                }}
+                className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-[var(--mn-muted)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              >
+                {externalTabs.length > 0
+                  ? "Close Vault"
+                  : "Return to Welcome Screen"}
+              </button>
+            )}
           </div>
         )}
       </div>
 
-      {/* Borderless Quick Rows */}
-      <div className="space-y-0.5 px-2 pt-1 pb-2">
-        <button
-          type="button"
-          onClick={() => setCommandPaletteOpen(true)}
-          className="flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-        >
-          <span className="flex items-center gap-2">
-            <Search className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
-            <span>Search</span>
-          </span>
-          <span className="font-mono text-[10.5px] text-[var(--mn-muted)]">
-            Ctrl K
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => openAiHub(useAiStore.getState().activeSessionId)}
-          aria-current={aiHubOpen ? "page" : undefined}
-          title={`Open AI Workspace (${aiShortcutLabel})`}
-          className={`flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] transition-colors ${
-            aiHubOpen
-              ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
-              : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-          }`}
-        >
-          <span className="flex items-center gap-2">
-            <Sparkles
-              className={`h-3.5 w-3.5 ${
-                aiHubOpen ? "text-[var(--mn-accent)]" : "text-[var(--mn-muted)]"
-              }`}
-              strokeWidth={1.6}
-            />
-            <span>AI</span>
-            {agentStatus !== "idle" && (
-              <span
-                data-testid="sidebar-ai-busy-dot"
-                aria-label="AI is active"
-                className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--mn-accent)]"
-              />
-            )}
-          </span>
-          <span
-            aria-hidden="true"
-            className="max-w-[96px] shrink-0 truncate font-mono text-[10.5px] text-[var(--mn-muted)]"
+      {/* Borderless Quick Rows (Vault-only actions hidden in Zero-Vault mode) */}
+      {!isZeroVault && (
+        <div className="space-y-0.5 px-2 pt-1 pb-2">
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className="flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
           >
-            {aiShortcutLabel}
-          </span>
-        </button>
+            <span className="flex items-center gap-2">
+              <Search className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
+              <span>Search</span>
+            </span>
+            <span className="font-mono text-[10.5px] text-[var(--mn-muted)]">
+              Ctrl K
+            </span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => void handleCreateInstantPage("")}
-          className="flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-        >
-          <span>New Page</span>
-          <Plus className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
-        </button>
-      </div>
+          <button
+            type="button"
+            onClick={() => openAiHub(useAiStore.getState().activeSessionId)}
+            aria-current={aiHubOpen ? "page" : undefined}
+            title={`Open AI Workspace (${aiShortcutLabel})`}
+            className={`flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] transition-colors ${
+              aiHubOpen
+                ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Sparkles
+                className={`h-3.5 w-3.5 ${
+                  aiHubOpen ? "text-[var(--mn-accent)]" : "text-[var(--mn-muted)]"
+                }`}
+                strokeWidth={1.6}
+              />
+              <span>AI</span>
+              {agentStatus !== "idle" && (
+                <span
+                  data-testid="sidebar-ai-busy-dot"
+                  aria-label="AI is active"
+                  className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--mn-accent)]"
+                />
+              )}
+            </span>
+            <span
+              aria-hidden="true"
+              className="max-w-[96px] shrink-0 truncate font-mono text-[10.5px] text-[var(--mn-muted)]"
+            >
+              {aiShortcutLabel}
+            </span>
+          </button>
 
-      {/* Favorites & Nested Page Tree */}
+          <button
+            type="button"
+            onClick={() => void handleCreateInstantPage("")}
+            className="flex h-[29px] w-full items-center justify-between rounded-[7px] px-2 text-[13px] text-[var(--mn-text-secondary)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+          >
+            <span>New Page</span>
+            <Plus className="h-3.5 w-3.5 text-[var(--mn-muted)]" strokeWidth={1.6} />
+          </button>
+        </div>
+      )}
+
+      {/* Open External Files, Favorites & Nested Page Tree */}
       <div
         data-sidebar-root-dropzone="true"
         className="flex-1 overflow-y-auto px-2 pb-3"
         onDragOver={(e) => {
-          if (hasDragPayload(e)) {
+          if (!isZeroVault && hasDragPayload(e)) {
             e.preventDefault();
             setDragOverDir("");
           }
@@ -1156,9 +1190,90 @@ export function Sidebar({
             setDragOverDir(null);
           }
         }}
-        onDrop={(e) => void handleDropIntoPage(e, "")}
+        onDrop={(e) => {
+          if (!isZeroVault) {
+            void handleDropIntoPage(e, "");
+          }
+        }}
       >
-        {favorites.length > 0 && (
+        {(externalTabs.length > 0 || isZeroVault) && (
+          <div className="mb-3 pt-1">
+            <div className="mb-1 flex items-center justify-between px-2">
+              <span className="text-[10px] font-semibold tracking-[0.06em] text-[var(--mn-muted)] uppercase">
+                Open Files
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleOpenExternalMarkdown()}
+                title="Open .md File... (Ctrl+O)"
+                className="rounded px-1 py-0.5 text-[10.5px] text-[var(--mn-muted)] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+              >
+                Open .md File...
+              </button>
+            </div>
+            <div className="space-y-0.5">
+              {externalTabs.map((tab) => {
+                const isExtActive =
+                  !aiHubOpen &&
+                  !activeFolderView &&
+                  (tab.id === activeTabId || tab.id === splitTabId);
+                return (
+                  <div
+                    key={tab.id}
+                    title={tab.externalPath ?? tab.title}
+                    onClick={(e) => {
+                      if (isSidebarActionTarget(e.target)) {
+                        return;
+                      }
+                      void setActiveTab(tab.id);
+                    }}
+                    className={`group flex h-[29px] cursor-pointer items-center justify-between gap-1 rounded-[7px] px-2 text-[13px] transition-colors select-none ${
+                      isExtActive
+                        ? "bg-[var(--mn-active)] font-medium text-[var(--mn-text)]"
+                        : "text-[var(--mn-text-secondary)] hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left"
+                    >
+                      <FileText
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--mn-muted)]"
+                        strokeWidth={1.6}
+                      />
+                      <span className="truncate">{tab.title}</span>
+                      {tab.conflict || tab.deletedOnDisk ? (
+                        <span title="Conflict or deleted on disk">
+                          <AlertTriangle className="h-3 w-3 shrink-0 text-amber-500" />
+                        </span>
+                      ) : tab.isDirty ? (
+                        <span
+                          title="Unsaved changes"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--mn-accent)]"
+                        />
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      data-sidebar-action="true"
+                      aria-label={`Close ${tab.title}`}
+                      title={`Close ${tab.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void closeTab(tab.id);
+                      }}
+                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--mn-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mn-active)] hover:text-[var(--mn-text)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {!isZeroVault && favorites.length > 0 && (
           <div className="mb-3">
             <div className="mb-1 px-2 text-[10px] font-semibold tracking-[0.06em] text-[var(--mn-muted)] uppercase">
               Favorites
@@ -1212,47 +1327,51 @@ export function Sidebar({
           </div>
         )}
 
-        {/* Pages Section Header (Root Dropzone + Subtle Root Views) */}
-        <div
-          data-page-root="true"
-          data-drag-over={dragOverDir === "" ? "true" : "false"}
-          className={`group/root mb-1 flex items-center justify-between rounded-[7px] px-2 py-1 transition-colors ${
-            dragOverDir === ""
-              ? "bg-[var(--mn-accent-soft)] ring-1 ring-[var(--mn-accent)]"
-              : ""
-          }`}
-        >
-          <span className="text-[10px] font-semibold tracking-[0.06em] text-[var(--mn-muted)] uppercase">
-            Pages
-          </span>
-          <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--mn-muted)] opacity-0 transition-opacity group-hover/root:opacity-100 focus-within:opacity-100">
-            <button
-              type="button"
-              aria-label="Vault Table view"
-              onClick={() => setFolderViewMode("", "table")}
-              className="rounded px-1 py-0.5 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+        {/* Pages Section Header (Root Dropzone + Subtle Root Views — Vault mode only) */}
+        {!isZeroVault && (
+          <>
+            <div
+              data-page-root="true"
+              data-drag-over={dragOverDir === "" ? "true" : "false"}
+              className={`group/root mb-1 flex items-center justify-between rounded-[7px] px-2 py-1 transition-colors ${
+                dragOverDir === ""
+                  ? "bg-[var(--mn-accent-soft)] ring-1 ring-[var(--mn-accent)]"
+                  : ""
+              }`}
             >
-              Table
-            </button>
-            <button
-              type="button"
-              aria-label="Vault Board view"
-              onClick={() => setFolderViewMode("", "kanban")}
-              className="rounded px-1 py-0.5 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
-            >
-              Board
-            </button>
-          </div>
-        </div>
+              <span className="text-[10px] font-semibold tracking-[0.06em] text-[var(--mn-muted)] uppercase">
+                Pages
+              </span>
+              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--mn-muted)] opacity-0 transition-opacity group-hover/root:opacity-100 focus-within:opacity-100">
+                <button
+                  type="button"
+                  aria-label="Vault Table view"
+                  onClick={() => setFolderViewMode("", "table")}
+                  className="rounded px-1 py-0.5 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                >
+                  Table
+                </button>
+                <button
+                  type="button"
+                  aria-label="Vault Board view"
+                  onClick={() => setFolderViewMode("", "kanban")}
+                  className="rounded px-1 py-0.5 hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)]"
+                >
+                  Board
+                </button>
+              </div>
+            </div>
 
-        {pageTree.length === 0 ? (
-          <p className="px-2 py-4 text-center text-[12px] text-[var(--mn-muted)]">
-            No pages yet. Click New Page to begin.
-          </p>
-        ) : (
-          <div className="space-y-0.5">
-            {pageTree.map((node) => renderPageNode(node, 0))}
-          </div>
+            {pageTree.length === 0 ? (
+              <p className="px-2 py-4 text-center text-[12px] text-[var(--mn-muted)]">
+                No pages yet. Click New Page to begin.
+              </p>
+            ) : (
+              <div className="space-y-0.5">
+                {pageTree.map((node) => renderPageNode(node, 0))}
+              </div>
+            )}
+          </>
         )}
       </div>
 

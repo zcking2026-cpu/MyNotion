@@ -90,7 +90,9 @@ export interface SendAgentPromptOptions {
 export function buildLiveAppWorkspaceSnapshot(): AppWorkspaceStateSnapshot {
   const vs = useVaultStore.getState();
   const es = useEditorStore.getState();
-  const realTabs = vs.openTabs.filter((t) => !t.isVirtual);
+  const realTabs = vs.openTabs.filter(
+    (t) => !t.isVirtual && t.sourceKind !== "external",
+  );
   const activeTabId =
     vs.activeTabId && realTabs.some((t) => t.id === vs.activeTabId)
       ? vs.activeTabId
@@ -262,8 +264,9 @@ async function resolveContextTextBlocks(
       ? vaultState.splitTabId
       : vaultState.activeTabId;
   const activeTab =
-    vaultState.openTabs.find((t) => t.id === activeTabId && !t.isVirtual) ??
-    null;
+    vaultState.openTabs.find(
+      (t) => t.id === activeTabId && !t.isVirtual && t.sourceKind !== "external",
+    ) ?? null;
 
   const contextSections: string[] = [];
   const attachedPathsSeen = new Set<string>();
@@ -285,7 +288,9 @@ async function resolveContextTextBlocks(
       attachedPathsSeen.add(cleanRel.toLowerCase());
       const openTab = vaultState.openTabs.find(
         (t) =>
-          t.relPath.toLowerCase() === cleanRel.toLowerCase() && !t.isVirtual,
+          t.relPath.toLowerCase() === cleanRel.toLowerCase() &&
+          !t.isVirtual &&
+          t.sourceKind !== "external",
       );
       if (openTab) {
         contextSections.push(

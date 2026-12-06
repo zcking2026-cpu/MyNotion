@@ -1,4 +1,11 @@
-import { AlertTriangle, FileDiff, RefreshCw, ShieldCheck, X } from "lucide-react";
+import {
+  AlertTriangle,
+  FileDiff,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import type { TabConflict } from "../../stores/vaultStore";
 
@@ -91,6 +98,7 @@ export interface ConflictBannerProps {
   conflict: TabConflict;
   onReload: () => void;
   onKeepMine: () => void;
+  onDiscardAndClose?: () => void;
 }
 
 export function ConflictBanner({
@@ -99,6 +107,7 @@ export function ConflictBanner({
   conflict,
   onReload,
   onKeepMine,
+  onDiscardAndClose,
 }: ConflictBannerProps) {
   const [diffOpen, setDiffOpen] = useState(false);
 
@@ -149,6 +158,16 @@ export function ConflictBanner({
             <FileDiff className="h-3 w-3" />
             <span>View Diff</span>
           </button>
+          {onDiscardAndClose && (
+            <button
+              type="button"
+              onClick={onDiscardAndClose}
+              className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 px-2.5 py-1 text-[11.5px] font-medium text-red-700 transition-colors hover:bg-red-500/10 dark:text-red-300"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>Discard &amp; Close</span>
+            </button>
+          )}
         </div>
       </div>
 

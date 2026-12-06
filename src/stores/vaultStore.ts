@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { clearExternalMediaCache } from "../components/editor/extensions";
 import type { NoteSummary } from "../components/editor/types";
 import { parseFrontmatter, patchFrontmatter } from "../lib/markdown";
 import {
@@ -12,19 +13,28 @@ import { useEditorStore } from "./editorStore";
 import { useInNoteAiStore } from "./inNoteAiStore";
 import {
   applyMoveNote,
+  closeExternalMarkdown,
+  closeVaultBackend,
   createFolder as apiCreateFolder,
   createNoteFile as apiCreateNoteFile,
   createStarterVault as apiCreateStarterVault,
   deleteVaultEntry as apiDeleteVaultEntry,
+  type ExternalMarkdownFile,
+  type ExternalWatchEvent,
   getGlobalSetting,
   getRecentVaults,
+  importExternalMarkdownToVault,
+  type ImportedExternalNote,
   isTauriRuntime,
+  listVaultPromotionCandidates,
   listVaultTree,
+  type MarkdownOpenTarget,
   movePageSubtree,
   type NoteFileContent,
   openVault as apiOpenVault,
   patchNoteFrontmatter as apiPatchNoteFrontmatter,
   planMoveNote,
+  readExternalMarkdown,
   readNoteFile,
   type RecentVault,
   saveNoteVersion,
@@ -33,6 +43,7 @@ import {
   type VaultInfo,
   type VaultTreeNode,
   type VaultWatchEvent,
+  writeExternalMarkdown,
   type WriteReceipt,
   writeNoteFile,
 } from "../lib/tauri";
@@ -50,6 +61,7 @@ export type NavEntry =
       anchorBlockId?: string;
       anchorSnippet?: string;
     }
+  | { kind: "external"; externalId: string }
   | { kind: "virtual_note"; childDirRel: string; title: string }
   | { kind: "folder_view"; folderRel: string; mode: "table" | "kanban" }
   | { kind: "ai_hub"; sessionId?: string | null }
@@ -85,6 +97,8 @@ export interface OpenNoteTab {
   conflict: TabConflict | null;
   deletedOnDisk: boolean;
   isVirtual?: boolean;
+  contentRevision?: number;
+  restoreUnavailableReason?: string | null;
 }
 
 export interface MoveEntryResult {
@@ -120,6 +134,12 @@ export interface VaultState {
   vaultPath: string | null;
   vaultHash: string | null;
   vaultAppDataDir: string | null;
+  vaultGeneration: number;
+  blockedVaultPaths: Record<string, string>;
+  promotedExternalRedirects: Record<
+    string,
+    { vaultGeneration: number; relPath: string }
+  >;
   tree: VaultTreeNode[];
   notesCatalog: NoteSummary[];
   recentVaults: RecentVault[];
@@ -159,7 +179,20 @@ export interface VaultState {
 
   openNoteTab: (
     relPath: string,
-    options?: { pane?: "primary" | "split"; forceNewTab?: boolean },
+    options?: {
+      pane?: "primary" | "split";
+      forceNewTab?: boolean;
+      expectedVaultHash?: string | null;
+      fallbackExternalId?: string | null;
+    },
+  ) => Promise<OpenNoteTab | null>;
+  openMarkdownTargets: (
+    targets: MarkdownOpenTarget[],
+    options?: { requestId?: number; pane?: "primary" | "split" },
+  ) => Promise<OpenNoteTab[]>;
+  openExternalById: (
+    externalId: string,
+    options?: { pane?: "primary" | "split" },
   ) => Promise<OpenNoteTab | null>;
   openVirtualParentTab: (
     childDirRel: string,
@@ -168,7 +201,10 @@ export interface VaultState {
   ) => Promise<OpenNoteTab>;
   setActiveTab: (tabIdOrPath: string, pane?: "primary" | "split") => Promise<void>;
   setFocusedPane: (pane: "primary" | "split") => void;
-  closeTab: (tabIdOrPath: string) => Promise<boolean>;
+  closeTab: (
+    tabIdOrPath: string,
+    options?: { forceDiscard?: boolean },
+  ) => Promise<boolean>;
   collapseTabsToActive: () => Promise<{ keptBlockedCount: number }>;
   toggleSplitPane: (tabIdOrPath?: string) => void;
   navigateBack: () => Promise<boolean>;
@@ -176,11 +212,17 @@ export interface VaultState {
 
   markTabDirty: (tabIdOrPath: string, nextContent: string) => void;
   flushSave: (tabIdOrPath?: string) => Promise<boolean>;
+  flushSaveForWindowClose: () => Promise<boolean>;
   reloadTabFromDisk: (tabIdOrPath: string) => Promise<void>;
   applyRestoredNote: (tabIdOrPath: string, restored: NoteFileContent) => void;
   resolveConflictKeepMine: (tabIdOrPath: string) => Promise<void>;
   restoreDeletedTab: (tabIdOrPath: string) => Promise<boolean>;
   handleExternalFsEvent: (event: VaultWatchEvent) => Promise<void>;
+  handleExternalFileEvent: (event: ExternalWatchEvent) => Promise<void>;
+  importExternalTabToVault: (
+    tabIdOrPath: string,
+    targetFolderRel?: string,
+  ) => Promise<ImportedExternalNote | null>;
 
   createNote: (dirRel: string, title: string, initialContent?: string) => Promise<OpenNoteTab | null>;
   createDatabaseNote: (dirRel: string, title: string, initialContent: string) => Promise<NoteFileContent>;
@@ -239,6 +281,8 @@ interface ActiveMoveFlight {
 const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightSaves = new Map<string, Promise<boolean>>();
 const inFlightOpens = new Map<string, Promise<OpenNoteTab | null>>();
+const inFlightExternalOpens = new Map<string, Promise<OpenNoteTab | null>>();
+const processedOpenRequestIds = new Set<number>();
 const inFlightUntitledSyncs = new Map<string, Promise<MoveEntryResult>>();
 const deletedTabIds = new Set<string>();
 const activeMoveFlights: ActiveMoveFlight[] = [];
@@ -304,7 +348,25 @@ function finishMoveFlight(flight: ActiveMoveFlight): void {
 }
 
 function isAutoSaveBlocked(tab: OpenNoteTab): boolean {
-  return tab.conflict !== null || tab.deletedOnDisk;
+  return (
+    tab.conflict !== null ||
+    tab.deletedOnDisk ||
+    Boolean(tab.restoreUnavailableReason)
+  );
+}
+
+function isTabBlockingClose(tab: OpenNoteTab): boolean {
+  return (
+    tab.isDirty ||
+    tab.conflict !== null ||
+    tab.deletedOnDisk ||
+    tab.saveError !== null ||
+    Boolean(tab.restoreUnavailableReason)
+  );
+}
+
+function isExternalTab(tab: OpenNoteTab | null | undefined): boolean {
+  return tab?.sourceKind === "external";
 }
 
 function clearTimerForTab(tabId: string): void {
@@ -315,6 +377,23 @@ function clearTimerForTab(tabId: string): void {
   }
 }
 
+function clearVaultScopedTimers(vaultTabIds: Set<string>): void {
+  for (const tabId of vaultTabIds) {
+    clearTimerForTab(tabId);
+    inFlightSaves.delete(tabId);
+    inFlightUntitledSyncs.delete(tabId);
+  }
+  inFlightOpens.clear();
+  deletedTabIds.clear();
+  while (activeMoveFlights.length > 0) {
+    const flight = activeMoveFlights.pop();
+    flight?.resolve();
+  }
+  navEpoch += 1;
+  navStepQueue = Promise.resolve();
+  navRestoreDepth = 0;
+}
+
 function clearAllTimers(): void {
   for (const timer of autosaveTimers.values()) {
     clearTimeout(timer);
@@ -322,6 +401,8 @@ function clearAllTimers(): void {
   autosaveTimers.clear();
   inFlightSaves.clear();
   inFlightOpens.clear();
+  inFlightExternalOpens.clear();
+  processedOpenRequestIds.clear();
   inFlightUntitledSyncs.clear();
   deletedTabIds.clear();
   while (activeMoveFlights.length > 0) {
@@ -340,9 +421,7 @@ export function normalizeVaultPath(relPath: string): string {
 export function noteStemFromPath(relPath: string): string {
   const norm = normalizeVaultPath(relPath);
   const fileName = norm.split("/").pop() ?? norm;
-  return fileName.toLowerCase().endsWith(".md")
-    ? fileName.slice(0, -3)
-    : fileName;
+  return fileName.replace(/\.(?:md|markdown)$/i, "");
 }
 
 function extractFirstH1(body: string): string | null {
@@ -395,6 +474,12 @@ function findTabIndex(tabs: OpenNoteTab[], tabIdOrPath: string): number {
   const byId = tabs.findIndex((t) => t.id === tabIdOrPath);
   if (byId !== -1) {
     return byId;
+  }
+  const byExtId = tabs.findIndex(
+    (t) => t.sourceKind === "external" && t.externalId === tabIdOrPath,
+  );
+  if (byExtId !== -1) {
+    return byExtId;
   }
   const norm = normalizeVaultPath(tabIdOrPath);
   return tabs.findIndex(
@@ -453,7 +538,7 @@ function mergeNotesCatalog(
     }
   }
   for (const tab of openTabs) {
-    if (tab.isVirtual) {
+    if (tab.isVirtual || tab.sourceKind === "external") {
       continue;
     }
     byRel.set(tab.relPath, {
@@ -519,6 +604,9 @@ function normalizeNavEntry(entry: NavEntry): NavEntry {
     }
     return normalized;
   }
+  if (entry.kind === "external") {
+    return { kind: "external", externalId: entry.externalId };
+  }
   if (entry.kind === "virtual_note") {
     return {
       kind: "virtual_note",
@@ -559,6 +647,9 @@ function navEntryEquals(a: NavEntry | null, b: NavEntry | null): boolean {
         normalizeVaultPath(b.relPath).toLowerCase() &&
       (a.anchorBlockId ?? "") === (b.anchorBlockId ?? "")
     );
+  }
+  if (a.kind === "external" && b.kind === "external") {
+    return a.externalId === b.externalId;
   }
   if (a.kind === "virtual_note" && b.kind === "virtual_note") {
     return (
@@ -611,6 +702,9 @@ function remapNavEntryPath(
     }
     return { ...entry, relPath: nextRel };
   }
+  if (entry.kind === "external") {
+    return { kind: "external", externalId: entry.externalId };
+  }
   if (entry.kind === "virtual_note") {
     return options?.remapVirtual ? options.remapVirtual(entry) : entry;
   }
@@ -640,7 +734,7 @@ function isNavEntryDeleted(
       isDeletedPath(`${entry.childDirRel}.md`)
     );
   }
-  if (entry.kind === "ai_hub") {
+  if (entry.kind === "ai_hub" || entry.kind === "external") {
     return false;
   }
   return isDeletedPath(entry.folderRel);
@@ -658,6 +752,9 @@ function pruneNavEntriesForDeletedPath(
 }
 
 function entryForTab(tab: OpenNoteTab): NavEntry {
+  if (tab.sourceKind === "external" && tab.externalId) {
+    return { kind: "external", externalId: tab.externalId };
+  }
   const normRel = normalizeVaultPath(tab.relPath);
   if (tab.isVirtual) {
     return {
@@ -667,6 +764,17 @@ function entryForTab(tab: OpenNoteTab): NavEntry {
     };
   }
   return { kind: "note", relPath: normRel };
+}
+
+function remapExternalNavEntryToVaultNote(
+  entry: NavEntry,
+  externalId: string,
+  relPath: string,
+): NavEntry {
+  if (entry.kind === "external" && entry.externalId === externalId) {
+    return { kind: "note", relPath: normalizeVaultPath(relPath) };
+  }
+  return entry;
 }
 
 function collapseNavStack(
@@ -830,6 +938,12 @@ function createInitialDataState() {
     vaultPath: null as string | null,
     vaultHash: null as string | null,
     vaultAppDataDir: null as string | null,
+    vaultGeneration: 0,
+    blockedVaultPaths: {} as Record<string, string>,
+    promotedExternalRedirects: {} as Record<
+      string,
+      { vaultGeneration: number; relPath: string }
+    >,
     tree: [] as VaultTreeNode[],
     notesCatalog: [] as NoteSummary[],
     recentVaults: [] as RecentVault[],
@@ -902,6 +1016,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
     const contentToSave = current.content;
     const relPathToSave = current.relPath;
     const wasVirtual = Boolean(current.isVirtual);
+    const isExt = isExternalTab(current);
+    const externalId = current.externalId ?? null;
+    const expectedHash = current.diskHash;
 
     const savePromise = (async () => {
       set((state) => ({
@@ -911,6 +1028,114 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }));
 
       try {
+        if (isExt && externalId) {
+          const outcome = await writeExternalMarkdown(
+            externalId,
+            contentToSave,
+            { kind: "normal", expected_hash: expectedHash },
+          );
+          const now = Date.now();
+          if (outcome.kind === "saved") {
+            let needsFollowupFlush = false;
+            set((state) => {
+              const nextTabs = state.openTabs.map((t) => {
+                if (t.id !== tabId) {
+                  return t;
+                }
+                const unchangedSinceWriteStart = t.content === contentToSave;
+                const blockedMidFlight = isAutoSaveBlocked(t);
+                if (!unchangedSinceWriteStart && !blockedMidFlight) {
+                  needsFollowupFlush = true;
+                }
+                return {
+                  ...t,
+                  savedContent: blockedMidFlight ? t.savedContent : contentToSave,
+                  diskHash: blockedMidFlight ? t.diskHash : outcome.hash,
+                  diskMtimeMs: blockedMidFlight ? t.diskMtimeMs : outcome.mtime_ms,
+                  isDirty: !unchangedSinceWriteStart || blockedMidFlight,
+                  isSaving: false,
+                  lastSavedAt: blockedMidFlight ? t.lastSavedAt : now,
+                  saveError: null,
+                  restoreUnavailableReason: blockedMidFlight
+                    ? t.restoreUnavailableReason
+                    : null,
+                };
+              });
+              return { openTabs: nextTabs, lastFsSyncAt: now };
+            });
+
+            if (needsFollowupFlush) {
+              scheduleAutosave(tabId);
+            } else {
+              const live = get();
+              const isBlockedCandidate = Object.values(
+                live.blockedVaultPaths,
+              ).includes(externalId);
+              if (isBlockedCandidate && live.vaultPath && live.vaultHash) {
+                void reconcileVaultPromotions(
+                  live.vaultGeneration,
+                  live.vaultHash,
+                );
+              }
+            }
+            return true;
+          }
+
+          clearTimerForTab(tabId);
+          if (outcome.kind === "conflict") {
+            set((state) => ({
+              openTabs: state.openTabs.map((t) =>
+                t.id === tabId
+                  ? {
+                      ...t,
+                      isSaving: false,
+                      isDirty: true,
+                      deletedOnDisk: false,
+                      conflict: {
+                        diskContent: outcome.disk_content,
+                        diskHash: outcome.disk_hash,
+                        diskMtimeMs: outcome.disk_mtime_ms,
+                        detectedAt: now,
+                      },
+                    }
+                  : t,
+              ),
+            }));
+            return false;
+          }
+
+          if (outcome.kind === "deleted_on_disk") {
+            set((state) => ({
+              openTabs: state.openTabs.map((t) =>
+                t.id === tabId
+                  ? {
+                      ...t,
+                      isSaving: false,
+                      isDirty: true,
+                      deletedOnDisk: true,
+                    }
+                  : t,
+              ),
+            }));
+            return false;
+          }
+
+          set((state) => ({
+            openTabs: state.openTabs.map((t) =>
+              t.id === tabId
+                ? {
+                    ...t,
+                    isSaving: false,
+                    isDirty: true,
+                    restoreUnavailableReason: outcome.reason,
+                    saveError: outcome.reason,
+                  }
+                : t,
+            ),
+          }));
+          return false;
+        }
+
         const receipt = await writeNoteFile(relPathToSave, contentToSave);
         const now = Date.now();
         let needsFollowupFlush = false;
@@ -991,22 +1216,256 @@ export const useVaultStore = create<VaultState>((set, get) => {
     autosaveTimers.set(tabId, timer);
   }
 
+  async function reconcileVaultPromotions(
+    expectedGeneration: number,
+    expectedVaultHash: string,
+  ): Promise<void> {
+    const initial = get();
+    if (
+      initial.vaultGeneration !== expectedGeneration ||
+      initial.vaultHash !== expectedVaultHash ||
+      !initial.openTabs.some((t) => isExternalTab(t))
+    ) {
+      return;
+    }
+
+    let promoList: Awaited<ReturnType<typeof listVaultPromotionCandidates>>;
+    try {
+      promoList = await listVaultPromotionCandidates();
+    } catch {
+      return;
+    }
+
+    if (
+      get().vaultGeneration !== expectedGeneration ||
+      get().vaultHash !== expectedVaultHash ||
+      (promoList.vault_hash && promoList.vault_hash !== expectedVaultHash)
+    ) {
+      return;
+    }
+
+    for (const candidate of promoList.candidates) {
+      if (
+        get().vaultGeneration !== expectedGeneration ||
+        get().vaultHash !== expectedVaultHash
+      ) {
+        return;
+      }
+      const normRel = normalizeVaultPath(candidate.rel_path);
+      if (!normRel) {
+        continue;
+      }
+      const normLower = normRel.toLowerCase();
+      const extTab = get().openTabs.find(
+        (t) => isExternalTab(t) && t.externalId === candidate.external_id,
+      );
+      if (!extTab) {
+        continue;
+      }
+
+      const isPromotable =
+        !isTabBlockingClose(extTab) &&
+        !extTab.isSaving &&
+        !inFlightSaves.has(extTab.id);
+
+      if (!isPromotable) {
+        set((state) => ({
+          blockedVaultPaths: {
+            ...state.blockedVaultPaths,
+            [normLower]: candidate.external_id,
+          },
+        }));
+        continue;
+      }
+
+      const capturedRevision = extTab.contentRevision ?? 0;
+      let diskNote: NoteFileContent;
+      try {
+        diskNote = await readNoteFile(normRel, expectedVaultHash);
+      } catch {
+        if (get().vaultGeneration === expectedGeneration) {
+          set((state) => ({
+            blockedVaultPaths: {
+              ...state.blockedVaultPaths,
+              [normLower]: candidate.external_id,
+            },
+          }));
+        }
+        continue;
+      }
+
+      const cleanRel = normalizeVaultPath(diskNote.rel_path || normRel);
+      const chrome = extractNoteChrome(cleanRel, diskNote.content);
+      let committed = false;
+
+      set((state) => {
+        if (
+          state.vaultGeneration !== expectedGeneration ||
+          state.vaultHash !== expectedVaultHash
+        ) {
+          return state;
+        }
+        const liveExt = state.openTabs.find(
+          (t) =>
+            t.id === extTab.id &&
+            isExternalTab(t) &&
+            t.externalId === candidate.external_id,
+        );
+        if (
+          !liveExt ||
+          (liveExt.contentRevision ?? 0) !== capturedRevision ||
+          isTabBlockingClose(liveExt) ||
+          liveExt.isSaving ||
+          inFlightSaves.has(liveExt.id)
+        ) {
+          if (liveExt) {
+            return {
+              blockedVaultPaths: {
+                ...state.blockedVaultPaths,
+                [normLower]: candidate.external_id,
+              },
+            };
+          }
+          return state;
+        }
+
+        const existingVaultTab = state.openTabs.find(
+          (t) =>
+            !isExternalTab(t) &&
+            t.relPath.toLowerCase() === cleanRel.toLowerCase(),
+        );
+        let nextTabs: OpenNoteTab[];
+        let nextActive = state.activeTabId;
+        let nextSplit = state.splitTabId;
+        if (existingVaultTab) {
+          nextTabs = state.openTabs.filter((t) => t.id !== liveExt.id);
+          if (nextActive === liveExt.id) {
+            nextActive = existingVaultTab.id;
+          }
+          if (nextSplit === liveExt.id) {
+            nextSplit = existingVaultTab.id;
+          }
+        } else {
+          nextTabs = state.openTabs.map((t) =>
+            t.id === liveExt.id
+              ? {
+                  ...t,
+                  sourceKind: "vault" as const,
+                  externalId: null,
+                  externalPath: null,
+                  relPath: cleanRel,
+                  title: chrome.title,
+                  icon: chrome.icon,
+                  cover: chrome.cover,
+                  fullWidth: chrome.fullWidth,
+                  content: diskNote.content,
+                  savedContent: diskNote.content,
+                  diskHash: diskNote.hash,
+                  diskMtimeMs: diskNote.mtime_ms,
+                  isDirty: false,
+                  isSaving: false,
+                  saveError: null,
+                  conflict: null,
+                  deletedOnDisk: false,
+                  isVirtual: false,
+                  restoreUnavailableReason: null,
+                }
+              : t,
+          );
+        }
+
+        const nextBlocked = { ...state.blockedVaultPaths };
+        delete nextBlocked[normLower];
+        delete nextBlocked[cleanRel.toLowerCase()];
+
+        const remapEntry = (entry: NavEntry) =>
+          remapExternalNavEntryToVaultNote(entry, candidate.external_id, cleanRel);
+        const nextNavCurrent = state.navCurrent
+          ? remapEntry(state.navCurrent)
+          : null;
+
+        committed = true;
+        clearTimerForTab(liveExt.id);
+        return {
+          openTabs: nextTabs,
+          activeTabId: nextActive,
+          splitTabId: nextSplit,
+          blockedVaultPaths: nextBlocked,
+          promotedExternalRedirects: {
+            ...state.promotedExternalRedirects,
+            [candidate.external_id]: {
+              vaultGeneration: expectedGeneration,
+              relPath: cleanRel,
+            },
+          },
+          navCurrent: nextNavCurrent,
+          navBackStack: collapseNavStack(
+            state.navBackStack.map(remapEntry),
+            nextNavCurrent,
+          ),
+          navForwardStack: collapseNavStack(
+            state.navForwardStack.map(remapEntry),
+            nextNavCurrent,
+          ),
+          notesCatalog: mergeNotesCatalog(
+            state.tree,
+            [],
+            nextTabs,
+            state.notesCatalog,
+          ),
+        };
+      });
+
+      if (committed) {
+        clearExternalMediaCache(candidate.external_id);
+        void closeExternalMarkdown(candidate.external_id).catch(() => {});
+      }
+    }
+  }
+
   async function activateLoadedVault(info: VaultInfo): Promise<VaultInfo> {
-    clearAllTimers();
+    const prevState = get();
+    const vaultTabIds = new Set(
+      prevState.openTabs.filter((t) => !isExternalTab(t)).map((t) => t.id),
+    );
+    clearVaultScopedTimers(vaultTabIds);
     useInNoteAiStore.getState().clearAll();
+
+    const nextGeneration = prevState.vaultGeneration + 1;
+    const preservedExternalTabs = prevState.openTabs.filter((t) =>
+      isExternalTab(t),
+    );
+    const prevActiveIsExternal = preservedExternalTabs.some(
+      (t) => t.id === prevState.activeTabId,
+    );
+    const prevSplitIsExternal = preservedExternalTabs.some(
+      (t) => t.id === prevState.splitTabId,
+    );
+    const nextActiveId = prevActiveIsExternal
+      ? prevState.activeTabId
+      : (preservedExternalTabs[0]?.id ?? null);
+    const nextSplitId = prevSplitIsExternal ? prevState.splitTabId : null;
+    const nextFocused = nextSplitId ? prevState.focusedPane : "primary";
+    const nextFgTab = nextActiveId
+      ? preservedExternalTabs.find((t) => t.id === nextActiveId)
+      : undefined;
+
     set({
       vaultPath: info.root_path,
       vaultHash: info.vault_hash,
       vaultAppDataDir: info.app_data_dir,
-      openTabs: [],
-      activeTabId: null,
-      splitTabId: null,
-      focusedPane: "primary",
+      vaultGeneration: nextGeneration,
+      blockedVaultPaths: {},
+      promotedExternalRedirects: {},
+      openTabs: preservedExternalTabs,
+      activeTabId: nextActiveId,
+      splitTabId: nextSplitId,
+      focusedPane: nextFocused,
       activeFolderView: null,
       folderViewModes: {},
       navBackStack: [],
       navForwardStack: [],
-      navCurrent: null,
+      navCurrent: nextFgTab ? entryForTab(nextFgTab) : null,
       aiHubOpen: false,
       pendingAiHubSessionId: null,
       pendingInNoteChatRestore: null,
@@ -1022,11 +1481,15 @@ export const useVaultStore = create<VaultState>((set, get) => {
       get().loadRecentVaults(),
     ]);
 
+    if (get().vaultGeneration !== nextGeneration) {
+      return info;
+    }
+
     const favKey = favoritesSettingKey(info.vault_hash, info.root_path);
     if (favKey) {
       try {
         const rawFav = await getGlobalSetting(favKey);
-        if (rawFav) {
+        if (rawFav && get().vaultGeneration === nextGeneration) {
           const parsed = JSON.parse(rawFav) as unknown;
           if (Array.isArray(parsed)) {
             set({
@@ -1041,9 +1504,27 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
     }
 
-    // Auto-open the first welcome/root note if vault has notes and nothing open yet
-    const firstNote = flattenTreeNotePaths(get().tree)[0];
-    if (firstNote && get().openTabs.length === 0) {
+    await reconcileVaultPromotions(nextGeneration, info.vault_hash);
+
+    if (get().vaultGeneration !== nextGeneration) {
+      return info;
+    }
+
+    const liveAfterPromo = get();
+    const liveActiveTab = liveAfterPromo.openTabs.find(
+      (t) => t.id === liveAfterPromo.activeTabId,
+    );
+    const hasActiveUnresolvedExternal = Boolean(
+      liveActiveTab &&
+        isExternalTab(liveActiveTab) &&
+        isTabBlockingClose(liveActiveTab),
+    );
+    const firstNote = flattenTreeNotePaths(liveAfterPromo.tree)[0];
+    if (
+      firstNote &&
+      !hasActiveUnresolvedExternal &&
+      (!liveActiveTab || isExternalTab(liveActiveTab))
+    ) {
       await get().openNoteTab(firstNote);
     }
 
@@ -1076,7 +1557,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
     ) {
       return { blockedTab: null, flushTabId: null, singlePageReplace };
     }
-    const willEvictLeaving = singlePageReplace && leaving.id !== otherPaneTabId;
+    const willEvictLeaving =
+      singlePageReplace &&
+      leaving.id !== otherPaneTabId &&
+      !isExternalTab(leaving);
     if (willEvictLeaving && isAutoSaveBlocked(leaving)) {
       useEditorStore
         .getState()
@@ -1102,7 +1586,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
     const latestLeaving = latestState.openTabs.find((t) => t.id === tabId);
     const otherPaneTabId =
       targetPane === "split" ? latestState.activeTabId : latestState.splitTabId;
-    const willEvictLeaving = singlePageReplace && tabId !== otherPaneTabId;
+    const willEvictLeaving =
+      singlePageReplace &&
+      tabId !== otherPaneTabId &&
+      !isExternalTab(latestLeaving);
     if (
       willEvictLeaving &&
       (!saved ||
@@ -1139,6 +1626,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
             return true;
           }
           if (
+            isExternalTab(t) ||
             t.id === targetTab.id ||
             t.id === otherPaneTabId ||
             t.isDirty ||
@@ -1297,6 +1785,43 @@ export const useVaultStore = create<VaultState>((set, get) => {
         pendingAnchorHighlight: null,
       });
       get().openFolderView(entry.folderRel, entry.mode);
+      return "ok";
+    }
+
+    if (entry.kind === "external") {
+      const stateLive = get();
+      const redirect = stateLive.promotedExternalRedirects[entry.externalId];
+      if (redirect && redirect.vaultGeneration === stateLive.vaultGeneration) {
+        try {
+          const opened = await get().openNoteTab(redirect.relPath, {
+            pane: targetPane,
+          });
+          if (!opened || runEpoch !== navEpoch) {
+            return "blocked";
+          }
+          set({
+            pendingInNoteChatRestore: null,
+            pendingAnchorHighlight: null,
+          });
+          return "ok";
+        } catch {
+          return "missing";
+        }
+      }
+      const existingExt = stateLive.openTabs.find(
+        (t) => isExternalTab(t) && t.externalId === entry.externalId,
+      );
+      if (!existingExt) {
+        return "missing";
+      }
+      await get().setActiveTab(existingExt.id, targetPane);
+      if (runEpoch !== navEpoch) {
+        return "blocked";
+      }
+      set({
+        pendingInNoteChatRestore: null,
+        pendingAnchorHighlight: null,
+      });
       return "ok";
     }
 
@@ -1524,6 +2049,84 @@ export const useVaultStore = create<VaultState>((set, get) => {
     return next;
   }
 
+  async function flushVaultTabsForSwitch(): Promise<boolean> {
+    const dirtyVaultIds = get()
+      .openTabs.filter(
+        (t) => !isExternalTab(t) && t.isDirty && !isAutoSaveBlocked(t),
+      )
+      .map((t) => t.id);
+    if (dirtyVaultIds.length === 0) {
+      return !get().openTabs.some(
+        (t) => !isExternalTab(t) && (t.conflict !== null || t.deletedOnDisk),
+      );
+    }
+    const results = await Promise.all(dirtyVaultIds.map((id) => saveSingleTab(id)));
+    return (
+      results.every(Boolean) &&
+      !get().openTabs.some(
+        (t) => !isExternalTab(t) && (t.isDirty || t.conflict !== null || t.deletedOnDisk),
+      )
+    );
+  }
+
+  function upsertExternalTabFromFile(
+    file: ExternalMarkdownFile,
+    targetPane: "primary" | "split",
+  ): OpenNoteTab {
+    const existing = get().openTabs.find(
+      (t) => isExternalTab(t) && t.externalId === file.external_id,
+    );
+    if (existing) {
+      set((state) => buildOpenedTabPatch(state, existing, targetPane, true));
+      recordNavEntry(entryForTab(existing));
+      return existing;
+    }
+
+    const chrome = extractNoteChrome(
+      file.file_name || file.abs_path,
+      file.content,
+    );
+    let resolvedTab!: OpenNoteTab;
+    set((state) => {
+      const race = state.openTabs.find(
+        (t) => isExternalTab(t) && t.externalId === file.external_id,
+      );
+      if (race) {
+        resolvedTab = race;
+        return buildOpenedTabPatch(state, race, targetPane, true);
+      }
+      tabSequence += 1;
+      const newTab: OpenNoteTab = {
+        id: `tab-${tabSequence}`,
+        sourceKind: "external",
+        externalId: file.external_id,
+        externalPath: file.abs_path,
+        relPath: `external:${file.external_id}`,
+        title: chrome.title,
+        icon: chrome.icon,
+        cover: chrome.cover,
+        fullWidth: chrome.fullWidth,
+        content: file.content,
+        savedContent: file.content,
+        diskHash: file.hash,
+        diskMtimeMs: file.mtime_ms,
+        isDirty: false,
+        isSaving: false,
+        lastSavedAt: null,
+        saveError: null,
+        conflict: null,
+        deletedOnDisk: false,
+        isVirtual: false,
+        contentRevision: 0,
+        restoreUnavailableReason: null,
+      };
+      resolvedTab = newTab;
+      return buildOpenedTabPatch(state, newTab, targetPane, true);
+    });
+    recordNavEntry(entryForTab(resolvedTab));
+    return resolvedTab;
+  }
+
   return {
     ...createInitialDataState(),
 
@@ -1540,7 +2143,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     openVault: async (path: string) => {
-      const flushed = await get().flushSave();
+      const flushed = await flushVaultTabsForSwitch();
       if (!flushed) {
         const msg = "Save or resolve open note issues before switching vaults.";
         set({ vaultError: msg });
@@ -1558,7 +2161,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     createStarterVault: async (path: string) => {
-      const flushed = await get().flushSave();
+      const flushed = await flushVaultTabsForSwitch();
       if (!flushed) {
         const msg = "Save or resolve open note issues before switching vaults.";
         set({ vaultError: msg });
@@ -1576,18 +2179,51 @@ export const useVaultStore = create<VaultState>((set, get) => {
     },
 
     closeVault: async (options?: { force?: boolean }) => {
-      const flushed = await get().flushSave();
+      const flushed = await flushVaultTabsForSwitch();
       if (!flushed && !options?.force) {
         useEditorStore
           .getState()
           .showToast("Failed to save open edits before closing vault.", "error");
         return false;
       }
-      clearAllTimers();
+      try {
+        await closeVaultBackend();
+      } catch {
+        // Non-fatal outside Tauri runtime
+      }
+      const prevState = get();
+      const vaultTabIds = new Set(
+        prevState.openTabs.filter((t) => !isExternalTab(t)).map((t) => t.id),
+      );
+      clearVaultScopedTimers(vaultTabIds);
       useInNoteAiStore.getState().clearAll();
-      set({
-        ...createInitialDataState(),
-        recentVaults: get().recentVaults,
+
+      set((state) => {
+        const remainingExternal = state.openTabs.filter((t) => isExternalTab(t));
+        const activeStillExternal = remainingExternal.some(
+          (t) => t.id === state.activeTabId,
+        );
+        const splitStillExternal = remainingExternal.some(
+          (t) => t.id === state.splitTabId,
+        );
+        const nextActive = activeStillExternal
+          ? state.activeTabId
+          : (remainingExternal[0]?.id ?? null);
+        const nextSplit = splitStillExternal ? state.splitTabId : null;
+        const nextFocused = nextSplit ? state.focusedPane : "primary";
+        const nextFgTab = nextActive
+          ? remainingExternal.find((t) => t.id === nextActive)
+          : undefined;
+        return {
+          ...createInitialDataState(),
+          vaultGeneration: state.vaultGeneration + 1,
+          recentVaults: state.recentVaults,
+          openTabs: remainingExternal,
+          activeTabId: nextActive,
+          splitTabId: nextSplit,
+          focusedPane: nextFocused,
+          navCurrent: nextFgTab ? entryForTab(nextFgTab) : null,
+        };
       });
       return true;
     },
@@ -1634,7 +2270,12 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
     openNoteTab: async (
       relPath: string,
-      options?: { pane?: "primary" | "split"; forceNewTab?: boolean },
+      options?: {
+        pane?: "primary" | "split";
+        forceNewTab?: boolean;
+        expectedVaultHash?: string | null;
+        fallbackExternalId?: string | null;
+      },
     ) => {
       const normPath = normalizeVaultPath(relPath);
       if (!normPath) {
@@ -1642,6 +2283,38 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
 
       const targetPane = options?.pane ?? get().focusedPane;
+      const expectedVaultHash = options?.expectedVaultHash ?? null;
+      const fallbackExternalId = options?.fallbackExternalId ?? null;
+      const capturedVaultGeneration = get().vaultGeneration;
+      const capturedVaultHash = get().vaultHash;
+
+      if (expectedVaultHash && capturedVaultHash !== expectedVaultHash) {
+        if (fallbackExternalId) {
+          return get().openExternalById(fallbackExternalId, { pane: targetPane });
+        }
+        return null;
+      }
+
+      const normLower = normPath.toLowerCase();
+      const blockingExternalId = get().blockedVaultPaths[normLower];
+      if (blockingExternalId) {
+        const existingExt = get().openTabs.find(
+          (t) => isExternalTab(t) && t.externalId === blockingExternalId,
+        );
+        if (existingExt) {
+          if (fallbackExternalId && fallbackExternalId !== blockingExternalId) {
+            void closeExternalMarkdown(fallbackExternalId).catch(() => {});
+          }
+          await get().setActiveTab(existingExt.id, targetPane);
+          return existingExt;
+        }
+        set((state) => {
+          const next = { ...state.blockedVaultPaths };
+          delete next[normLower];
+          return { blockedVaultPaths: next };
+        });
+      }
+
       const leavingCheck = inspectLeavingTabForOpen(
         targetPane,
         normPath,
@@ -1661,8 +2334,18 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
       }
 
+      if (
+        get().vaultGeneration !== capturedVaultGeneration ||
+        (expectedVaultHash && get().vaultHash !== expectedVaultHash)
+      ) {
+        if (fallbackExternalId) {
+          return get().openExternalById(fallbackExternalId, { pane: targetPane });
+        }
+        return null;
+      }
+
       const existingIdx = findTabIndex(get().openTabs, normPath);
-      if (existingIdx !== -1) {
+      if (existingIdx !== -1 && !isExternalTab(get().openTabs[existingIdx])) {
         const existing = get().openTabs[existingIdx];
         set((state) =>
           buildOpenedTabPatch(
@@ -1673,14 +2356,21 @@ export const useVaultStore = create<VaultState>((set, get) => {
           ),
         );
         recordNavEntry(entryForTab(existing));
+        if (fallbackExternalId) {
+          void closeExternalMarkdown(fallbackExternalId).catch(() => {});
+        }
         return existing;
       }
 
-      const openKey = normPath.toLowerCase();
+      const openKey = `${capturedVaultGeneration}:${capturedVaultHash ?? ""}:${normLower}`;
       const existingOpenFlight = inFlightOpens.get(openKey);
       if (existingOpenFlight) {
         const opened = await existingOpenFlight;
-        if (opened) {
+        if (
+          opened &&
+          get().vaultGeneration === capturedVaultGeneration &&
+          (!expectedVaultHash || get().vaultHash === expectedVaultHash)
+        ) {
           set((state) =>
             buildOpenedTabPatch(
               state,
@@ -1690,21 +2380,70 @@ export const useVaultStore = create<VaultState>((set, get) => {
             ),
           );
           recordNavEntry(entryForTab(opened));
+          if (fallbackExternalId) {
+            void closeExternalMarkdown(fallbackExternalId).catch(() => {});
+          }
+          return opened;
         }
-        return opened;
+        if (fallbackExternalId) {
+          return get().openExternalById(fallbackExternalId, { pane: targetPane });
+        }
+        return null;
       }
 
+      let fellBackToExternal = false;
       const openPromise = (async (): Promise<OpenNoteTab | null> => {
         try {
-          const file = await readNoteFile(normPath);
+          let file: NoteFileContent;
+          try {
+            file = expectedVaultHash
+              ? await readNoteFile(normPath, expectedVaultHash)
+              : await readNoteFile(normPath);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const isVaultMismatch =
+              msg.includes("VaultMismatch") ||
+              msg.includes("no vault is currently open") ||
+              get().vaultGeneration !== capturedVaultGeneration ||
+              (expectedVaultHash !== null && get().vaultHash !== expectedVaultHash);
+            if (fallbackExternalId && isVaultMismatch) {
+              fellBackToExternal = true;
+              return get().openExternalById(fallbackExternalId, {
+                pane: targetPane,
+              });
+            }
+            throw err;
+          }
+
+          if (
+            get().vaultGeneration !== capturedVaultGeneration ||
+            (expectedVaultHash && get().vaultHash !== expectedVaultHash)
+          ) {
+            if (fallbackExternalId) {
+              fellBackToExternal = true;
+              return get().openExternalById(fallbackExternalId, {
+                pane: targetPane,
+              });
+            }
+            return null;
+          }
+
           const cleanRel = normalizeVaultPath(file.rel_path || normPath);
           const chrome = extractNoteChrome(cleanRel, file.content);
           let resolvedTab: OpenNoteTab | null = null;
+          let committed = false;
 
           set((state) => {
+            if (
+              state.vaultGeneration !== capturedVaultGeneration ||
+              (expectedVaultHash && state.vaultHash !== expectedVaultHash)
+            ) {
+              return state;
+            }
             const raceIdx = findTabIndex(state.openTabs, cleanRel);
-            if (raceIdx !== -1) {
+            if (raceIdx !== -1 && !isExternalTab(state.openTabs[raceIdx])) {
               resolvedTab = state.openTabs[raceIdx];
+              committed = true;
               return buildOpenedTabPatch(
                 state,
                 resolvedTab,
@@ -1717,6 +2456,8 @@ export const useVaultStore = create<VaultState>((set, get) => {
             const newTab: OpenNoteTab = {
               id: `tab-${tabSequence}`,
               sourceKind: "vault",
+              externalId: null,
+              externalPath: null,
               relPath: cleanRel,
               title: chrome.title,
               icon: chrome.icon,
@@ -1733,8 +2474,11 @@ export const useVaultStore = create<VaultState>((set, get) => {
               conflict: null,
               deletedOnDisk: false,
               isVirtual: false,
+              contentRevision: 0,
+              restoreUnavailableReason: null,
             };
             resolvedTab = newTab;
+            committed = true;
             return buildOpenedTabPatch(
               state,
               newTab,
@@ -1743,8 +2487,21 @@ export const useVaultStore = create<VaultState>((set, get) => {
             );
           });
 
+          if (!committed) {
+            if (fallbackExternalId) {
+              fellBackToExternal = true;
+              return get().openExternalById(fallbackExternalId, {
+                pane: targetPane,
+              });
+            }
+            return null;
+          }
+
           if (resolvedTab) {
             recordNavEntry(entryForTab(resolvedTab));
+          }
+          if (fallbackExternalId && !fellBackToExternal) {
+            void closeExternalMarkdown(fallbackExternalId).catch(() => {});
           }
           return resolvedTab;
         } finally {
@@ -1754,6 +2511,142 @@ export const useVaultStore = create<VaultState>((set, get) => {
 
       inFlightOpens.set(openKey, openPromise);
       return openPromise;
+    },
+
+    openExternalById: async (
+      externalId: string,
+      options?: { pane?: "primary" | "split" },
+    ) => {
+      if (!externalId) {
+        return null;
+      }
+      const targetPane = options?.pane ?? get().focusedPane;
+
+      const stateNow = get();
+      const redirect = stateNow.promotedExternalRedirects[externalId];
+      if (redirect && redirect.vaultGeneration === stateNow.vaultGeneration) {
+        return get().openNoteTab(redirect.relPath, { pane: targetPane });
+      }
+
+      const existing = stateNow.openTabs.find(
+        (t) => isExternalTab(t) && t.externalId === externalId,
+      );
+      if (existing) {
+        set((state) => buildOpenedTabPatch(state, existing, targetPane, true));
+        recordNavEntry(entryForTab(existing));
+        return existing;
+      }
+
+      const existingFlight = inFlightExternalOpens.get(externalId);
+      if (existingFlight) {
+        const opened = await existingFlight;
+        if (opened) {
+          set((state) => buildOpenedTabPatch(state, opened, targetPane, true));
+          recordNavEntry(entryForTab(opened));
+        }
+        return opened;
+      }
+
+      const openPromise = (async (): Promise<OpenNoteTab | null> => {
+        try {
+          const file = await readExternalMarkdown(externalId);
+          const liveRedirect = get().promotedExternalRedirects[externalId];
+          if (
+            liveRedirect &&
+            liveRedirect.vaultGeneration === get().vaultGeneration
+          ) {
+            return get().openNoteTab(liveRedirect.relPath, { pane: targetPane });
+          }
+          return upsertExternalTabFromFile(file, targetPane);
+        } finally {
+          inFlightExternalOpens.delete(externalId);
+        }
+      })();
+
+      inFlightExternalOpens.set(externalId, openPromise);
+      return openPromise;
+    },
+
+    openMarkdownTargets: async (
+      targets: MarkdownOpenTarget[],
+      options?: { requestId?: number; pane?: "primary" | "split" },
+    ) => {
+      if (options?.requestId !== undefined) {
+        if (processedOpenRequestIds.has(options.requestId)) {
+          return [];
+        }
+        processedOpenRequestIds.add(options.requestId);
+        if (processedOpenRequestIds.size > 500) {
+          const oldest = processedOpenRequestIds.values().next().value;
+          if (oldest !== undefined) {
+            processedOpenRequestIds.delete(oldest);
+          }
+        }
+      }
+
+      const targetPane = options?.pane ?? get().focusedPane;
+      const seenKeys = new Set<string>();
+      const openedTabs: OpenNoteTab[] = [];
+
+      for (const target of targets) {
+        if (target.kind === "external_file") {
+          const dedupeKey = `ext:${target.external_id}`;
+          if (seenKeys.has(dedupeKey)) {
+            continue;
+          }
+          seenKeys.add(dedupeKey);
+
+          const live = get();
+          const redirect = live.promotedExternalRedirects[target.external_id];
+          if (redirect && redirect.vaultGeneration === live.vaultGeneration) {
+            const tab = await get().openNoteTab(redirect.relPath, {
+              pane: targetPane,
+              forceNewTab: true,
+            });
+            if (tab) {
+              openedTabs.push(tab);
+            }
+            continue;
+          }
+
+          const tab = upsertExternalTabFromFile(target, targetPane);
+          openedTabs.push(tab);
+          continue;
+        }
+
+        const normRel = normalizeVaultPath(target.rel_path);
+        const dedupeKey = `vault:${target.vault_hash}:${normRel.toLowerCase()}`;
+        if (seenKeys.has(dedupeKey)) {
+          continue;
+        }
+        seenKeys.add(dedupeKey);
+
+        const live = get();
+        const redirect =
+          live.promotedExternalRedirects[target.fallback_external_id];
+        if (redirect && redirect.vaultGeneration === live.vaultGeneration) {
+          const tab = await get().openNoteTab(redirect.relPath, {
+            pane: targetPane,
+            forceNewTab: true,
+          });
+          if (tab) {
+            openedTabs.push(tab);
+          }
+          continue;
+        }
+
+        const tab = await get().openNoteTab(normRel, {
+          pane: targetPane,
+          forceNewTab: targets.length > 1,
+          expectedVaultHash: target.vault_hash,
+          fallbackExternalId: target.fallback_external_id,
+        });
+        if (tab) {
+          openedTabs.push(tab);
+        }
+      }
+
+      return openedTabs;
     },
 
     openVirtualParentTab: async (
@@ -1868,13 +2761,51 @@ export const useVaultStore = create<VaultState>((set, get) => {
       set({ focusedPane: pane });
     },
 
-    closeTab: async (tabIdOrPath: string) => {
+    closeTab: async (
+      tabIdOrPath: string,
+      options?: { forceDiscard?: boolean },
+    ) => {
       const idx = findTabIndex(get().openTabs, tabIdOrPath);
       if (idx === -1) {
         return true;
       }
       const tab = get().openTabs[idx];
-      if (tab.isDirty && !isAutoSaveBlocked(tab)) {
+      const forceDiscard = Boolean(options?.forceDiscard);
+
+      if (isExternalTab(tab)) {
+        if (!forceDiscard) {
+          if (tab.isDirty && !isAutoSaveBlocked(tab)) {
+            await saveSingleTab(tab.id);
+          } else if (inFlightSaves.has(tab.id)) {
+            await inFlightSaves.get(tab.id);
+          }
+
+          const latest = get().openTabs.find((t) => t.id === tab.id);
+          if (!latest) {
+            return true;
+          }
+          if (isTabBlockingClose(latest)) {
+            set((state) => ({
+              activeTabId:
+                state.splitTabId === latest.id && state.focusedPane === "split"
+                  ? state.activeTabId
+                  : latest.id,
+              focusedPane:
+                state.splitTabId === latest.id && state.focusedPane === "split"
+                  ? "split"
+                  : "primary",
+              activeFolderView: null,
+              aiHubOpen: false,
+            }));
+            const msg =
+              latest.restoreUnavailableReason ??
+              latest.saveError ??
+              `Resolve unsaved changes or conflicts in ${latest.title} before closing, or choose Discard & Close.`;
+            useEditorStore.getState().showToast(msg, "warning");
+            return false;
+          }
+        }
+      } else if (!forceDiscard && tab.isDirty && !isAutoSaveBlocked(tab)) {
         const saved = await saveSingleTab(tab.id);
         if (!saved) {
           const errMsg =
@@ -1884,7 +2815,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
           return false;
         }
       }
+
       clearTimerForTab(tab.id);
+      const closingExternalId = isExternalTab(tab) ? (tab.externalId ?? null) : null;
 
       set((state) => {
         const currentIdx = state.openTabs.findIndex((t) => t.id === tab.id);
@@ -1919,6 +2852,16 @@ export const useVaultStore = create<VaultState>((set, get) => {
             nextNavCurrent,
           );
         }
+        let nextBlocked = state.blockedVaultPaths;
+        if (closingExternalId) {
+          const filtered: Record<string, string> = {};
+          for (const [k, v] of Object.entries(state.blockedVaultPaths)) {
+            if (v !== closingExternalId) {
+              filtered[k] = v;
+            }
+          }
+          nextBlocked = filtered;
+        }
         return {
           openTabs: nextTabs,
           activeTabId: nextActive,
@@ -1926,15 +2869,24 @@ export const useVaultStore = create<VaultState>((set, get) => {
           focusedPane: nextFocused,
           navCurrent: nextNavCurrent,
           navBackStack: nextNavBackStack,
+          blockedVaultPaths: nextBlocked,
         };
       });
+
+      if (closingExternalId) {
+        clearExternalMediaCache(closingExternalId);
+        void closeExternalMarkdown(closingExternalId).catch(() => {});
+      }
       return true;
     },
 
     collapseTabsToActive: async () => {
       const snapshot = get();
       const backgroundTabs = snapshot.openTabs.filter(
-        (t) => t.id !== snapshot.activeTabId && t.id !== snapshot.splitTabId,
+        (t) =>
+          !isExternalTab(t) &&
+          t.id !== snapshot.activeTabId &&
+          t.id !== snapshot.splitTabId,
       );
       for (const tab of backgroundTabs) {
         if (tab.isDirty && !isAutoSaveBlocked(tab)) {
@@ -1947,7 +2899,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const nextTabs = latest.openTabs.filter((tab) => {
         const isForeground =
           tab.id === latest.activeTabId || tab.id === latest.splitTabId;
-        if (isForeground) {
+        if (isForeground || isExternalTab(tab)) {
           return true;
         }
         const keepBlocked = isAutoSaveBlocked(tab) || tab.isDirty;
@@ -2031,7 +2983,10 @@ export const useVaultStore = create<VaultState>((set, get) => {
         return;
       }
 
-      const chrome = extractNoteChrome(existing.relPath, nextContent);
+      const chromePath = isExternalTab(existing)
+        ? (existing.externalPath ?? existing.title)
+        : existing.relPath;
+      const chrome = extractNoteChrome(chromePath, nextContent);
       const isNowDirty =
         nextContent !== existing.savedContent || isAutoSaveBlocked(existing);
 
@@ -2047,6 +3002,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
                 fullWidth: chrome.fullWidth,
                 isDirty: isNowDirty,
                 saveError: null,
+                contentRevision: (t.contentRevision ?? 0) + 1,
               }
             : t,
         );
@@ -2088,6 +3044,28 @@ export const useVaultStore = create<VaultState>((set, get) => {
       return results.every(Boolean);
     },
 
+    flushSaveForWindowClose: async () => {
+      if (inFlightSaves.size > 0) {
+        await Promise.allSettled(Array.from(inFlightSaves.values()));
+      }
+      await get().flushSave();
+      if (inFlightSaves.size > 0) {
+        await Promise.allSettled(Array.from(inFlightSaves.values()));
+      }
+      const live = get();
+      const firstBlocking = live.openTabs.find((t) => isTabBlockingClose(t));
+      if (firstBlocking) {
+        set({
+          activeTabId: firstBlocking.id,
+          focusedPane: "primary",
+          activeFolderView: null,
+          aiHubOpen: false,
+        });
+        return false;
+      }
+      return true;
+    },
+
     reloadTabFromDisk: async (tabIdOrPath: string) => {
       const idx = findTabIndex(get().openTabs, tabIdOrPath);
       if (idx === -1) {
@@ -2095,6 +3073,50 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
       const target = get().openTabs[idx];
       clearTimerForTab(target.id);
+
+      if (isExternalTab(target) && target.externalId) {
+        const diskFile = await readExternalMarkdown(target.externalId);
+        const chrome = extractNoteChrome(
+          diskFile.file_name || diskFile.abs_path,
+          diskFile.content,
+        );
+        set((state) => ({
+          openTabs: state.openTabs.map((t) =>
+            t.id === target.id
+              ? {
+                  ...t,
+                  externalPath: diskFile.abs_path,
+                  title: chrome.title,
+                  icon: chrome.icon,
+                  cover: chrome.cover,
+                  fullWidth: chrome.fullWidth,
+                  content: diskFile.content,
+                  savedContent: diskFile.content,
+                  diskHash: diskFile.hash,
+                  diskMtimeMs: diskFile.mtime_ms,
+                  isDirty: false,
+                  isSaving: false,
+                  saveError: null,
+                  conflict: null,
+                  deletedOnDisk: false,
+                  restoreUnavailableReason: null,
+                  contentRevision: (t.contentRevision ?? 0) + 1,
+                }
+              : t,
+          ),
+          lastFsSyncAt: Date.now(),
+        }));
+        const live = get();
+        if (
+          Object.values(live.blockedVaultPaths).includes(target.externalId) &&
+          live.vaultPath &&
+          live.vaultHash
+        ) {
+          void reconcileVaultPromotions(live.vaultGeneration, live.vaultHash);
+        }
+        return;
+      }
+
       if (target.isDirty || target.conflict !== null) {
         try {
           await saveNoteVersion(target.relPath, "pre_reload", target.content);
@@ -2124,6 +3146,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
                 conflict: null,
                 deletedOnDisk: false,
                 isVirtual: false,
+                contentRevision: (t.contentRevision ?? 0) + 1,
               }
             : t,
         );
@@ -2200,6 +3223,130 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const target = get().openTabs[idx];
       const latestDiskHash = target.conflict?.diskHash ?? target.diskHash;
 
+      if (isExternalTab(target) && target.externalId) {
+        clearTimerForTab(target.id);
+        const contentToSave = target.content;
+        const externalId = target.externalId;
+        set((state) => ({
+          openTabs: state.openTabs.map((t) =>
+            t.id === target.id ? { ...t, isSaving: true, saveError: null } : t,
+          ),
+        }));
+        try {
+          const outcome = await writeExternalMarkdown(externalId, contentToSave, {
+            kind: "keep_mine",
+            reviewed_disk_hash: latestDiskHash,
+          });
+          const now = Date.now();
+          if (outcome.kind === "saved") {
+            let needsFollowup = false;
+            set((state) => ({
+              openTabs: state.openTabs.map((t) => {
+                if (t.id !== target.id) {
+                  return t;
+                }
+                const unchanged = t.content === contentToSave;
+                if (!unchanged) {
+                  needsFollowup = true;
+                }
+                return {
+                  ...t,
+                  savedContent: contentToSave,
+                  diskHash: outcome.hash,
+                  diskMtimeMs: outcome.mtime_ms,
+                  isDirty: !unchanged,
+                  isSaving: false,
+                  lastSavedAt: now,
+                  saveError: null,
+                  conflict: null,
+                  deletedOnDisk: false,
+                  restoreUnavailableReason: null,
+                };
+              }),
+              lastFsSyncAt: now,
+            }));
+            if (needsFollowup) {
+              scheduleAutosave(target.id);
+            } else {
+              const live = get();
+              if (
+                Object.values(live.blockedVaultPaths).includes(externalId) &&
+                live.vaultPath &&
+                live.vaultHash
+              ) {
+                void reconcileVaultPromotions(live.vaultGeneration, live.vaultHash);
+              }
+            }
+            return;
+          }
+          if (outcome.kind === "conflict") {
+            set((state) => ({
+              openTabs: state.openTabs.map((t) =>
+                t.id === target.id
+                  ? {
+                      ...t,
+                      isSaving: false,
+                      isDirty: true,
+                      deletedOnDisk: false,
+                      conflict: {
+                        diskContent: outcome.disk_content,
+                        diskHash: outcome.disk_hash,
+                        diskMtimeMs: outcome.disk_mtime_ms,
+                        detectedAt: now,
+                      },
+                    }
+                  : t,
+              ),
+            }));
+            useEditorStore
+              .getState()
+              .showToast(
+                "File changed again on disk while saving. Please review the latest diff.",
+                "warning",
+              );
+            return;
+          }
+          if (outcome.kind === "deleted_on_disk") {
+            set((state) => ({
+              openTabs: state.openTabs.map((t) =>
+                t.id === target.id
+                  ? {
+                      ...t,
+                      isSaving: false,
+                      isDirty: true,
+                      conflict: null,
+                      deletedOnDisk: true,
+                    }
+                  : t,
+              ),
+            }));
+            return;
+          }
+          set((state) => ({
+            openTabs: state.openTabs.map((t) =>
+              t.id === target.id
+                ? {
+                    ...t,
+                    isSaving: false,
+                    restoreUnavailableReason: outcome.reason,
+                    saveError: outcome.reason,
+                  }
+                : t,
+            ),
+          }));
+          useEditorStore.getState().showToast(outcome.reason, "warning");
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          set((state) => ({
+            openTabs: state.openTabs.map((t) =>
+              t.id === target.id ? { ...t, isSaving: false, saveError: msg } : t,
+            ),
+          }));
+          useEditorStore.getState().showToast(msg, "error");
+        }
+        return;
+      }
+
       set((state) => ({
         openTabs: state.openTabs.map((t) =>
           t.id === target.id
@@ -2223,6 +3370,124 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
       const target = get().openTabs[idx];
       clearTimerForTab(target.id);
+
+      if (isExternalTab(target) && target.externalId) {
+        const contentToSave = target.content;
+        const externalId = target.externalId;
+        set((state) => ({
+          openTabs: state.openTabs.map((t) =>
+            t.id === target.id
+              ? {
+                  ...t,
+                  isSaving: true,
+                  saveError: null,
+                  restoreUnavailableReason: null,
+                }
+              : t,
+          ),
+        }));
+        try {
+          const outcome = await writeExternalMarkdown(externalId, contentToSave, {
+            kind: "restore",
+          });
+          const now = Date.now();
+          if (outcome.kind === "saved") {
+            let needsFollowup = false;
+            set((state) => ({
+              openTabs: state.openTabs.map((t) => {
+                if (t.id !== target.id) {
+                  return t;
+                }
+                const unchanged = t.content === contentToSave;
+                if (!unchanged) {
+                  needsFollowup = true;
+                }
+                return {
+                  ...t,
+                  savedContent: contentToSave,
+                  diskHash: outcome.hash,
+                  diskMtimeMs: outcome.mtime_ms,
+                  isDirty: !unchanged,
+                  isSaving: false,
+                  lastSavedAt: now,
+                  saveError: null,
+                  conflict: null,
+                  deletedOnDisk: false,
+                  restoreUnavailableReason: null,
+                };
+              }),
+              lastFsSyncAt: now,
+            }));
+            if (needsFollowup) {
+              scheduleAutosave(target.id);
+            }
+            return true;
+          }
+          if (outcome.kind === "conflict") {
+            set((state) => ({
+              openTabs: state.openTabs.map((t) =>
+                t.id === target.id
+                  ? {
+                      ...t,
+                      isSaving: false,
+                      isDirty: true,
+                      deletedOnDisk: false,
+                      restoreUnavailableReason: null,
+                      conflict: {
+                        diskContent: outcome.disk_content,
+                        diskHash: outcome.disk_hash,
+                        diskMtimeMs: outcome.disk_mtime_ms,
+                        detectedAt: now,
+                      },
+                    }
+                  : t,
+              ),
+            }));
+            useEditorStore
+              .getState()
+              .showToast(
+                "File was recreated on disk. Review the conflict before saving.",
+                "warning",
+              );
+            return false;
+          }
+          if (outcome.kind === "restore_unavailable") {
+            set((state) => ({
+              openTabs: state.openTabs.map((t) =>
+                t.id === target.id
+                  ? {
+                      ...t,
+                      isSaving: false,
+                      isDirty: true,
+                      deletedOnDisk: true,
+                      restoreUnavailableReason: outcome.reason,
+                      saveError: outcome.reason,
+                    }
+                  : t,
+              ),
+            }));
+            useEditorStore.getState().showToast(outcome.reason, "warning");
+            return false;
+          }
+          set((state) => ({
+            openTabs: state.openTabs.map((t) =>
+              t.id === target.id
+                ? { ...t, isSaving: false, deletedOnDisk: true }
+                : t,
+            ),
+          }));
+          return false;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          set((state) => ({
+            openTabs: state.openTabs.map((t) =>
+              t.id === target.id ? { ...t, isSaving: false, saveError: msg } : t,
+            ),
+          }));
+          useEditorStore.getState().showToast(msg, "error");
+          return false;
+        }
+      }
 
       set((state) => ({
         openTabs: state.openTabs.map((t) =>
@@ -2408,6 +3673,299 @@ export const useVaultStore = create<VaultState>((set, get) => {
       applyDiskNoteToTab(tab.id, diskNote);
 
       await get().refreshNotesCatalog();
+    },
+
+    handleExternalFileEvent: async (event: ExternalWatchEvent) => {
+      const tab = get().openTabs.find(
+        (t) => isExternalTab(t) && t.externalId === event.external_id,
+      );
+      if (!tab) {
+        return;
+      }
+
+      if (event.kind === "removed") {
+        clearTimerForTab(tab.id);
+        set((state) => ({
+          openTabs: state.openTabs.map((t) =>
+            t.id === tab.id ? { ...t, deletedOnDisk: true } : t,
+          ),
+        }));
+        return;
+      }
+
+      const latestKnownDiskHash = tab.conflict?.diskHash ?? tab.diskHash;
+      if (event.hash === latestKnownDiskHash && !tab.deletedOnDisk) {
+        return;
+      }
+
+      let diskFile: ExternalMarkdownFile;
+      try {
+        diskFile = await readExternalMarkdown(event.external_id);
+      } catch {
+        return;
+      }
+
+      const latestTab = get().openTabs.find((t) => t.id === tab.id);
+      if (!latestTab) {
+        return;
+      }
+      if (
+        diskFile.hash === latestTab.diskHash &&
+        !latestTab.conflict &&
+        !latestTab.deletedOnDisk
+      ) {
+        return;
+      }
+
+      if (latestTab.isDirty) {
+        clearTimerForTab(latestTab.id);
+        set((state) => ({
+          openTabs: state.openTabs.map((t) =>
+            t.id === latestTab.id
+              ? {
+                  ...t,
+                  deletedOnDisk: false,
+                  conflict: {
+                    diskContent: diskFile.content,
+                    diskHash: diskFile.hash,
+                    diskMtimeMs: diskFile.mtime_ms,
+                    detectedAt: Date.now(),
+                  },
+                }
+              : t,
+          ),
+        }));
+        return;
+      }
+
+      const chrome = extractNoteChrome(
+        diskFile.file_name || diskFile.abs_path,
+        diskFile.content,
+      );
+      set((state) => ({
+        openTabs: state.openTabs.map((t) =>
+          t.id === latestTab.id
+            ? {
+                ...t,
+                externalPath: diskFile.abs_path,
+                title: chrome.title,
+                icon: chrome.icon,
+                cover: chrome.cover,
+                fullWidth: chrome.fullWidth,
+                content: diskFile.content,
+                savedContent: diskFile.content,
+                diskHash: diskFile.hash,
+                diskMtimeMs: diskFile.mtime_ms,
+                isDirty: false,
+                conflict: null,
+                deletedOnDisk: false,
+                restoreUnavailableReason: null,
+              }
+            : t,
+        ),
+        lastFsSyncAt: Date.now(),
+      }));
+    },
+
+    importExternalTabToVault: async (
+      tabIdOrPath: string,
+      targetFolderRel = "",
+    ) => {
+      const stateBefore = get();
+      if (!stateBefore.vaultPath || !stateBefore.vaultHash) {
+        useEditorStore
+          .getState()
+          .showToast("Open a Vault before importing this file.", "warning");
+        return null;
+      }
+
+      const idx = findTabIndex(stateBefore.openTabs, tabIdOrPath);
+      if (idx === -1) {
+        return null;
+      }
+      const tab = stateBefore.openTabs[idx];
+      if (!isExternalTab(tab) || !tab.externalId) {
+        return null;
+      }
+
+      const tabId = tab.id;
+      const externalId = tab.externalId;
+      const capturedRevision = tab.contentRevision ?? 0;
+      const capturedVaultGeneration = stateBefore.vaultGeneration;
+      const capturedVaultHash = stateBefore.vaultHash;
+      const contentOverride = tab.isDirty ? tab.content : null;
+
+      let imported: ImportedExternalNote;
+      try {
+        imported = await importExternalMarkdownToVault(
+          externalId,
+          capturedVaultHash,
+          normalizeVaultPath(targetFolderRel),
+          contentOverride,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        useEditorStore.getState().showToast(msg, "error");
+        return null;
+      }
+
+      const liveAfterImport = get();
+      const liveTabAfterImport = liveAfterImport.openTabs.find(
+        (t) => t.id === tabId && isExternalTab(t) && t.externalId === externalId,
+      );
+      const canReplace =
+        Boolean(liveTabAfterImport) &&
+        (liveTabAfterImport!.contentRevision ?? 0) === capturedRevision &&
+        liveAfterImport.vaultGeneration === capturedVaultGeneration &&
+        liveAfterImport.vaultHash === capturedVaultHash;
+
+      if (!canReplace) {
+        if (
+          liveAfterImport.vaultGeneration === capturedVaultGeneration &&
+          liveAfterImport.vaultHash === capturedVaultHash
+        ) {
+          await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+        }
+        useEditorStore
+          .getState()
+          .showToast(
+            `Saved a Vault copy at ${imported.rel_path}. Your external file tab remains open.`,
+            "info",
+          );
+        return imported;
+      }
+
+      let vaultFile: NoteFileContent;
+      try {
+        vaultFile = await readNoteFile(imported.rel_path, capturedVaultHash);
+      } catch {
+        if (
+          get().vaultGeneration === capturedVaultGeneration &&
+          get().vaultHash === capturedVaultHash
+        ) {
+          await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+        }
+        useEditorStore
+          .getState()
+          .showToast(
+            `Saved a Vault copy at ${imported.rel_path}. Your external file tab remains open.`,
+            "info",
+          );
+        return imported;
+      }
+
+      const cleanRel = normalizeVaultPath(vaultFile.rel_path || imported.rel_path);
+      const chrome = extractNoteChrome(cleanRel, vaultFile.content);
+      let replaced = false;
+
+      set((state) => {
+        const liveTab = state.openTabs.find(
+          (t) =>
+            t.id === tabId && isExternalTab(t) && t.externalId === externalId,
+        );
+        if (
+          !liveTab ||
+          (liveTab.contentRevision ?? 0) !== capturedRevision ||
+          state.vaultGeneration !== capturedVaultGeneration ||
+          state.vaultHash !== capturedVaultHash
+        ) {
+          return state;
+        }
+
+        const nextTabs = state.openTabs.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                sourceKind: "vault" as const,
+                externalId: null,
+                externalPath: null,
+                relPath: cleanRel,
+                title: chrome.title,
+                icon: chrome.icon,
+                cover: chrome.cover,
+                fullWidth: chrome.fullWidth,
+                content: vaultFile.content,
+                savedContent: vaultFile.content,
+                diskHash: vaultFile.hash,
+                diskMtimeMs: vaultFile.mtime_ms,
+                isDirty: false,
+                isSaving: false,
+                lastSavedAt: Date.now(),
+                saveError: null,
+                conflict: null,
+                deletedOnDisk: false,
+                isVirtual: false,
+                restoreUnavailableReason: null,
+              }
+            : t,
+        );
+
+        const nextBlocked: Record<string, string> = {};
+        for (const [k, v] of Object.entries(state.blockedVaultPaths)) {
+          if (v !== externalId) {
+            nextBlocked[k] = v;
+          }
+        }
+
+        const remapEntry = (entry: NavEntry) =>
+          remapExternalNavEntryToVaultNote(entry, externalId, cleanRel);
+        const nextNavCurrent = state.navCurrent
+          ? remapEntry(state.navCurrent)
+          : null;
+
+        replaced = true;
+        clearTimerForTab(tabId);
+        return {
+          openTabs: nextTabs,
+          blockedVaultPaths: nextBlocked,
+          promotedExternalRedirects: {
+            ...state.promotedExternalRedirects,
+            [externalId]: {
+              vaultGeneration: capturedVaultGeneration,
+              relPath: cleanRel,
+            },
+          },
+          navCurrent: nextNavCurrent,
+          navBackStack: collapseNavStack(
+            state.navBackStack.map(remapEntry),
+            nextNavCurrent,
+          ),
+          navForwardStack: collapseNavStack(
+            state.navForwardStack.map(remapEntry),
+            nextNavCurrent,
+          ),
+          notesCatalog: mergeNotesCatalog(
+            state.tree,
+            [],
+            nextTabs,
+            state.notesCatalog,
+          ),
+        };
+      });
+
+      if (replaced) {
+        clearExternalMediaCache(externalId);
+        void closeExternalMarkdown(externalId).catch(() => {});
+        await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+        useEditorStore
+          .getState()
+          .showToast(`Imported to Vault as ${cleanRel}.`, "info");
+      } else {
+        if (
+          get().vaultGeneration === capturedVaultGeneration &&
+          get().vaultHash === capturedVaultHash
+        ) {
+          await Promise.all([get().refreshTree(), get().refreshNotesCatalog()]);
+        }
+        useEditorStore
+          .getState()
+          .showToast(
+            `Saved a Vault copy at ${imported.rel_path}. Your external file tab remains open.`,
+            "info",
+          );
+      }
+
+      return imported;
     },
 
     createNote: async (dirRel: string, title: string, initialContent?: string) => {
@@ -2669,9 +4227,9 @@ export const useVaultStore = create<VaultState>((set, get) => {
         }
       }
 
-      // Flush all dirty, non-blocked open tabs BEFORE planning so SQLite backlinks reflect unsaved links
+      // Flush all dirty, non-blocked open Vault tabs BEFORE planning so SQLite backlinks reflect unsaved links
       const dirtyTabs = get().openTabs.filter(
-        (t) => t.isDirty && !isAutoSaveBlocked(t),
+        (t) => !isExternalTab(t) && t.isDirty && !isAutoSaveBlocked(t),
       );
       for (const dirtyTab of dirtyTabs) {
         const ok = await saveSingleTab(dirtyTab.id);
@@ -2994,7 +4552,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       }
 
       const dirtyTabs = get().openTabs.filter(
-        (t) => t.isDirty && !isAutoSaveBlocked(t),
+        (t) => !isExternalTab(t) && t.isDirty && !isAutoSaveBlocked(t),
       );
       for (const dirtyTab of dirtyTabs) {
         const ok = await saveSingleTab(dirtyTab.id);
@@ -3420,6 +4978,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
         const initialTab = get().openTabs.find((t) => t.id === tabId);
         if (
           !initialTab ||
+          isExternalTab(initialTab) ||
           initialTab.isVirtual ||
           isAutoSaveBlocked(initialTab)
         ) {
@@ -4057,7 +5616,7 @@ export const useVaultStore = create<VaultState>((set, get) => {
       const targetTabIds = new Set(affected.filter((t) => t.isDirty).map((t) => t.tabId));
       if (options?.flushAllDirty) {
         for (const tab of get().openTabs) {
-          if (tab.isDirty && !isAutoSaveBlocked(tab)) {
+          if (!isExternalTab(tab) && tab.isDirty && !isAutoSaveBlocked(tab)) {
             targetTabIds.add(tab.id);
           }
         }

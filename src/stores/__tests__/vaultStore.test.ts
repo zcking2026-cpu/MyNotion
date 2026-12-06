@@ -1,7 +1,8 @@
 import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as editorExtensions from "../../components/editor/extensions";
 import * as tauriApi from "../../lib/tauri";
-import { useAiStore } from "../aiStore";
+import { buildLiveAppWorkspaceSnapshot, useAiStore } from "../aiStore";
 import { useEditorStore } from "../editorStore";
 import { useInNoteAiStore } from "../inNoteAiStore";
 import { useMcpStore } from "../mcpStore";
@@ -4026,5 +4027,727 @@ describe("vaultStore auto-save and conflict protection", () => {
       kind: "note",
       relPath: "Other.md",
     });
+  });
+
+  it("opens standalone external targets in zero-vault mode, deduplicates opens, and excludes external tabs from notesCatalog and AI snapshots", async () => {
+    const extTarget: tauriApi.MarkdownOpenTarget = {
+      kind: "external_file",
+      external_id: "ext-readme",
+      abs_path: "C:/Users/demo/Desktop/README.md",
+      file_name: "README.md",
+      content: "# Standalone Readme\n\nBody text\n",
+      hash: "h-ext-1",
+      mtime_ms: 1000,
+    };
+
+    await act(async () => {
+      await useVaultStore
+        .getState()
+        .openMarkdownTargets([extTarget], { requestId: 101 });
+      // Duplicate replay of same requestId & duplicate target open must not duplicate tabs
+      await useVaultStore
+        .getState()
+        .openMarkdownTargets([extTarget], { requestId: 101 });
+      await useVaultStore.getState().openMarkdownTargets([extTarget]);
+    });
+
+    const state = useVaultStore.getState();
+    expect(state.vaultPath).toBeNull();
+    expect(state.openTabs).toHaveLength(1);
+    const tab = state.openTabs[0];
+    expect(tab.sourceKind).toBe("external");
+    expect(tab.externalId).toBe("ext-readme");
+    expect(tab.externalPath).toBe("C:/Users/demo/Desktop/README.md");
+    expect(tab.relPath).toBe("external:ext-readme");
+    expect(tab.title).toBe("Standalone Readme");
+    expect(state.notesCatalog).toEqual([]);
+    expect(buildLiveAppWorkspaceSnapshot().openTabs).toEqual([]);
+  });
+
+  it("verifies both vaultHash and vaultGeneration on vault_note delivery and falls back to fallback_external_id without premature revocation", async () => {
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault-a",
+      vault_hash: "vh-a",
+      app_data_dir: "D:/appdata/vh-a",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
+      vault_hash: "vh-a",
+      candidates: [],
+    });
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-a");
+    });
+
+    // Case 1: Backend returns VaultMismatch -> preserves fallback_external_id and opens external tab
+    const readNoteSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockRejectedValueOnce(new Error("VaultMismatch: expected vh-a"));
+    const readExtSpy = vi
+      .spyOn(tauriApi, "readExternalMarkdown")
+      .mockResolvedValueOnce({
+        external_id: "fb-1",
+        abs_path: "D:/vault-a/Guide.md",
+        file_name: "Guide.md",
+        content: "# Fallback Guide\n",
+        hash: "h-fb-1",
+        mtime_ms: 1200,
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "vault_note",
+          vault_hash: "vh-a",
+          rel_path: "Guide.md",
+          fallback_external_id: "fb-1",
+        },
+      ]);
+    });
+
+    expect(readNoteSpy).toHaveBeenCalledWith("Guide.md", "vh-a");
+    expect(readExtSpy).toHaveBeenCalledWith("fb-1");
+    expect(closeExtSpy).not.toHaveBeenCalled();
+    expect(
+      useVaultStore.getState().openTabs.some((t) => t.externalId === "fb-1"),
+    ).toBe(true);
+
+    // Case 2: Happy VaultNote commit revokes fallback_external_id ONLY after Vault tab commits
+    let resolveRead!: (file: tauriApi.NoteFileContent) => void;
+    readNoteSpy.mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.NoteFileContent>((resolve) => {
+          resolveRead = resolve;
+        }),
+    );
+
+    const openPromise = useVaultStore.getState().openMarkdownTargets([
+      {
+        kind: "vault_note",
+        vault_hash: "vh-a",
+        rel_path: "Notes/Spec.md",
+        fallback_external_id: "fb-2",
+      },
+    ]);
+    expect(closeExtSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveRead({
+        rel_path: "Notes/Spec.md",
+        content: "---\ntitle: Spec\n---\n\nBody\n",
+        hash: "h-spec",
+        mtime_ms: 2000,
+      });
+      await openPromise;
+    });
+
+    expect(closeExtSpy).toHaveBeenCalledWith("fb-2");
+    expect(
+      useVaultStore
+        .getState()
+        .openTabs.some(
+          (t) => t.sourceKind === "vault" && t.relPath === "Notes/Spec.md",
+        ),
+    ).toBe(true);
+
+    // Case 3: Mid-flight vault switch invalidates vaultGeneration -> falls back to fallback_external_id
+    closeExtSpy.mockClear();
+    let resolveSlowRead!: (file: tauriApi.NoteFileContent) => void;
+    readNoteSpy.mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.NoteFileContent>((resolve) => {
+          resolveSlowRead = resolve;
+        }),
+    );
+    readExtSpy.mockResolvedValueOnce({
+      external_id: "fb-3",
+      abs_path: "D:/vault-a/Raced.md",
+      file_name: "Raced.md",
+      content: "# Raced File\n",
+      hash: "h-fb-3",
+      mtime_ms: 2100,
+    });
+
+    const racedPromise = useVaultStore.getState().openMarkdownTargets([
+      {
+        kind: "vault_note",
+        vault_hash: "vh-a",
+        rel_path: "Raced.md",
+        fallback_external_id: "fb-3",
+      },
+    ]);
+
+    // Switch Vault while readNoteFile is still in flight
+    vi.spyOn(tauriApi, "openVault").mockResolvedValueOnce({
+      root_path: "D:/vault-b",
+      vault_hash: "vh-b",
+      app_data_dir: "D:/appdata/vh-b",
+    });
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValueOnce({
+      vault_hash: "vh-b",
+      candidates: [],
+    });
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-b");
+    });
+
+    await act(async () => {
+      resolveSlowRead({
+        rel_path: "Raced.md",
+        content: "# Stale Vault A Note\n",
+        hash: "h-stale",
+        mtime_ms: 2050,
+      });
+      await racedPromise;
+    });
+
+    expect(closeExtSpy).not.toHaveBeenCalledWith("fb-3");
+    expect(
+      useVaultStore.getState().openTabs.some((t) => t.relPath === "Raced.md"),
+    ).toBe(false);
+    expect(
+      useVaultStore
+        .getState()
+        .openTabs.some((t) => t.sourceKind === "external" && t.externalId === "fb-3"),
+    ).toBe(true);
+  });
+
+  it("exempts external tabs from single-page eviction and supports NavEntry back/forward across external tabs", async () => {
+    useEditorStore.setState({ tabsEnabled: false });
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-sp",
+      app_data_dir: "D:/appdata/vh-sp",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValue({
+      rel_path: "PageA.md",
+      content: "# Page A\n",
+      hash: "h-pa",
+      mtime_ms: 1000,
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-1",
+          abs_path: "C:/Docs/One.md",
+          file_name: "One.md",
+          content: "# One\n",
+          hash: "h-1",
+          mtime_ms: 1000,
+        },
+        {
+          kind: "external_file",
+          external_id: "ext-2",
+          abs_path: "C:/Docs/Two.md",
+          file_name: "Two.md",
+          content: "# Two\n",
+          hash: "h-2",
+          mtime_ms: 1000,
+        },
+      ]);
+      await useVaultStore.getState().openNoteTab("PageA.md");
+    });
+
+    // Both external tabs remain alive alongside PageA in single-page mode
+    expect(useVaultStore.getState().openTabs.map((t) => t.relPath)).toEqual([
+      "external:ext-1",
+      "external:ext-2",
+      "PageA.md",
+    ]);
+
+    await act(async () => {
+      await useVaultStore.getState().collapseTabsToActive();
+    });
+    expect(
+      useVaultStore
+        .getState()
+        .openTabs.filter((t) => t.sourceKind === "external"),
+    ).toHaveLength(2);
+
+    // Navigate back -> ext-2 -> ext-1, then forward -> ext-2
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateBack()).toBe(true);
+    });
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "external",
+      externalId: "ext-2",
+    });
+
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateBack()).toBe(true);
+    });
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "external",
+      externalId: "ext-1",
+    });
+
+    await act(async () => {
+      expect(await useVaultStore.getState().navigateForward()).toBe(true);
+    });
+    expect(useVaultStore.getState().navCurrent).toEqual({
+      kind: "external",
+      externalId: "ext-2",
+    });
+  });
+
+  it("handles external conflict/keep_mine/restore_unavailable/watcher events and protects dirty external tabs on closeTab and flushSaveForWindowClose", async () => {
+    const clearCacheSpy = vi.spyOn(editorExtensions, "clearExternalMediaCache");
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    const writeExtSpy = vi.spyOn(tauriApi, "writeExternalMarkdown");
+    const readExtSpy = vi.spyOn(tauriApi, "readExternalMarkdown");
+
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-life",
+          abs_path: "C:/Docs/测试 文档.markdown",
+          file_name: "测试 文档.markdown",
+          content: "initial\n",
+          hash: "h-init",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+
+    const tabId = useVaultStore.getState().activeTabId!;
+
+    // 1. Clean external tab auto-reloads on watcher modified event
+    readExtSpy.mockResolvedValueOnce({
+      external_id: "ext-life",
+      abs_path: "C:/Docs/测试 文档.markdown",
+      file_name: "测试 文档.markdown",
+      content: "reloaded from disk\n",
+      hash: "h-disk-2",
+      mtime_ms: 1500,
+    });
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFileEvent({
+        kind: "modified",
+        external_id: "ext-life",
+        hash: "h-disk-2",
+      });
+    });
+    expect(useVaultStore.getState().openTabs[0].content).toBe(
+      "reloaded from disk\n",
+    );
+    expect(useVaultStore.getState().openTabs[0].isDirty).toBe(false);
+
+    // 2. Edit locally and hit write-time Conflict
+    act(() => {
+      useVaultStore.getState().markTabDirty(tabId, "my local draft\n");
+    });
+    writeExtSpy.mockResolvedValueOnce({
+      kind: "conflict",
+      disk_content: "newer disk version\n",
+      disk_hash: "h-disk-3",
+      disk_mtime_ms: 2000,
+    });
+    await act(async () => {
+      const ok = await useVaultStore.getState().flushSave(tabId);
+      expect(ok).toBe(false);
+    });
+    expect(useVaultStore.getState().openTabs[0].conflict?.diskHash).toBe(
+      "h-disk-3",
+    );
+
+    // Ordinary closeTab refuses to close conflicted external tab and never revokes grant
+    await act(async () => {
+      expect(await useVaultStore.getState().closeTab(tabId)).toBe(false);
+    });
+    expect(useVaultStore.getState().openTabs).toHaveLength(1);
+    expect(closeExtSpy).not.toHaveBeenCalled();
+
+    // flushSaveForWindowClose returns false while conflicted
+    await act(async () => {
+      expect(await useVaultStore.getState().flushSaveForWindowClose()).toBe(false);
+    });
+
+    // 3. KeepMine sends reviewed_disk_hash; if disk changed again -> fresh conflict, then succeeds
+    writeExtSpy
+      .mockResolvedValueOnce({
+        kind: "conflict",
+        disk_content: "even newer disk\n",
+        disk_hash: "h-disk-4",
+        disk_mtime_ms: 2500,
+      })
+      .mockResolvedValueOnce({
+        kind: "saved",
+        hash: "h-saved-mine",
+        mtime_ms: 3000,
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().resolveConflictKeepMine(tabId);
+    });
+    expect(writeExtSpy).toHaveBeenCalledWith("ext-life", "my local draft\n", {
+      kind: "keep_mine",
+      reviewed_disk_hash: "h-disk-3",
+    });
+    expect(useVaultStore.getState().openTabs[0].conflict?.diskHash).toBe(
+      "h-disk-4",
+    );
+
+    await act(async () => {
+      await useVaultStore.getState().resolveConflictKeepMine(tabId);
+    });
+    expect(writeExtSpy).toHaveBeenLastCalledWith("ext-life", "my local draft\n", {
+      kind: "keep_mine",
+      reviewed_disk_hash: "h-disk-4",
+    });
+    expect(useVaultStore.getState().openTabs[0].conflict).toBeNull();
+    expect(useVaultStore.getState().openTabs[0].isDirty).toBe(false);
+
+    // 4. Watcher removed -> deletedOnDisk; restore -> RestoreUnavailable preserves draft & blocks close
+    await act(async () => {
+      await useVaultStore.getState().handleExternalFileEvent({
+        kind: "removed",
+        external_id: "ext-life",
+      });
+    });
+    expect(useVaultStore.getState().openTabs[0].deletedOnDisk).toBe(true);
+
+    writeExtSpy.mockResolvedValueOnce({
+      kind: "restore_unavailable",
+      reason: "Filesystem does not support atomic create-only restore.",
+    });
+    await act(async () => {
+      expect(await useVaultStore.getState().restoreDeletedTab(tabId)).toBe(false);
+    });
+    const afterRestoreFail = useVaultStore.getState().openTabs[0];
+    expect(afterRestoreFail.content).toBe("my local draft\n");
+    expect(afterRestoreFail.restoreUnavailableReason).toContain(
+      "atomic create-only restore",
+    );
+
+    await act(async () => {
+      expect(await useVaultStore.getState().flushSaveForWindowClose()).toBe(false);
+      expect(await useVaultStore.getState().closeTab(tabId)).toBe(false);
+    });
+    expect(closeExtSpy).not.toHaveBeenCalled();
+
+    // 5. Explicit forceDiscard closes tab, clears external media cache, and revokes grant
+    await act(async () => {
+      expect(
+        await useVaultStore.getState().closeTab(tabId, { forceDiscard: true }),
+      ).toBe(true);
+    });
+    expect(useVaultStore.getState().openTabs).toHaveLength(0);
+    expect(clearCacheSpy).toHaveBeenCalledWith("ext-life");
+    expect(closeExtSpy).toHaveBeenCalledWith("ext-life");
+  });
+
+  it("preserves external tabs across closeVault and promotes clean eligible .md tabs safely on openVault while enforcing single-owner blockedVaultPaths", async () => {
+    const clearCacheSpy = vi.spyOn(editorExtensions, "clearExternalMediaCache");
+    const closeVaultBackendSpy = vi
+      .spyOn(tauriApi, "closeVaultBackend")
+      .mockResolvedValue();
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([
+      {
+        rel_path: "Clean.md",
+        name: "Clean.md",
+        is_dir: false,
+        mtime_ms: 1000,
+        children: [],
+      },
+      {
+        rel_path: "Dirty.md",
+        name: "Dirty.md",
+        is_dir: false,
+        mtime_ms: 1000,
+        children: [],
+      },
+    ]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+
+    // Open 3 external files in zero-vault mode: Clean.md (clean), Dirty.md (dirty), Notes.markdown (ineligible)
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-clean",
+          abs_path: "D:/vault/Clean.md",
+          file_name: "Clean.md",
+          content: "# Clean\n",
+          hash: "h-c",
+          mtime_ms: 1000,
+        },
+        {
+          kind: "external_file",
+          external_id: "ext-dirty",
+          abs_path: "D:/vault/Dirty.md",
+          file_name: "Dirty.md",
+          content: "# Dirty\n",
+          hash: "h-d",
+          mtime_ms: 1000,
+        },
+        {
+          kind: "external_file",
+          external_id: "ext-markdown",
+          abs_path: "D:/vault/Notes.markdown",
+          file_name: "Notes.markdown",
+          content: "# Markdown Ext\n",
+          hash: "h-m",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+
+    const dirtyTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.externalId === "ext-dirty")!;
+    act(() => {
+      useVaultStore.getState().markTabDirty(dirtyTab.id, "# Dirty edited\n");
+    });
+
+    // Open Vault containing Clean.md and Dirty.md
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-promo",
+      app_data_dir: "D:/appdata/vh-promo",
+    });
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
+      vault_hash: "vh-promo",
+      candidates: [
+        { external_id: "ext-clean", rel_path: "Clean.md" },
+        { external_id: "ext-dirty", rel_path: "Dirty.md" },
+      ],
+    });
+    const readNoteSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockImplementation(async (relPath) => ({
+        rel_path: relPath,
+        content: `# Vault ${relPath}\n`,
+        hash: `h-v-${relPath}`,
+        mtime_ms: 2000,
+      }));
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+
+    const stateAfterOpen = useVaultStore.getState();
+    expect(stateAfterOpen.vaultGeneration).toBeGreaterThan(0);
+
+    // Clean.md promoted in-place to Vault tab, recorded redirect, and revoked external grant
+    const promoted = stateAfterOpen.openTabs.find((t) => t.relPath === "Clean.md");
+    expect(promoted?.sourceKind).toBe("vault");
+    expect(promoted?.externalId ?? null).toBeNull();
+    expect(stateAfterOpen.promotedExternalRedirects["ext-clean"]).toEqual({
+      vaultGeneration: stateAfterOpen.vaultGeneration,
+      relPath: "Clean.md",
+    });
+    expect(closeExtSpy).toHaveBeenCalledWith("ext-clean");
+    expect(clearCacheSpy).toHaveBeenCalledWith("ext-clean");
+
+    // Dirty.md stays external and blocks Vault duplicate via blockedVaultPaths
+    expect(stateAfterOpen.blockedVaultPaths["dirty.md"]).toBe("ext-dirty");
+    expect(closeExtSpy).not.toHaveBeenCalledWith("ext-dirty");
+    // Notes.markdown stays external
+    expect(
+      stateAfterOpen.openTabs.some(
+        (t) => t.sourceKind === "external" && t.externalId === "ext-markdown",
+      ),
+    ).toBe(true);
+
+    // Repeated open of Dirty.md from Sidebar routes to the single writable external owner!
+    readNoteSpy.mockClear();
+    await act(async () => {
+      const focused = await useVaultStore.getState().openNoteTab("Dirty.md");
+      expect(focused?.id).toBe(dirtyTab.id);
+      expect(focused?.sourceKind).toBe("external");
+    });
+    expect(readNoteSpy).not.toHaveBeenCalled();
+
+    // Repeated OS open of already-promoted ext-clean redirects to Vault Clean.md without duplicating
+    // (keep ext-dirty blocked by returning conflict on auto-flush when switching away)
+    const writeExtSpy = vi
+      .spyOn(tauriApi, "writeExternalMarkdown")
+      .mockResolvedValueOnce({
+        kind: "conflict",
+        disk_content: "# Disk Dirty\n",
+        disk_hash: "h-d-conflict",
+        disk_mtime_ms: 1500,
+      });
+    await act(async () => {
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-clean",
+          abs_path: "D:/vault/Clean.md",
+          file_name: "Clean.md",
+          content: "# Clean\n",
+          hash: "h-c",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+    expect(
+      useVaultStore.getState().openTabs.filter((t) => t.relPath === "Clean.md"),
+    ).toHaveLength(1);
+
+    // closeVault calls closeVaultBackend, drops Vault tabs, and keeps external tabs alive
+    await act(async () => {
+      expect(await useVaultStore.getState().closeVault()).toBe(true);
+    });
+    expect(closeVaultBackendSpy).toHaveBeenCalledTimes(1);
+    expect(useVaultStore.getState().vaultPath).toBeNull();
+    expect(useVaultStore.getState().openTabs.map((t) => t.externalId)).toEqual([
+      "ext-dirty",
+      "ext-markdown",
+    ]);
+
+    // Re-open Vault, resolve ext-dirty conflict via KeepMine -> saving clean triggers promotion re-check!
+    writeExtSpy.mockResolvedValueOnce({
+      kind: "saved",
+      hash: "h-d-saved",
+      mtime_ms: 3000,
+    });
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+    });
+    expect(useVaultStore.getState().blockedVaultPaths["dirty.md"]).toBe("ext-dirty");
+    await act(async () => {
+      await useVaultStore.getState().resolveConflictKeepMine(dirtyTab.id);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const promotedDirty = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "Dirty.md");
+    expect(promotedDirty?.sourceKind).toBe("vault");
+    expect(closeExtSpy).toHaveBeenCalledWith("ext-dirty");
+  });
+
+  it("importExternalTabToVault replaces external tab only when contentRevision, vaultGeneration, and vaultHash still match", async () => {
+    const clearCacheSpy = vi.spyOn(editorExtensions, "clearExternalMediaCache");
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault",
+      vault_hash: "vh-imp",
+      app_data_dir: "D:/appdata/vh-imp",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
+      vault_hash: "vh-imp",
+      candidates: [],
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault");
+      await useVaultStore.getState().openMarkdownTargets([
+        {
+          kind: "external_file",
+          external_id: "ext-imp-1",
+          abs_path: "C:/Desktop/First.md",
+          file_name: "First.md",
+          content: "# First\n",
+          hash: "h-f1",
+          mtime_ms: 1000,
+        },
+        {
+          kind: "external_file",
+          external_id: "ext-imp-2",
+          abs_path: "C:/Desktop/Second.md",
+          file_name: "Second.md",
+          content: "# Second\n",
+          hash: "h-f2",
+          mtime_ms: 1000,
+        },
+      ]);
+    });
+
+    // Case 1: Clean import with matching revision/generation/hash replaces in-place & revokes externalId
+    const tab1 = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.externalId === "ext-imp-1")!;
+    const importSpy = vi
+      .spyOn(tauriApi, "importExternalMarkdownToVault")
+      .mockResolvedValueOnce({
+        vault_hash: "vh-imp",
+        rel_path: "First.md",
+        imported_assets: [],
+      });
+    vi.spyOn(tauriApi, "readNoteFile").mockResolvedValueOnce({
+      rel_path: "First.md",
+      content: "# First\n",
+      hash: "h-v-f1",
+      mtime_ms: 2000,
+    });
+
+    await act(async () => {
+      await useVaultStore.getState().importExternalTabToVault(tab1.id);
+    });
+
+    expect(importSpy).toHaveBeenCalledWith("ext-imp-1", "vh-imp", "", null);
+    expect(closeExtSpy).toHaveBeenCalledWith("ext-imp-1");
+    expect(clearCacheSpy).toHaveBeenCalledWith("ext-imp-1");
+    const replaced = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === tab1.id)!;
+    expect(replaced.sourceKind).toBe("vault");
+    expect(replaced.relPath).toBe("First.md");
+
+    // Case 2: User continues editing while import is in flight -> preserves external tab & does NOT revoke externalId
+    const tab2 = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.externalId === "ext-imp-2")!;
+    let resolveImport2!: (res: tauriApi.ImportedExternalNote) => void;
+    importSpy.mockImplementationOnce(
+      () =>
+        new Promise<tauriApi.ImportedExternalNote>((resolve) => {
+          resolveImport2 = resolve;
+        }),
+    );
+
+    const import2Promise = useVaultStore
+      .getState()
+      .importExternalTabToVault(tab2.id);
+
+    // User edits tab2 mid-flight -> advances contentRevision
+    act(() => {
+      useVaultStore
+        .getState()
+        .markTabDirty(tab2.id, "# Second with newer unsaved edits\n");
+    });
+
+    await act(async () => {
+      resolveImport2({
+        vault_hash: "vh-imp",
+        rel_path: "Second.md",
+        imported_assets: [],
+      });
+      await import2Promise;
+    });
+
+    expect(closeExtSpy).not.toHaveBeenCalledWith("ext-imp-2");
+    const keptTab2 = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.id === tab2.id)!;
+    expect(keptTab2.sourceKind).toBe("external");
+    expect(keptTab2.content).toBe("# Second with newer unsaved edits\n");
+    expect(useEditorStore.getState().statusToast?.message).toContain("Second.md");
   });
 });

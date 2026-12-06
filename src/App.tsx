@@ -1,14 +1,35 @@
-import { useEffect } from "react";
+import { FileText } from "lucide-react";
+import { useEffect, useState } from "react";
 import { WelcomeScreen } from "./components/workspace/WelcomeScreen";
 import { WorkspaceLayout } from "./components/workspace/WorkspaceLayout";
+import {
+  ackOpenRequests,
+  importVaultAssetFromPath,
+  listenDropMediaFiles,
+  listenExternalFsEvents,
+  listenMdDragState,
+  listenOpenMarkdownEvents,
+  type MdDragState,
+  type PendingOpenEnvelope,
+  pickAndOpenMarkdownFiles,
+  registerOpenListener,
+  unregisterOpenListener,
+} from "./lib/tauri";
 import { useAiStore } from "./stores/aiStore";
-import { useEditorStore } from "./stores/editorStore";
+import { getTabEditor, useEditorStore } from "./stores/editorStore";
 import { useMcpStore } from "./stores/mcpStore";
 import { useVaultStore } from "./stores/vaultStore";
 
+let nextOpenSubscriptionGen = 0;
+
 export default function App() {
   const vaultPath = useVaultStore((s) => s.vaultPath);
+  const openTabsLength = useVaultStore((s) => s.openTabs.length);
   const hydrateUiSettings = useEditorStore((s) => s.hydrateUiSettings);
+  const [mdDragState, setMdDragState] = useState<MdDragState>({
+    dragging: false,
+    count: 0,
+  });
 
   useEffect(() => {
     void hydrateUiSettings();
@@ -21,9 +42,266 @@ export default function App() {
     }
   }, [vaultPath]);
 
-  if (!vaultPath) {
-    return <WelcomeScreen />;
-  }
+  // StrictMode & remount-safe OS open-request delivery (cold start, warm single-instance, drag-drop)
+  useEffect(() => {
+    const myGen = ++nextOpenSubscriptionGen;
+    let active = true;
+    let registeredListenerId: number | null = null;
+    let unlistenOpen: (() => void) | null = null;
+    const earlyEnvelopes: PendingOpenEnvelope[] = [];
 
-  return <WorkspaceLayout />;
+    const processEnvelopes = async (
+      listenerId: number,
+      envelopes: PendingOpenEnvelope[],
+    ) => {
+      if (!active || envelopes.length === 0) {
+        return;
+      }
+      const ackedIds: number[] = [];
+      for (const env of envelopes) {
+        if (!active) {
+          return;
+        }
+        try {
+          await useVaultStore
+            .getState()
+            .openMarkdownTargets(env.targets, { requestId: env.request_id });
+          ackedIds.push(env.request_id);
+        } catch (err) {
+          useEditorStore
+            .getState()
+            .showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            );
+        }
+      }
+      if (active && ackedIds.length > 0) {
+        await ackOpenRequests(listenerId, ackedIds).catch(() => {});
+      }
+    };
+
+    void (async () => {
+      try {
+        const unlisten = await listenOpenMarkdownEvents((envelope) => {
+          if (!active) {
+            return;
+          }
+          if (registeredListenerId === null) {
+            earlyEnvelopes.push(envelope);
+            return;
+          }
+          void processEnvelopes(registeredListenerId, [envelope]);
+        });
+        if (!active) {
+          unlisten();
+          return;
+        }
+        unlistenOpen = unlisten;
+
+        const res = await registerOpenListener(myGen);
+        if (!active || !res.accepted) {
+          return;
+        }
+        registeredListenerId = res.listener_id;
+        const combined = [...res.pending, ...earlyEnvelopes];
+        earlyEnvelopes.length = 0;
+        if (combined.length > 0) {
+          await processEnvelopes(res.listener_id, combined);
+        }
+      } catch {
+        // Ignore listener registration errors outside Tauri runtime
+      }
+    })();
+
+    return () => {
+      active = false;
+      unlistenOpen?.();
+      void unregisterOpenListener(myGen).catch(() => {});
+    };
+  }, []);
+
+  // Global external FS watcher, OS drag-state overlay, and OS media-drop handler
+  useEffect(() => {
+    let active = true;
+    const cleanups: Array<() => void> = [];
+
+    void listenExternalFsEvents((event) => {
+      if (active) {
+        void useVaultStore.getState().handleExternalFileEvent(event);
+      }
+    }).then((fn) => {
+      if (active) {
+        cleanups.push(fn);
+      } else {
+        fn();
+      }
+    });
+
+    void listenMdDragState((state) => {
+      if (active) {
+        setMdDragState(state);
+      }
+    }).then((fn) => {
+      if (active) {
+        cleanups.push(fn);
+      } else {
+        fn();
+      }
+    });
+
+    void listenDropMediaFiles((paths) => {
+      if (!active || paths.length === 0) {
+        return;
+      }
+      void (async () => {
+        const vs = useVaultStore.getState();
+        const isDbView =
+          Boolean(vs.activeFolderView) &&
+          vs.activeFolderView?.mode !== "documents";
+        const pane =
+          vs.focusedPane === "split" && vs.splitTabId ? "split" : "primary";
+        const tabId = pane === "split" ? vs.splitTabId : vs.activeTabId;
+        const activeTab = tabId
+          ? vs.openTabs.find((t) => t.id === tabId)
+          : undefined;
+
+        if (
+          !vs.vaultPath ||
+          vs.aiHubOpen ||
+          isDbView ||
+          !activeTab ||
+          activeTab.isVirtual ||
+          activeTab.sourceKind === "external"
+        ) {
+          useEditorStore
+            .getState()
+            .showToast(
+              "Import file to a Vault to store local image assets, or insert an image URL.",
+              "warning",
+            );
+          return;
+        }
+
+        for (const absPath of paths) {
+          try {
+            const saved = await importVaultAssetFromPath(
+              activeTab.relPath,
+              absPath,
+            );
+            const editor = getTabEditor(activeTab.id, pane);
+            if (editor && !editor.isDestroyed && editor.isEditable) {
+              editor
+                .chain()
+                .focus()
+                .setImage({ src: saved.markdown_rel_path })
+                .run();
+            } else {
+              const latest = useVaultStore
+                .getState()
+                .openTabs.find((t) => t.id === activeTab.id);
+              if (latest) {
+                const suffix = latest.content.endsWith("\n") ? "" : "\n";
+                useVaultStore
+                  .getState()
+                  .markTabDirty(
+                    latest.id,
+                    `${latest.content}${suffix}![](${saved.markdown_rel_path})\n`,
+                  );
+              }
+            }
+          } catch (err) {
+            useEditorStore
+              .getState()
+              .showToast(
+                err instanceof Error ? err.message : String(err),
+                "error",
+              );
+          }
+        }
+      })();
+    }).then((fn) => {
+      if (active) {
+        cleanups.push(fn);
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      for (const fn of cleanups) {
+        fn();
+      }
+    };
+  }, []);
+
+  // Global Ctrl+O shortcut to open standalone .md/.markdown files anywhere
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        !(e.ctrlKey || e.metaKey) ||
+        e.shiftKey ||
+        e.altKey ||
+        e.key.toLowerCase() !== "o"
+      ) {
+        return;
+      }
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector('[data-shortcut-recording="true"]') !== null
+      ) {
+        return;
+      }
+      e.preventDefault();
+      void (async () => {
+        try {
+          const targets = await pickAndOpenMarkdownFiles();
+          if (targets.length > 0) {
+            await useVaultStore.getState().openMarkdownTargets(targets);
+          }
+        } catch (err) {
+          useEditorStore
+            .getState()
+            .showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            );
+        }
+      })();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  return (
+    <>
+      {vaultPath !== null || openTabsLength > 0 ? (
+        <WorkspaceLayout />
+      ) : (
+        <WelcomeScreen />
+      )}
+
+      {mdDragState.dragging && (
+        <div
+          role="status"
+          data-testid="md-drag-overlay"
+          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[var(--mn-bg)]/75 backdrop-blur-sm"
+        >
+          <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-[var(--mn-accent)] bg-[var(--mn-glass)] px-8 py-6 text-center shadow-[var(--mn-shadow-lg)]">
+            <FileText
+              className="h-7 w-7 text-[var(--mn-accent)]"
+              strokeWidth={1.6}
+            />
+            <p className="text-sm font-medium text-[var(--mn-text)]">
+              {mdDragState.count > 1
+                ? `Drop ${mdDragState.count} .md files to open in MyNotion`
+                : "Drop .md file to open in MyNotion"}
+            </p>
+          </div>
+        </div>
+      )}
+    </>
+  );
 }

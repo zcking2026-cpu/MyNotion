@@ -40,6 +40,7 @@ export function OutlineBacklinksDrawer() {
   const [loadingBacklinks, setLoadingBacklinks] = useState(false);
 
   const relPath = activeTab?.relPath ?? null;
+  const isExternalActive = activeTab?.sourceKind === "external";
   const lastSavedAt = activeTab?.lastSavedAt ?? null;
   const activeContent = activeTab?.content ?? "";
 
@@ -49,7 +50,7 @@ export function OutlineBacklinksDrawer() {
   );
 
   useEffect(() => {
-    if (!relPath) {
+    if (!relPath || isExternalActive) {
       setBacklinks([]);
       setLoadingBacklinks(false);
       return;
@@ -78,7 +79,7 @@ export function OutlineBacklinksDrawer() {
     return () => {
       cancelled = true;
     };
-  }, [rightDrawerOpen, relPath, lastSavedAt, lastFsSyncAt]);
+  }, [rightDrawerOpen, relPath, isExternalActive, lastSavedAt, lastFsSyncAt]);
 
   if (!rightDrawerOpen) {
     return null;
@@ -197,6 +198,10 @@ export function OutlineBacklinksDrawer() {
               })}
             </nav>
           )
+        ) : isExternalActive ? (
+          <p className="py-6 text-center leading-relaxed text-[var(--mn-muted)]">
+            Backlinks are available for notes inside a Vault.
+          </p>
         ) : loadingBacklinks ? (
           <p className="py-6 text-center text-[var(--mn-muted)]">
             Loading backlinks...

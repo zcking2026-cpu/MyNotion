@@ -5,6 +5,7 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import {
   deleteNoteVersion,
   exportNoteBundle,
+  forceCloseWindow,
   getNoteVersion,
   importVaultAssetFromPath,
   listNoteVersions,
@@ -209,6 +210,59 @@ describe("Task 1 & 2 Tauri IPC wrappers", () => {
     resolveFlush(true);
     await Promise.all([p1, p2]);
     expect(destroyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("registerWindowCloseFlush aborts destroy and resets closing guard when flush returns false or throws", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let closeHandler!: (event: { preventDefault: () => void }) => Promise<void>;
+    const destroyMock = vi.fn().mockResolvedValue(undefined);
+    const unlistenMock = vi.fn();
+
+    vi.mocked(getCurrentWindow).mockReturnValue({
+      onCloseRequested: vi.fn(async (cb) => {
+        closeHandler = cb as typeof closeHandler;
+        return unlistenMock;
+      }),
+      destroy: destroyMock,
+    } as unknown as ReturnType<typeof getCurrentWindow>);
+
+    const onFlush = vi
+      .fn<() => Promise<boolean>>()
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error("flush error"))
+      .mockResolvedValueOnce(true);
+
+    await registerWindowCloseFlush(onFlush);
+
+    // 1. Flush returns false -> window is NOT destroyed and closing guard resets
+    const p1 = vi.fn();
+    await closeHandler({ preventDefault: p1 });
+    expect(p1).toHaveBeenCalledTimes(1);
+    expect(onFlush).toHaveBeenCalledTimes(1);
+    expect(destroyMock).not.toHaveBeenCalled();
+
+    // 2. Flush throws -> window is NOT destroyed and closing guard resets
+    const p2 = vi.fn();
+    await closeHandler({ preventDefault: p2 });
+    expect(p2).toHaveBeenCalledTimes(1);
+    expect(onFlush).toHaveBeenCalledTimes(2);
+    expect(destroyMock).not.toHaveBeenCalled();
+
+    // 3. After user resolves issue, next close succeeds and destroys window
+    const p3 = vi.fn();
+    await closeHandler({ preventDefault: p3 });
+    expect(p3).toHaveBeenCalledTimes(1);
+    expect(onFlush).toHaveBeenCalledTimes(3);
+    expect(destroyMock).toHaveBeenCalledTimes(1);
+
+    // 4. forceCloseWindow destroys window directly in Tauri runtime
+    await forceCloseWindow();
+    expect(destroyMock).toHaveBeenCalledTimes(2);
+
+    // 5. Outside Tauri runtime, forceCloseWindow is a safe no-op
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    await forceCloseWindow();
+    expect(destroyMock).toHaveBeenCalledTimes(2);
   });
 
   it("webSearch and webFetch reject outside Tauri desktop runtime", async () => {
