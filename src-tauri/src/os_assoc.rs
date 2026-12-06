@@ -686,4 +686,20 @@ mod tests {
         )
         .is_err());
     }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_non_windows_association_stubs_report_unsupported() {
+        let expected = MarkdownAssociationStatus {
+            supported: false,
+            registered: false,
+            exe_path: String::new(),
+            registered_exe_path: None,
+            path_matches_current: false,
+        };
+        assert_eq!(get_markdown_association_status().unwrap(), expected);
+        assert_eq!(register_markdown_association().unwrap(), expected);
+        assert_eq!(unregister_markdown_association().unwrap(), expected);
+        assert!(open_windows_default_apps_settings().is_err());
+    }
 }

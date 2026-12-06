@@ -225,7 +225,10 @@ export function GeneralSettings() {
     }
   };
 
-  const handleRegisterAssociation = async () => {
+  const runAssocAction = async (
+    action: () => Promise<MarkdownAssociationStatus | void>,
+    fallbackError: string,
+  ) => {
     if (assocBusyRef.current) {
       return;
     }
@@ -233,18 +236,13 @@ export function GeneralSettings() {
     setAssocBusy(true);
     setAssocError(null);
     try {
-      const next = await registerMarkdownAssociation();
-      if (mountedRef.current) {
+      const next = await action();
+      if (mountedRef.current && next !== undefined) {
         setAssocStatus(next);
       }
     } catch (err: unknown) {
       if (mountedRef.current) {
-        setAssocError(
-          formatErrorMessage(
-            err,
-            "Failed to register MyNotion for .md and .markdown files.",
-          ),
-        );
+        setAssocError(formatErrorMessage(err, fallbackError));
       }
     } finally {
       assocBusyRef.current = false;
@@ -254,57 +252,23 @@ export function GeneralSettings() {
     }
   };
 
-  const handleUnregisterAssociation = async () => {
-    if (assocBusyRef.current) {
-      return;
-    }
-    assocBusyRef.current = true;
-    setAssocBusy(true);
-    setAssocError(null);
-    try {
-      const next = await unregisterMarkdownAssociation();
-      if (mountedRef.current) {
-        setAssocStatus(next);
-      }
-    } catch (err: unknown) {
-      if (mountedRef.current) {
-        setAssocError(
-          formatErrorMessage(
-            err,
-            "Failed to unregister MyNotion file associations.",
-          ),
-        );
-      }
-    } finally {
-      assocBusyRef.current = false;
-      if (mountedRef.current) {
-        setAssocBusy(false);
-      }
-    }
-  };
+  const handleRegisterAssociation = () =>
+    runAssocAction(
+      registerMarkdownAssociation,
+      "Failed to register MyNotion for .md and .markdown files.",
+    );
 
-  const handleOpenDefaultApps = async () => {
-    if (assocBusyRef.current) {
-      return;
-    }
-    assocBusyRef.current = true;
-    setAssocBusy(true);
-    setAssocError(null);
-    try {
-      await openWindowsDefaultAppsSettings();
-    } catch (err: unknown) {
-      if (mountedRef.current) {
-        setAssocError(
-          formatErrorMessage(err, "Failed to open Windows Default Apps settings."),
-        );
-      }
-    } finally {
-      assocBusyRef.current = false;
-      if (mountedRef.current) {
-        setAssocBusy(false);
-      }
-    }
-  };
+  const handleUnregisterAssociation = () =>
+    runAssocAction(
+      unregisterMarkdownAssociation,
+      "Failed to unregister MyNotion file associations.",
+    );
+
+  const handleOpenDefaultApps = () =>
+    runAssocAction(
+      openWindowsDefaultAppsSettings,
+      "Failed to open Windows Default Apps settings.",
+    );
 
   const showAssociationRow = Boolean(assocStatus?.supported) || assocError !== null;
   const assocPathChanged = Boolean(
@@ -486,7 +450,10 @@ export function GeneralSettings() {
                   <code className="font-mono text-[11px]">.markdown</code> files.
                 </p>
                 {assocPathChanged && assocStatus?.registered_exe_path && (
-                  <p className="truncate font-mono text-[11px] text-[var(--mn-muted)]">
+                  <p
+                    title={assocStatus.registered_exe_path}
+                    className="truncate font-mono text-[11px] text-[var(--mn-muted)]"
+                  >
                     Registered: {assocStatus.registered_exe_path}
                   </p>
                 )}
