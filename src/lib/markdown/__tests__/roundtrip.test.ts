@@ -273,7 +273,7 @@ describe("Bidirectional Markdown <-> Tiptap JSON engine", () => {
     expect(parsed2.doc).toEqual(parsed1.doc);
   });
 
-  it("preserves raw HTML blocks, HTML comments, and H4-H6 via rawBlock", () => {
+  it("preserves raw HTML blocks and HTML comments via rawBlock while parsing H4 as heading", () => {
     const raw = [
       "#### Level Four Heading",
       "",
@@ -286,9 +286,17 @@ describe("Bidirectional Markdown <-> Tiptap JSON engine", () => {
     ].join("\n");
 
     const parsed = parseMarkdownToTiptap(raw);
+    const headings = collectNodes(parsed.doc, (n) => n.type === "heading");
+    expect(headings).toEqual([
+      {
+        type: "heading",
+        attrs: { level: 4 },
+        content: [{ type: "text", text: "Level Four Heading" }],
+      },
+    ]);
+
     const rawBlocks = collectNodes(parsed.doc, (n) => n.type === "rawBlock");
     expect(rawBlocks.map((b) => b.attrs?.raw)).toEqual([
-      "#### Level Four Heading",
       "<!-- custom comment -->",
       '<div class="embed">\n  <span>Raw HTML</span>\n</div>',
     ]);
@@ -575,6 +583,36 @@ describe("Bidirectional Markdown <-> Tiptap JSON engine", () => {
       '<video src="../assets/demo.mp4" controls width="640" title="Walkthrough"></video>',
     );
     expect(serialized).toContain('<video src="assets/clip.webm" controls></video>');
+
+    const reparsed = parseMarkdownToTiptap(serialized);
+    expect(reparsed.doc).toEqual(parsed.doc);
+  });
+
+  it("roundtrips all ATX heading levels H1-H6 with inline formatting and CJK text", () => {
+    const raw = [
+      "# 一级标题 H1",
+      "",
+      "## 二级标题 *H2*",
+      "",
+      "### 三级标题 `code`",
+      "",
+      "#### 四级标题 with **bold** and [link](https://example.com)",
+      "",
+      "##### 五级标题 ==highlight== 中文",
+      "",
+      "###### 六级标题 $x^2$ end",
+      "",
+    ].join("\n");
+
+    const parsed = parseMarkdownToTiptap(raw);
+    const headings = collectNodes(parsed.doc, (n) => n.type === NODE_TYPES.heading);
+    expect(headings.map((h) => h.attrs?.level)).toEqual([1, 2, 3, 4, 5, 6]);
+
+    const rawBlocks = collectNodes(parsed.doc, (n) => n.type === NODE_TYPES.rawBlock);
+    expect(rawBlocks).toHaveLength(0);
+
+    const serialized = serializeTiptapToMarkdown(parsed.doc, raw);
+    expect(serialized).toBe(raw);
 
     const reparsed = parseMarkdownToTiptap(serialized);
     expect(reparsed.doc).toEqual(parsed.doc);

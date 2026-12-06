@@ -10,7 +10,7 @@ export interface NoteSummary {
 
 export interface TocHeading {
   id: string;
-  level: 1 | 2 | 3;
+  level: 1 | 2 | 3 | 4 | 5 | 6;
   text: string;
   pos: number;
   collapsed?: boolean;
@@ -39,6 +39,11 @@ export interface NotionEditorProps {
   ) => ReactNode;
   onEditorReady?: (editor: Editor | null) => void;
   readOnly?: boolean;
+  previewMode?: boolean;
+  externalId?: string | null;
+  onPreviewScrollHandlerReady?: (
+    handler: ((heading: TocHeading) => void) | null,
+  ) => void;
   className?: string;
 }
 

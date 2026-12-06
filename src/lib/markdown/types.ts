@@ -152,10 +152,12 @@ export interface ParagraphNode extends JSONContent {
   content?: JSONContent[];
 }
 
+export type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
 export interface HeadingNode extends JSONContent {
   type: "heading";
   attrs: {
-    level: 1 | 2 | 3;
+    level: HeadingLevel;
   };
   content?: JSONContent[];
 }

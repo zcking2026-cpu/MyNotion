@@ -50,7 +50,10 @@ export function extractHeadingsWithFold(
     if (node.type.name !== "heading") {
       return;
     }
-    const level = Math.min(3, Math.max(1, Number(node.attrs.level ?? 1))) as 1 | 2 | 3;
+    const level = Math.min(
+      6,
+      Math.max(1, Number(node.attrs.level ?? 1)),
+    ) as 1 | 2 | 3 | 4 | 5 | 6;
     const text = node.textContent.trim();
     const base = slugifyHeading(text);
     const count = slugCounts.get(base) ?? 0;
@@ -82,10 +85,10 @@ function buildFoldDecorations(
     const nodeEnd = offset + node.nodeSize;
 
     if (node.type.name === "heading") {
-      const level = Math.min(3, Math.max(1, Number(node.attrs.level ?? 1))) as
-        | 1
-        | 2
-        | 3;
+      const level = Math.min(
+        6,
+        Math.max(1, Number(node.attrs.level ?? 1)),
+      ) as 1 | 2 | 3 | 4 | 5 | 6;
       const text = node.textContent.trim();
       const base = slugifyHeading(text);
       const count = slugCounts.get(base) ?? 0;

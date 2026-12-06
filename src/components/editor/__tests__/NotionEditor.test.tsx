@@ -3635,4 +3635,131 @@ describe("NotionEditor", () => {
       "cursor-text",
     );
   });
+
+  it("test_h1_through_h6_render_outline_and_hierarchical_folding", async () => {
+    const onContentChange = vi.fn();
+    const onHeadingsChange = vi.fn();
+    const setFoldSpy = vi.spyOn(tauriApi, "setFoldState").mockResolvedValue(undefined);
+    vi.spyOn(tauriApi, "getFoldState").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getBacklinks").mockResolvedValue([]);
+
+    useVaultStore.setState({
+      openTabs: [
+        {
+          id: "tab-h6",
+          relPath: "notes/headings-h6.md",
+          title: "H1-H6 Parity",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "",
+          savedContent: "",
+          diskHash: "h6-1",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-h6",
+    });
+    useEditorStore.setState({
+      rightDrawerOpen: true,
+      rightDrawerTab: "outline",
+      headingsByTab: {},
+    });
+
+    const initialRaw = [
+      "# H1 Title",
+      "",
+      "## H2 Section",
+      "",
+      "### H3 Group",
+      "",
+      "#### H4 Primary",
+      "",
+      "##### H5 Child",
+      "",
+      "Paragraph under H5",
+      "",
+      "###### H6 Grandchild",
+      "",
+      "#### H4 Sibling",
+      "",
+      "### H3 Next",
+      "",
+    ].join("\n");
+
+    let container!: HTMLElement;
+    await act(async () => {
+      const rendered = render(
+        <div>
+          <NotionEditor
+            notePath="notes/headings-h6.md"
+            initialRaw={initialRaw}
+            onContentChange={onContentChange}
+            onHeadingsChange={(headings) => {
+              onHeadingsChange(headings);
+              useEditorStore.getState().setHeadingsForTab("tab-h6", headings);
+            }}
+          />
+          <OutlineBacklinksDrawer />
+        </div>,
+      );
+      container = rendered.container;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      for (const tag of ["h1", "h2", "h3", "h4", "h5", "h6"]) {
+        expect(container.querySelector(`.ProseMirror ${tag}`)).not.toBeNull();
+      }
+      expect(screen.getByText("Backlinks (0)")).toBeTruthy();
+      expect(onHeadingsChange).toHaveBeenCalled();
+      const latestHeadings = onHeadingsChange.mock.calls.at(-1)?.[0] as Array<{
+        level: number;
+        text: string;
+      }>;
+      expect(latestHeadings.map((h) => h.level)).toEqual([1, 2, 3, 4, 5, 6, 4, 3]);
+    });
+
+    const outlineNav = screen.getByRole("navigation", { name: "Document Outline" });
+    const outlineButtons = Array.from(outlineNav.querySelectorAll("button"));
+    const paddings = outlineButtons.slice(0, 6).map((btn) =>
+      Number.parseFloat((btn as HTMLElement).style.paddingLeft || "0"),
+    );
+    for (let idx = 1; idx < paddings.length; idx += 1) {
+      expect(paddings[idx]).toBeGreaterThan(paddings[idx - 1]);
+    }
+
+    const foldH4Button = await screen.findByRole("button", {
+      name: /Toggle fold H4 Primary/i,
+    });
+    await act(async () => {
+      fireEvent.click(foldH4Button);
+    });
+
+    await waitFor(() => {
+      expect(setFoldSpy).toHaveBeenCalledWith("notes/headings-h6.md", ["h4-primary"]);
+    });
+
+    const h5ChildEl = container.querySelector(".ProseMirror h5");
+    const h5ParaEl = screen.getByText("Paragraph under H5").closest("p");
+    const h6GrandchildEl = container.querySelector(".ProseMirror h6");
+    const h4SiblingEl = screen.getByText("H4 Sibling", { selector: "h4" });
+    const h3NextEl = screen.getByText("H3 Next", { selector: "h3" });
+
+    expect(h5ChildEl?.classList.contains("hidden")).toBe(true);
+    expect(h5ParaEl?.classList.contains("hidden")).toBe(true);
+    expect(h6GrandchildEl?.classList.contains("hidden")).toBe(true);
+    expect(h4SiblingEl.classList.contains("hidden")).toBe(false);
+    expect(h3NextEl.classList.contains("hidden")).toBe(false);
+    expect(onContentChange).not.toHaveBeenCalled();
+
+    useVaultStore.getState().resetStore?.();
+  });
 });

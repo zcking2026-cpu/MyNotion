@@ -3,6 +3,7 @@ import { parseFrontmatter } from "./frontmatter";
 import type {
   CalloutVariant,
   ColumnNode,
+  HeadingLevel,
   JSONContent,
   ParsedDocument,
   TableTextAlign,
@@ -494,7 +495,7 @@ function parseListMarker(line: string): ParsedListMarker | null {
   return null;
 }
 
-function splitTableRow(line: string): string[] | null {
+export function splitTableRow(line: string): string[] | null {
   if (!line.includes("|")) {
     return null;
   }
@@ -586,7 +587,7 @@ function splitTableRow(line: string): string[] | null {
   return cells.length > 0 ? cells : null;
 }
 
-function parseTableDelimiterRow(line: string): TableTextAlign[] | null {
+export function parseTableDelimiterRow(line: string): TableTextAlign[] | null {
   const cells = splitTableRow(line);
   if (!cells || cells.length === 0) {
     return null;
@@ -1853,22 +1854,15 @@ export function parseBlocks(lines: string[]): JSONContent[] {
       continue;
     }
 
-    // 7. ATX headings (H1-H3 -> heading, H4-H6 -> rawBlock)
+    // 7. ATX headings (H1-H6 -> heading)
     const heading = parseHeadingLine(line);
     if (heading) {
-      if (heading.level <= 3) {
-        const inline = heading.text.length > 0 ? parseInline(heading.text) : [];
-        blocks.push({
-          type: "heading",
-          attrs: { level: heading.level as 1 | 2 | 3 },
-          ...(inline.length > 0 ? { content: inline } : {}),
-        });
-      } else {
-        blocks.push({
-          type: "rawBlock",
-          attrs: { raw: line },
-        });
-      }
+      const inline = heading.text.length > 0 ? parseInline(heading.text) : [];
+      blocks.push({
+        type: "heading",
+        attrs: { level: heading.level as HeadingLevel },
+        ...(inline.length > 0 ? { content: inline } : {}),
+      });
       i += 1;
       continue;
     }

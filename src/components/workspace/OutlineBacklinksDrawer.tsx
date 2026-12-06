@@ -156,7 +156,7 @@ export function OutlineBacklinksDrawer() {
         ) : rightDrawerTab === "outline" ? (
           headings.length === 0 ? (
             <p className="py-6 text-center leading-relaxed text-[var(--mn-muted)]">
-              No headings yet. Add # H1–H3 headings to generate a table of
+              No headings yet. Add # H1–H6 headings to generate a table of
               contents.
             </p>
           ) : (
@@ -164,10 +164,16 @@ export function OutlineBacklinksDrawer() {
               {headings.map((h) => {
                 const levelTone =
                   h.level === 1
-                    ? "font-medium text-[var(--mn-text)]"
+                    ? "text-[12.5px] font-medium text-[var(--mn-text)]"
                     : h.level === 2
-                      ? "text-[var(--mn-text-secondary)]"
-                      : "text-[var(--mn-muted)]";
+                      ? "text-[12.5px] text-[var(--mn-text-secondary)]"
+                      : h.level === 3
+                        ? "text-[12px] text-[var(--mn-muted)]"
+                        : h.level === 4
+                          ? "text-[11.5px] text-[var(--mn-muted)]"
+                          : h.level === 5
+                            ? "text-[11px] text-[var(--mn-muted)] opacity-90"
+                            : "text-[11px] text-[var(--mn-muted)] opacity-80";
                 return (
                   <button
                     key={`${h.id}-${h.pos}`}
@@ -176,7 +182,7 @@ export function OutlineBacklinksDrawer() {
                       scrollToEditorHeading(activeTab.id, h, focusedPane)
                     }
                     style={{ paddingLeft: `${(h.level - 1) * 12 + 8}px` }}
-                    className={`flex w-full items-center gap-1.5 rounded-[7px] py-1.5 pr-2 text-left text-[12.5px] transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] ${levelTone}`}
+                    className={`flex w-full items-center gap-1.5 rounded-[7px] py-1.5 pr-2 text-left transition-colors hover:bg-[var(--mn-hover)] hover:text-[var(--mn-text)] ${levelTone}`}
                   >
                     <span className="truncate">
                       {h.text || "Untitled heading"}

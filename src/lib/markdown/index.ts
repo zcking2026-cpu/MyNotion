@@ -4,6 +4,8 @@ export {
   parseInline,
   parseMarkdownBodyToDoc,
   parseMarkdownToTiptap,
+  parseTableDelimiterRow,
+  splitTableRow,
 } from "./parse";
 export { serializeBlocks, serializeTiptapToMarkdown } from "./serialize";
 export {
@@ -22,6 +24,7 @@ export {
   type DocNode,
   type FrontmatterParseResult,
   type HardBreakNode,
+  type HeadingLevel,
   type HeadingNode,
   type HorizontalRuleNode,
   type ImageNode,

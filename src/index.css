@@ -121,7 +121,10 @@
 .mynotion-prose .ProseMirror p.is-empty::before,
 .mynotion-prose .ProseMirror h1.is-empty::before,
 .mynotion-prose .ProseMirror h2.is-empty::before,
-.mynotion-prose .ProseMirror h3.is-empty::before {
+.mynotion-prose .ProseMirror h3.is-empty::before,
+.mynotion-prose .ProseMirror h4.is-empty::before,
+.mynotion-prose .ProseMirror h5.is-empty::before,
+.mynotion-prose .ProseMirror h6.is-empty::before {
   content: attr(data-placeholder);
   float: left;
   color: var(--mn-muted);
@@ -158,6 +161,39 @@
   line-height: 1.38;
   margin-top: 1rem;
   margin-bottom: 0.25rem;
+}
+
+.mynotion-prose .ProseMirror h4 {
+  position: relative;
+  font-size: 0.96rem;
+  font-weight: 600;
+  letter-spacing: -0.008em;
+  line-height: 1.42;
+  margin-top: 0.85rem;
+  margin-bottom: 0.2rem;
+  color: var(--mn-text);
+}
+
+.mynotion-prose .ProseMirror h5 {
+  position: relative;
+  font-size: 0.88rem;
+  font-weight: 600;
+  letter-spacing: 0.004em;
+  line-height: 1.45;
+  margin-top: 0.75rem;
+  margin-bottom: 0.15rem;
+  color: var(--mn-text-secondary);
+}
+
+.mynotion-prose .ProseMirror h6 {
+  position: relative;
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.012em;
+  line-height: 1.48;
+  margin-top: 0.65rem;
+  margin-bottom: 0.125rem;
+  color: var(--mn-muted);
 }
 
 .mynotion-prose .ProseMirror a:not(.mynotion-wikilink) {
@@ -214,6 +250,9 @@
 .mynotion-prose .ProseMirror h1:hover .mynotion-heading-fold-toggle,
 .mynotion-prose .ProseMirror h2:hover .mynotion-heading-fold-toggle,
 .mynotion-prose .ProseMirror h3:hover .mynotion-heading-fold-toggle,
+.mynotion-prose .ProseMirror h4:hover .mynotion-heading-fold-toggle,
+.mynotion-prose .ProseMirror h5:hover .mynotion-heading-fold-toggle,
+.mynotion-prose .ProseMirror h6:hover .mynotion-heading-fold-toggle,
 .mynotion-heading-fold-toggle:focus-visible,
 .mynotion-heading-folded .mynotion-heading-fold-toggle {
   opacity: 1;

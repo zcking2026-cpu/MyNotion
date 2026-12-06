@@ -582,7 +582,7 @@ function serializeBlock(node: JSONContent): string {
       return serializeInline(node.content, { atBlockStart: true });
 
     case "heading": {
-      const level = Math.min(3, Math.max(1, Number(node.attrs?.level ?? 1)));
+      const level = Math.min(6, Math.max(1, Number(node.attrs?.level ?? 1)));
       const text = serializeInline(node.content);
       return text.length > 0 ? `${"#".repeat(level)} ${text}` : "#".repeat(level);
     }
