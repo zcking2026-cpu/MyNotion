@@ -30,7 +30,13 @@ import { CodeBlockEnhanced } from "./CodeBlockEnhanced";
 import { ColumnNode, ColumnsNode } from "./ColumnsNode";
 import { DatabaseEmbedNode } from "./DatabaseEmbedNode";
 import { HeadingFold, HEADING_FOLD_PLUGIN_KEY } from "./HeadingFold";
-import { ImageEnhanced } from "./ImageEnhanced";
+import { clearExternalMediaCache, ImageEnhanced } from "./ImageEnhanced";
+import {
+  isInsideLiteralCodeContext,
+  MarkdownLiveRules,
+  normalizeTypographyDashesForTable,
+  shouldConvertPastedMarkdown,
+} from "./MarkdownLiveRules";
 import { MathBlockNode, MathInlineNode } from "./MathNodes";
 import { MermaidNode } from "./MermaidNode";
 import { RawBlockNode } from "./RawBlockNode";
@@ -189,6 +195,7 @@ const BlockMoveShortcuts = Extension.create({
 export interface CreateNotionExtensionsOptions {
   getNotePath: () => string;
   getVaultPath?: () => string | null;
+  getExternalId?: () => string | null;
   getNotesCatalog: () => NoteSummary[];
   onOpenWikilink: (target: string) => void;
   onWikilinkSuggestionChange?: (state: WikilinkSuggestionState | null) => void;
@@ -226,10 +233,12 @@ export function createNotionExtensions(
     ImageEnhanced.configure({
       getNotePath: opts.getNotePath,
       getVaultPath: opts.getVaultPath ?? (() => null),
+      getExternalId: opts.getExternalId ?? (() => null),
     }),
     VideoNode.configure({
       getNotePath: opts.getNotePath,
       getVaultPath: opts.getVaultPath ?? (() => null),
+      getExternalId: opts.getExternalId ?? (() => null),
     }),
     BlockMoveShortcuts,
     TrailingBlockInteraction,
@@ -243,7 +252,11 @@ export function createNotionExtensions(
     }),
     TextStyle,
     Color,
-    Highlight.configure({ multicolor: true }),
+    Highlight.extend({
+      addInputRules() {
+        return [];
+      },
+    }).configure({ multicolor: true }),
     Typography,
     CalloutNode,
     ToggleNode,
@@ -273,6 +286,10 @@ export function createNotionExtensions(
       onAiDiffInvalidated: opts.onAiDiffInvalidated,
     }),
     AiAnchorHighlight,
+    MarkdownLiveRules.configure({
+      getNotePath: opts.getNotePath,
+      getExternalId: opts.getExternalId ?? (() => null),
+    }),
   ];
 
   if (opts.slashExtension) {
@@ -293,6 +310,7 @@ export {
   CalloutNode,
   clearAiDiffDecorations,
   clearEditorBlockAnchor,
+  clearExternalMediaCache,
   CodeBlockEnhanced,
   ColumnNode,
   ColumnsNode,
@@ -303,11 +321,15 @@ export {
   HEADING_FOLD_PLUGIN_KEY,
   ImageEnhanced,
   insertOrFocusParagraphAfter,
+  isInsideLiteralCodeContext,
+  MarkdownLiveRules,
   MathBlockNode,
   MathInlineNode,
   MermaidNode,
+  normalizeTypographyDashesForTable,
   RawBlockNode,
   setAiDiffDecorations,
+  shouldConvertPastedMarkdown,
   ToggleNode,
   TrailingBlockInteraction,
   VideoNode,

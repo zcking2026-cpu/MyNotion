@@ -3,6 +3,7 @@ import { NodeViewWrapper, ReactNodeViewRenderer, type ReactNodeViewProps } from 
 import { VideoOff } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { resolveVaultAssetSrc } from "../../../lib/tauri";
+import { useExternalMediaSrc } from "./ImageEnhanced";
 import { insertOrFocusParagraphAfter } from "./TrailingBlockInteraction";
 
 declare module "@tiptap/core" {
@@ -21,6 +22,7 @@ export interface VideoNodeOptions {
   HTMLAttributes: Record<string, any>;
   getNotePath: () => string;
   getVaultPath: () => string | null;
+  getExternalId?: () => string | null;
 }
 
 export interface VideoNodeStorage {
@@ -59,14 +61,26 @@ function VideoNodeView({
 
   const [loadFailed, setLoadFailed] = useState(false);
   const [liveWidth, setLiveWidth] = useState<number | null>(null);
-  const [, setRefreshTick] = useState(0);
+  const [refreshTick, setRefreshTick] = useState(0);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   const options = extension.options as VideoNodeOptions;
   const notePath = options.getNotePath?.() ?? "untitled.md";
   const vaultPath = options.getVaultPath?.() ?? null;
-  const resolvedSrc = resolveSafeVideoSrc(vaultPath, notePath, src);
+  const externalId = options.getExternalId?.() ?? null;
+  const {
+    isRelativeExternal,
+    externalUrl,
+    isExternalResolving,
+    externalResolveFailed,
+  } = useExternalMediaSrc(externalId, src, refreshTick);
+
+  const resolvedSrc = isRelativeExternal
+    ? externalUrl ?? ""
+    : externalId
+      ? resolveSafeVideoSrc(null, "untitled.md", src)
+      : resolveSafeVideoSrc(vaultPath, notePath, src);
 
   useEffect(() => {
     setLoadFailed(false);
@@ -151,13 +165,17 @@ function VideoNodeView({
         }
         className="group relative max-w-full overflow-hidden rounded-xl border border-[var(--mn-border)] bg-[var(--mn-elevated)]"
       >
-        {loadFailed || !resolvedSrc ? (
+        {isExternalResolving ? (
+          <div className="flex items-center justify-center gap-2 px-4 py-6 text-xs text-[var(--mn-muted)]">
+            <span>Loading {src}...</span>
+          </div>
+        ) : loadFailed || externalResolveFailed || !resolvedSrc ? (
           <div className="flex items-center justify-center gap-2 px-4 py-6 text-xs text-[var(--mn-muted)]">
             <VideoOff className="h-4 w-4 shrink-0" />
             <span>
               {!src
                 ? "Video source missing"
-                : !resolvedSrc
+                : !resolvedSrc && !externalResolveFailed
                   ? "Blocked unsafe video source"
                   : src}
             </span>
@@ -241,6 +259,7 @@ export const VideoNode = Node.create<VideoNodeOptions, VideoNodeStorage>({
       HTMLAttributes: {},
       getNotePath: () => "untitled.md",
       getVaultPath: () => null,
+      getExternalId: () => null,
     };
   },
 
