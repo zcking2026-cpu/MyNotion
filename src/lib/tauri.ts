@@ -954,6 +954,7 @@ export async function saveVaultAsset(
 export async function importVaultAssetFromPath(
   noteRelPath: string,
   sourceAbsPath: string,
+  expectedVaultHash?: string | null,
 ): Promise<SavedAsset> {
   if (!isTauriRuntime()) {
     const ext =
@@ -972,10 +973,19 @@ export async function importVaultAssetFromPath(
       markdown_rel_path: `${prefix}${assetRel}`,
     };
   }
-  return invoke<SavedAsset>("import_vault_asset_from_path", {
-    noteRelPath,
-    sourceAbsPath,
-  });
+  return invoke<SavedAsset>(
+    "import_vault_asset_from_path",
+    expectedVaultHash !== undefined
+      ? {
+          noteRelPath,
+          sourceAbsPath,
+          expectedVaultHash: expectedVaultHash ?? null,
+        }
+      : {
+          noteRelPath,
+          sourceAbsPath,
+        },
+  );
 }
 
 /**

@@ -23,7 +23,10 @@ import { EmbeddedDatabaseView } from "../../database/DatabaseView";
 import { PageHeader } from "../../workspace/PageHeader";
 import { PropertiesBar } from "../../workspace/PropertiesBar";
 import { TabBar } from "../../workspace/TabBar";
-import { MarkdownSourceEditor } from "../MarkdownSourceEditor";
+import {
+  MarkdownSourceEditor,
+  preserveLineEndings,
+} from "../MarkdownSourceEditor";
 import { NotionEditor } from "../NotionEditor";
 import { BookmarkNode } from "../extensions/BookmarkNode";
 import type { TocHeading } from "../types";
@@ -1120,6 +1123,392 @@ describe("Task 5: Visual/Split/Source editor modes, MarkdownSourceEditor & passi
     textarea.setSelectionRange(0, textarea.value.length);
     fireEvent.keyDown(textarea, { key: "b", ctrlKey: true });
     expect(emitted.at(-1)).toBe("**first\r\nsecond\nthird!**");
+  });
+
+  it("test_markdown_source_editor_preserves_adjacent_mixed_line_endings_across_delete_backspace_beforeinput_cut_and_insert", () => {
+    const runDomEdit = (
+      initialRaw: string,
+      setup: (textarea: HTMLTextAreaElement) => void,
+      nextNormalized: string,
+      postSelectionStart?: number,
+    ): string => {
+      const emitted: string[] = [];
+
+      function SingleEditHarness() {
+        const [value, setValue] = useState(initialRaw);
+        return (
+          <MarkdownSourceEditor
+            value={value}
+            onChange={(next) => {
+              emitted.push(next);
+              setValue(next);
+            }}
+          />
+        );
+      }
+
+      const { unmount } = render(<SingleEditHarness />);
+      const textarea = screen.getByRole("textbox", {
+        name: /Markdown source editor/i,
+      }) as HTMLTextAreaElement;
+
+      setup(textarea);
+      if (typeof postSelectionStart === "number") {
+        fireEvent.change(textarea, {
+          target: {
+            value: nextNormalized,
+            selectionStart: postSelectionStart,
+            selectionEnd: postSelectionStart,
+          },
+        });
+      } else {
+        fireEvent.change(textarea, {
+          target: { value: nextNormalized },
+        });
+      }
+
+      unmount();
+      expect(emitted).toHaveLength(1);
+      return emitted[0];
+    };
+
+    // 1. All 4 adjacent mixed-separator deletion cases on "a\r\n\nb" via keyDown
+    // Caret at 1 + Delete removes \r\n, leaving untouched \n intact
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(1, 1);
+          fireEvent.keyDown(ta, { key: "Delete" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\nb");
+
+    // Caret at 2 + Backspace removes \r\n, leaving untouched \n intact
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(2, 2);
+          fireEvent.keyDown(ta, { key: "Backspace" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\nb");
+
+    // Caret at 2 + Delete removes \n, leaving untouched \r\n intact
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(2, 2);
+          fireEvent.keyDown(ta, { key: "Delete" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\r\nb");
+
+    // Caret at 3 + Backspace removes \n, leaving untouched \r\n intact
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(3, 3);
+          fireEvent.keyDown(ta, { key: "Backspace" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\r\nb");
+
+    // 2. All 4 cases via native beforeinput InputEvent without keyDown
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(1, 1);
+          ta.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "deleteContentForward",
+              bubbles: true,
+            }),
+          );
+        },
+        "a\nb",
+      ),
+    ).toBe("a\nb");
+
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(2, 2);
+          ta.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "deleteContentBackward",
+              bubbles: true,
+            }),
+          );
+        },
+        "a\nb",
+      ),
+    ).toBe("a\nb");
+
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(2, 2);
+          ta.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "deleteContentForward",
+              bubbles: true,
+            }),
+          );
+        },
+        "a\nb",
+      ),
+    ).toBe("a\r\nb");
+
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(3, 3);
+          ta.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "deleteContentBackward",
+              bubbles: true,
+            }),
+          );
+        },
+        "a\nb",
+      ),
+    ).toBe("a\r\nb");
+
+    // 3. Reversed order "a\n\r\nb": deleting first \n leaves \r\n; deleting second \r\n leaves \n
+    expect(
+      runDomEdit(
+        "a\n\r\nb",
+        (ta) => {
+          ta.setSelectionRange(1, 1);
+          fireEvent.keyDown(ta, { key: "Delete" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\r\nb");
+
+    expect(
+      runDomEdit(
+        "a\n\r\nb",
+        (ta) => {
+          ta.setSelectionRange(2, 2);
+          fireEvent.keyDown(ta, { key: "Backspace" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\r\nb");
+
+    expect(
+      runDomEdit(
+        "a\n\r\nb",
+        (ta) => {
+          ta.setSelectionRange(2, 2);
+          fireEvent.keyDown(ta, { key: "Delete" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\nb");
+
+    expect(
+      runDomEdit(
+        "a\n\r\nb",
+        (ta) => {
+          ta.setSelectionRange(3, 3);
+          fireEvent.keyDown(ta, { key: "Backspace" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\nb");
+
+    // 4. Selection deletion & cut across both separator orderings
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(1, 2);
+          fireEvent.cut(ta);
+        },
+        "a\nb",
+      ),
+    ).toBe("a\nb");
+
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(2, 3);
+          fireEvent.select(ta);
+        },
+        "a\nb",
+      ),
+    ).toBe("a\r\nb");
+
+    expect(
+      runDomEdit(
+        "a\n\r\nb",
+        (ta) => {
+          ta.setSelectionRange(1, 2);
+          fireEvent.keyDown(ta, { key: "Backspace" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\r\nb");
+
+    expect(
+      runDomEdit(
+        "a\n\r\nb",
+        (ta) => {
+          ta.setSelectionRange(2, 3);
+          fireEvent.keyDown(ta, { key: "Delete" });
+        },
+        "a\nb",
+      ),
+    ).toBe("a\nb");
+
+    // 5. Ambiguous Enter insertion preserves untouched neighboring separators
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(1, 1);
+          fireEvent.keyDown(ta, { key: "Enter" });
+        },
+        "a\n\n\nb",
+      ),
+    ).toBe("a\r\n\r\n\nb");
+
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(3, 3);
+          fireEvent.keyDown(ta, { key: "Enter" });
+        },
+        "a\n\n\nb",
+      ),
+    ).toBe("a\r\n\n\nb");
+
+    // 6. Moving selection clears stale inputType, and Ctrl+Z / historyUndo uses postSelectionStart
+    // Stale Delete at 1 would emit "a\nb", but moving selection to 2 clears inputType so postSelectionStart=2 emits "a\r\nb"
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(1, 1);
+          fireEvent.keyDown(ta, { key: "Delete" });
+          ta.setSelectionRange(2, 2);
+          fireEvent.mouseUp(ta);
+        },
+        "a\nb",
+        2,
+      ),
+    ).toBe("a\r\nb");
+
+    // Ctrl+Z (historyUndo) ignores stale preStart in both directions and follows postSelectionStart
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(3, 3);
+          fireEvent.keyDown(ta, { key: "z", ctrlKey: true });
+        },
+        "a\nb",
+        1,
+      ),
+    ).toBe("a\nb");
+
+    expect(
+      runDomEdit(
+        "a\r\n\nb",
+        (ta) => {
+          ta.setSelectionRange(1, 1);
+          fireEvent.keyDown(ta, { key: "z", ctrlKey: true });
+        },
+        "a\nb",
+        2,
+      ),
+    ).toBe("a\r\nb");
+
+    // 7. Consecutive edits on a single mounted editor clear consumed inputType between changes
+    const multiEmitted: string[] = [];
+    function MultiEditHarness() {
+      const [value, setValue] = useState("a\r\n\n\nb");
+      return (
+        <MarkdownSourceEditor
+          value={value}
+          onChange={(next) => {
+            multiEmitted.push(next);
+            setValue(next);
+          }}
+        />
+      );
+    }
+    const { unmount: unmountMulti } = render(<MultiEditHarness />);
+    const multiTa = screen.getByRole("textbox", {
+      name: /Markdown source editor/i,
+    }) as HTMLTextAreaElement;
+
+    // Delete middle LF at index 2 -> "a\r\n\nb"
+    multiTa.setSelectionRange(2, 2);
+    fireEvent.keyDown(multiTa, { key: "Delete" });
+    fireEvent.change(multiTa, {
+      target: { value: "a\n\nb", selectionStart: 2, selectionEnd: 2 },
+    });
+    expect(multiEmitted.at(-1)).toBe("a\r\n\nb");
+
+    // Backspace from index 2 removes the CRLF -> "a\nb"
+    multiTa.setSelectionRange(2, 2);
+    fireEvent.keyDown(multiTa, { key: "Backspace" });
+    fireEvent.change(multiTa, {
+      target: { value: "a\nb", selectionStart: 1, selectionEnd: 1 },
+    });
+    expect(multiEmitted.at(-1)).toBe("a\nb");
+    unmountMulti();
+
+    // 8. Direct helper verification for word/line delete variants and postSelectionStart fallback
+    expect(
+      preserveLineEndings("a\nb", "a\r\n\n\nb", {
+        preStart: 1,
+        preEnd: 1,
+        inputType: "deleteWordForward",
+      }),
+    ).toBe("a\nb");
+    expect(
+      preserveLineEndings("a\nb", "a\r\n\n\nb", {
+        preStart: 4,
+        preEnd: 4,
+        inputType: "deleteWordBackward",
+      }),
+    ).toBe("a\r\nb");
+    expect(
+      preserveLineEndings("a\nb", "a\r\n\nb", {
+        postSelectionStart: 1,
+      }),
+    ).toBe("a\nb");
+    expect(
+      preserveLineEndings("a\nb", "a\r\n\nb", {
+        postSelectionStart: 2,
+      }),
+    ).toBe("a\r\nb");
+    expect(
+      preserveLineEndings("a\nb", "a\r\n\nb", {
+        preStart: 3,
+        preEnd: 3,
+        inputType: "historyUndo",
+        postSelectionStart: 1,
+      }),
+    ).toBe("a\nb");
   });
 
   it("test_split_preview_renders_recursive_and_shared_yaml_frontmatter_without_crashing_or_mutating_buffer", () => {

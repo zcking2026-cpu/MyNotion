@@ -4189,7 +4189,7 @@ describe("vaultStore auto-save and conflict protection", () => {
       vault_hash: "vh-b",
       app_data_dir: "D:/appdata/vh-b",
     });
-    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValueOnce({
+    vi.spyOn(tauriApi, "listVaultPromotionCandidates").mockResolvedValue({
       vault_hash: "vh-b",
       candidates: [],
     });
@@ -5110,7 +5110,19 @@ describe("vaultStore auto-save and conflict protection", () => {
     ).toHaveLength(0);
     expect(closeExtSpy).not.toHaveBeenCalledWith("fb-ext-owner");
 
-    // 2. Non-VaultMismatch failure closes fallbackExternalId and rolls back requestId (no poisoning)
+    // 2. Non-OS openNoteTab failure revokes fallbackExternalId, while OS replayable openMarkdownTargets preserves fallbackExternalId & rolls back requestId
+    closeExtSpy.mockClear();
+    readNoteSpy.mockRejectedValueOnce(new Error("Permission denied reading direct"));
+    await act(async () => {
+      await expect(
+        useVaultStore.getState().openNoteTab("BrokenDirect.md", {
+          expectedVaultHash: "vh-f2",
+          fallbackExternalId: "fb-direct-broken",
+        }),
+      ).rejects.toThrow("Permission denied");
+    });
+    expect(closeExtSpy).toHaveBeenCalledWith("fb-direct-broken");
+
     closeExtSpy.mockClear();
     readNoteSpy.mockRejectedValueOnce(new Error("Permission denied reading file"));
     await act(async () => {
@@ -5128,9 +5140,9 @@ describe("vaultStore auto-save and conflict protection", () => {
         ),
       ).rejects.toThrow("Permission denied");
     });
-    expect(closeExtSpy).toHaveBeenCalledWith("fb-broken");
+    expect(closeExtSpy).not.toHaveBeenCalledWith("fb-broken");
 
-    // Retrying same requestId=909 succeeds (was rolled back cleanly)
+    // Retrying same requestId=909 succeeds using the same preserved fallback and revokes it upon Vault commit
     readNoteSpy.mockResolvedValueOnce({
       rel_path: "Broken.md",
       content: "# Recovered\n",
@@ -5144,13 +5156,14 @@ describe("vaultStore auto-save and conflict protection", () => {
             kind: "vault_note",
             vault_hash: "vh-f2",
             rel_path: "Broken.md",
-            fallback_external_id: "fb-broken-2",
+            fallback_external_id: "fb-broken",
           },
         ],
         { requestId: 909 },
       );
       expect(opened).toHaveLength(1);
     });
+    expect(closeExtSpy).toHaveBeenCalledWith("fb-broken");
 
     // 3. Partial multi-file drop opens valid sibling target even when one target fails
     readNoteSpy.mockRejectedValueOnce(new Error("Missing file"));
@@ -6104,5 +6117,324 @@ describe("vaultStore auto-save and conflict protection", () => {
     expect(
       useVaultStore.getState().openTabs.find((t) => t.id === vaultTab.id)?.content,
     ).toBe("# Restored Editing\n");
+  });
+
+  it("Round 2 Batch 1 F-007: replays of a settled standalone-only envelope (vaultPath === null) return [] and never steal focus", async () => {
+    expect(useVaultStore.getState().vaultPath).toBeNull();
+
+    const firstTarget: tauriApi.MarkdownOpenTarget[] = [
+      {
+        kind: "external_file",
+        external_id: "ext-solo-1",
+        abs_path: "C:/Desktop/Solo1.md",
+        file_name: "Solo1.md",
+        content: "# Solo 1\n",
+        hash: "h-solo-1",
+        mtime_ms: 1000,
+      },
+    ];
+
+    let tab1Id = "";
+    let tab2Id = "";
+    await act(async () => {
+      const opened1 = await useVaultStore
+        .getState()
+        .openMarkdownTargets(firstTarget, { requestId: 601 });
+      expect(opened1).toHaveLength(1);
+      tab1Id = opened1[0].id;
+
+      const opened2 = await useVaultStore.getState().openMarkdownTargets(
+        [
+          {
+            kind: "external_file",
+            external_id: "ext-solo-2",
+            abs_path: "C:/Desktop/Solo2.md",
+            file_name: "Solo2.md",
+            content: "# Solo 2\n",
+            hash: "h-solo-2",
+            mtime_ms: 1100,
+          },
+        ],
+        { requestId: 602 },
+      );
+      expect(opened2).toHaveLength(1);
+      tab2Id = opened2[0].id;
+    });
+
+    expect(useVaultStore.getState().activeTabId).toBe(tab2Id);
+    expect(tab2Id).not.toBe(tab1Id);
+
+    // Replaying requestId=601 after it settled MUST return [] and leave focus on tab2
+    await act(async () => {
+      const replayed = await useVaultStore
+        .getState()
+        .openMarkdownTargets(firstTarget, { requestId: 601 });
+      expect(replayed).toEqual([]);
+    });
+    expect(useVaultStore.getState().activeTabId).toBe(tab2Id);
+    expect(useVaultStore.getState().openTabs).toHaveLength(2);
+  });
+
+  it("Round 2 Batch 3 F-001: resolves late external_file ownership before publishing, focuses existing Vault tab without duplicate external tab, and blocks publication when discovery fails", async () => {
+    const clearCacheSpy = vi.spyOn(editorExtensions, "clearExternalMediaCache");
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "openVault").mockResolvedValue({
+      root_path: "D:/vault-late",
+      vault_hash: "vh-late",
+      app_data_dir: "D:/appdata/vh-late",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const listPromoSpy = vi
+      .spyOn(tauriApi, "listVaultPromotionCandidates")
+      .mockResolvedValue({
+        vault_hash: "vh-late",
+        candidates: [],
+      });
+    vi.spyOn(tauriApi, "readNoteFile").mockImplementation(async (relPath) => ({
+      rel_path: relPath,
+      content: `# ${relPath}\n`,
+      hash: `h-${relPath}`,
+      mtime_ms: 1000,
+    }));
+
+    useEditorStore.setState({ tabsEnabled: true });
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-late");
+      await useVaultStore.getState().openNoteTab("AlreadyOpen.md");
+      await useVaultStore.getState().openNoteTab("OtherNote.md");
+    });
+
+    const alreadyOpenTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "AlreadyOpen.md")!;
+    const otherTab = useVaultStore
+      .getState()
+      .openTabs.find((t) => t.relPath === "OtherNote.md")!;
+    expect(useVaultStore.getState().activeTabId).toBe(otherTab.id);
+
+    // Track every state transition to guarantee zero transient duplicate external tab is ever inserted
+    let everSawExternalTab = false;
+    const unsub = useVaultStore.subscribe((state) => {
+      if (state.openTabs.some((t) => t.sourceKind === "external")) {
+        everSawExternalTab = true;
+      }
+    });
+
+    try {
+      // 1. Late external_file matching an already-open Vault tab focuses it, records redirect, and revokes grant
+      listPromoSpy.mockResolvedValueOnce({
+        vault_hash: "vh-late",
+        candidates: [
+          { external_id: "ext-late-dup", rel_path: "alreadyopen.md" },
+        ],
+      });
+
+      await act(async () => {
+        const opened = await useVaultStore.getState().openMarkdownTargets([
+          {
+            kind: "external_file",
+            external_id: "ext-late-dup",
+            abs_path: "D:/vault-late/AlreadyOpen.md",
+            file_name: "AlreadyOpen.md",
+            content: "# AlreadyOpen.md\n",
+            hash: "h-AlreadyOpen.md",
+            mtime_ms: 1000,
+          },
+        ]);
+        expect(opened).toHaveLength(1);
+        expect(opened[0].id).toBe(alreadyOpenTab.id);
+        expect(opened[0].sourceKind).toBe("vault");
+      });
+
+      expect(everSawExternalTab).toBe(false);
+      expect(useVaultStore.getState().activeTabId).toBe(alreadyOpenTab.id);
+      expect(useVaultStore.getState().openTabs).toHaveLength(2);
+      expect(
+        useVaultStore.getState().promotedExternalRedirects["ext-late-dup"],
+      ).toEqual({
+        vaultGeneration: useVaultStore.getState().vaultGeneration,
+        relPath: "AlreadyOpen.md",
+      });
+      expect(clearCacheSpy).toHaveBeenCalledWith("ext-late-dup");
+      expect(closeExtSpy).toHaveBeenCalledWith("ext-late-dup");
+
+      // 2. Discovery error refuses to publish a second writable standalone tab
+      listPromoSpy.mockRejectedValueOnce(new Error("promotion IPC failed"));
+      await act(async () => {
+        await expect(
+          useVaultStore.getState().openMarkdownTargets([
+            {
+              kind: "external_file",
+              external_id: "ext-disc-err",
+              abs_path: "D:/vault-late/AlreadyOpen.md",
+              file_name: "AlreadyOpen.md",
+              content: "# Duplicate\n",
+              hash: "h-dup",
+              mtime_ms: 1000,
+            },
+          ]),
+        ).rejects.toThrow("unable to verify Vault ownership");
+      });
+      expect(everSawExternalTab).toBe(false);
+      expect(useVaultStore.getState().openTabs).toHaveLength(2);
+
+      // 3. Mismatched vault_hash while active Vault hasn't changed refuses to publish standalone tab
+      listPromoSpy.mockResolvedValueOnce({
+        vault_hash: "vh-wrong-vault",
+        candidates: [],
+      });
+      await act(async () => {
+        await expect(
+          useVaultStore.getState().openMarkdownTargets([
+            {
+              kind: "external_file",
+              external_id: "ext-disc-mismatch",
+              abs_path: "D:/vault-late/AlreadyOpen.md",
+              file_name: "AlreadyOpen.md",
+              content: "# Duplicate\n",
+              hash: "h-dup-2",
+              mtime_ms: 1000,
+            },
+          ]),
+        ).rejects.toThrow("unable to verify Vault ownership");
+      });
+      expect(everSawExternalTab).toBe(false);
+      expect(useVaultStore.getState().openTabs).toHaveLength(2);
+
+      // 4. openExternalById also refuses to publish standalone tab when candidate discovery fails
+      vi.spyOn(tauriApi, "readExternalMarkdown").mockResolvedValueOnce({
+        external_id: "ext-byid-fail",
+        abs_path: "D:/vault-late/AlreadyOpen.md",
+        file_name: "AlreadyOpen.md",
+        content: "# ById Duplicate\n",
+        hash: "h-byid",
+        mtime_ms: 1000,
+      });
+      listPromoSpy.mockRejectedValueOnce(new Error("promotion IPC failed"));
+      await act(async () => {
+        const res = await useVaultStore
+          .getState()
+          .openExternalById("ext-byid-fail");
+        expect(res).toBeNull();
+      });
+      expect(everSawExternalTab).toBe(false);
+      expect(useVaultStore.getState().openTabs).toHaveLength(2);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("Round 2 Batch 3 F-004: tracks per-target completion for multi-file OS requestId=77, preserves fallback on error, and skips completed target on replay after Vault switch", async () => {
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    vi.spyOn(tauriApi, "openVault").mockResolvedValueOnce({
+      root_path: "D:/vault-1",
+      vault_hash: "vh-multi-1",
+      app_data_dir: "D:/appdata/vh-multi-1",
+    });
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    const listPromoSpy = vi
+      .spyOn(tauriApi, "listVaultPromotionCandidates")
+      .mockResolvedValue({
+        vault_hash: "vh-multi-1",
+        candidates: [],
+      });
+
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-1");
+    });
+
+    const readNoteSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "One.md",
+        content: "# One\n",
+        hash: "h-one",
+        mtime_ms: 1000,
+      })
+      .mockRejectedValueOnce(new Error("Transient EBUSY on Two.md"));
+
+    const targets: tauriApi.MarkdownOpenTarget[] = [
+      {
+        kind: "vault_note",
+        vault_hash: "vh-multi-1",
+        rel_path: "One.md",
+        fallback_external_id: "fb-one-77",
+      },
+      {
+        kind: "vault_note",
+        vault_hash: "vh-multi-1",
+        rel_path: "Two.md",
+        fallback_external_id: "fb-two-77",
+      },
+    ];
+
+    // Attempt 1: Target #1 opens (revoking fb-one-77), Target #2 fails transiently (preserving fb-two-77), and envelope rejects
+    await act(async () => {
+      await expect(
+        useVaultStore
+          .getState()
+          .openMarkdownTargets(targets, { requestId: 77 }),
+      ).rejects.toThrow("Transient EBUSY on Two.md");
+    });
+    expect(
+      useVaultStore.getState().openTabs.some((t) => t.relPath === "One.md"),
+    ).toBe(true);
+    expect(closeExtSpy).toHaveBeenCalledWith("fb-one-77");
+    expect(closeExtSpy).not.toHaveBeenCalledWith("fb-two-77");
+
+    // Switch Vaults to Vault 2
+    vi.spyOn(tauriApi, "openVault").mockResolvedValueOnce({
+      root_path: "D:/vault-2",
+      vault_hash: "vh-multi-2",
+      app_data_dir: "D:/appdata/vh-multi-2",
+    });
+    listPromoSpy.mockResolvedValue({
+      vault_hash: "vh-multi-2",
+      candidates: [],
+    });
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-2");
+    });
+
+    readNoteSpy.mockClear();
+    const readExtSpy = vi
+      .spyOn(tauriApi, "readExternalMarkdown")
+      .mockResolvedValueOnce({
+        external_id: "fb-two-77",
+        abs_path: "D:/vault-1/Two.md",
+        file_name: "Two.md",
+        content: "# Two Preserved Fallback\n",
+        hash: "h-two-fb",
+        mtime_ms: 1500,
+      });
+
+    // Replay requestId=77 -> skips completed Target #1 and opens Target #2 via its preserved fallback!
+    await act(async () => {
+      const replayed = await useVaultStore
+        .getState()
+        .openMarkdownTargets(targets, { requestId: 77 });
+      expect(replayed).toHaveLength(1);
+      expect(replayed[0].sourceKind).toBe("external");
+      expect(replayed[0].externalId).toBe("fb-two-77");
+    });
+    expect(readNoteSpy).not.toHaveBeenCalled();
+    expect(readExtSpy).toHaveBeenCalledTimes(1);
+    expect(readExtSpy).toHaveBeenCalledWith("fb-two-77");
+
+    // A subsequent replay of requestId=77 now returns [] cleanly
+    await act(async () => {
+      const thirdReplay = await useVaultStore
+        .getState()
+        .openMarkdownTargets(targets, { requestId: 77 });
+      expect(thirdReplay).toEqual([]);
+    });
   });
 });

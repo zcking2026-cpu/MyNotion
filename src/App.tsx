@@ -70,13 +70,16 @@ export default function App() {
         if (!active) {
           return false;
         }
-        for (const rawNotice of env.notices ?? []) {
-          const msg = rawNotice.trim();
-          if (msg.length > 0) {
-            useEditorStore
-              .getState()
-              .showToast(msg, classifyOpenNoticeKind(msg));
-          }
+        const notices = (env.notices ?? [])
+          .map((rawNotice) => rawNotice.trim())
+          .filter((msg) => msg.length > 0);
+        if (notices.length > 0) {
+          const hasError = notices.some(
+            (msg) => classifyOpenNoticeKind(msg) === "error",
+          );
+          useEditorStore
+            .getState()
+            .showToast(notices.join(" "), hasError ? "error" : "info");
         }
         return true;
       } catch (err) {
@@ -201,6 +204,15 @@ export default function App() {
       }
       void (async () => {
         const vs = useVaultStore.getState();
+        if (vs.vaultTransitioning) {
+          useEditorStore
+            .getState()
+            .showToast(
+              "Wait for Vault switch to finish before dropping media.",
+              "info",
+            );
+          return;
+        }
         const isDbView =
           Boolean(vs.activeFolderView) &&
           vs.activeFolderView?.mode !== "documents";
@@ -213,6 +225,7 @@ export default function App() {
 
         if (
           !vs.vaultPath ||
+          !vs.vaultHash ||
           vs.aiHubOpen ||
           isDbView ||
           !activeTab ||
@@ -228,40 +241,93 @@ export default function App() {
           return;
         }
 
+        const capturedTabId = activeTab.id;
+        const capturedVaultGen = vs.vaultGeneration;
+        const capturedVaultHash = vs.vaultHash;
+        const capturedNoteRelPath = activeTab.relPath;
+
         for (const absPath of paths) {
+          const beforeImport = useVaultStore.getState();
+          const beforeTargetTabId =
+            pane === "split" ? beforeImport.splitTabId : beforeImport.activeTabId;
+          const beforeIsDbView =
+            Boolean(beforeImport.activeFolderView) &&
+            beforeImport.activeFolderView?.mode !== "documents";
+          if (
+            !active ||
+            beforeImport.vaultTransitioning ||
+            beforeImport.vaultGeneration !== capturedVaultGen ||
+            beforeImport.vaultHash !== capturedVaultHash ||
+            beforeImport.aiHubOpen ||
+            beforeIsDbView ||
+            beforeTargetTabId !== capturedTabId
+          ) {
+            return;
+          }
           try {
             const saved = await importVaultAssetFromPath(
-              activeTab.relPath,
+              capturedNoteRelPath,
               absPath,
+              capturedVaultHash,
             );
-            const editor = getTabEditor(activeTab.id, pane);
-            if (editor && !editor.isDestroyed && editor.isEditable) {
-              editor
-                .chain()
-                .focus()
-                .setImage({ src: saved.markdown_rel_path })
-                .run();
-            } else {
-              const latest = useVaultStore
-                .getState()
-                .openTabs.find((t) => t.id === activeTab.id);
-              if (latest) {
-                const suffix = latest.content.endsWith("\n") ? "" : "\n";
-                useVaultStore
-                  .getState()
-                  .markTabDirty(
-                    latest.id,
-                    `${latest.content}${suffix}![](${saved.markdown_rel_path})\n`,
-                  );
+            const latest = useVaultStore.getState();
+            const latestTargetTabId =
+              pane === "split" ? latest.splitTabId : latest.activeTabId;
+            const latestIsDbView =
+              Boolean(latest.activeFolderView) &&
+              latest.activeFolderView?.mode !== "documents";
+            if (
+              !active ||
+              latest.vaultTransitioning ||
+              latest.vaultGeneration !== capturedVaultGen ||
+              latest.vaultHash !== capturedVaultHash ||
+              latest.aiHubOpen ||
+              latestIsDbView ||
+              latestTargetTabId !== capturedTabId
+            ) {
+              return;
+            }
+            const latestTab = latest.openTabs.find(
+              (t) =>
+                t.id === capturedTabId &&
+                !t.isVirtual &&
+                t.sourceKind !== "external",
+            );
+            if (!latestTab) {
+              return;
+            }
+            const editor = getTabEditor(capturedTabId, pane);
+            if (editor) {
+              if (!editor.isDestroyed && editor.isEditable) {
+                editor
+                  .chain()
+                  .focus()
+                  .setImage({ src: saved.markdown_rel_path })
+                  .run();
               }
+            } else {
+              const suffix = latestTab.content.endsWith("\n") ? "" : "\n";
+              useVaultStore
+                .getState()
+                .markTabDirty(
+                  latestTab.id,
+                  `${latestTab.content}${suffix}![](${saved.markdown_rel_path})\n`,
+                );
             }
           } catch (err) {
-            useEditorStore
-              .getState()
-              .showToast(
-                err instanceof Error ? err.message : String(err),
-                "error",
-              );
+            const latest = useVaultStore.getState();
+            if (
+              active &&
+              latest.vaultGeneration === capturedVaultGen &&
+              latest.vaultHash === capturedVaultHash
+            ) {
+              useEditorStore
+                .getState()
+                .showToast(
+                  err instanceof Error ? err.message : String(err),
+                  "error",
+                );
+            }
           }
         }
       })();

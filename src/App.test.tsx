@@ -7,7 +7,11 @@ import { OutlineBacklinksDrawer } from "./components/workspace/OutlineBacklinksD
 import { WorkspaceLayout } from "./components/workspace/WorkspaceLayout";
 import * as tauriApi from "./lib/tauri";
 import { useAiStore } from "./stores/aiStore";
-import { useEditorStore } from "./stores/editorStore";
+import {
+  getTabEditor,
+  registerTabEditor,
+  useEditorStore,
+} from "./stores/editorStore";
 import { useMcpStore } from "./stores/mcpStore";
 import { useVaultStore } from "./stores/vaultStore";
 
@@ -651,6 +655,37 @@ describe("App shell", () => {
       "ack:802",
     ]);
 
+    // 2b. Envelope with BOTH a Markdown rejection error AND a trailing skip notice combines them into ONE error toast before ackOpenRequests
+    eventsOrder.length = 0;
+    ackSpy.mockClear();
+    showToastSpy.mockClear();
+    await act(async () => {
+      openHandler?.({
+        request_id: 804,
+        targets: [],
+        notices: [
+          "Cannot open corrupt.md: file exceeds 10 MB limit.",
+          "Skipped 1 non-Markdown file.",
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(ackSpy).toHaveBeenCalledWith(77, [804]);
+    });
+    expect(showToastSpy).toHaveBeenCalledTimes(1);
+    expect(useEditorStore.getState().statusToast?.kind).toBe("error");
+    expect(useEditorStore.getState().statusToast?.message).toContain(
+      "Cannot open corrupt.md: file exceeds 10 MB limit.",
+    );
+    expect(useEditorStore.getState().statusToast?.message).toContain(
+      "Skipped 1 non-Markdown file.",
+    );
+    expect(eventsOrder).toEqual([
+      "toast:error:Cannot open corrupt.md: file exceeds 10 MB limit. Skipped 1 non-Markdown file.",
+      "ack:804",
+    ]);
+
     // 3. Concurrent duplicate delivery of an in-flight failing envelope MUST NOT call ackOpenRequests
     ackSpy.mockClear();
     act(() => {
@@ -697,5 +732,302 @@ describe("App shell", () => {
     expect(useEditorStore.getState().statusToast?.message).toContain(
       "Permission denied",
     );
+  });
+
+  it("replays multi-file OS envelope requestId=77 without acking on partial read failure, preserves fallback across Vault switch, skips completed target #1, and acks once complete", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getRecentVaults").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenExternalFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenMdDragState").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenDropMediaFiles").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "unregisterOpenListener").mockResolvedValue();
+    vi.spyOn(tauriApi, "listVaultTree").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "searchNotes").mockResolvedValue([]);
+
+    let openHandler: ((env: tauriApi.PendingOpenEnvelope) => void) | null = null;
+    vi.spyOn(tauriApi, "listenOpenMarkdownEvents").mockImplementation(async (cb) => {
+      openHandler = cb;
+      return () => {};
+    });
+    vi.spyOn(tauriApi, "registerOpenListener").mockResolvedValueOnce({
+      accepted: true,
+      listener_id: 91,
+      pending: [],
+    });
+
+    const ackSpy = vi.spyOn(tauriApi, "ackOpenRequests").mockResolvedValue();
+    const closeExtSpy = vi
+      .spyOn(tauriApi, "closeExternalMarkdown")
+      .mockResolvedValue();
+    const listPromoSpy = vi
+      .spyOn(tauriApi, "listVaultPromotionCandidates")
+      .mockResolvedValue({
+        vault_hash: "vh-app-1",
+        candidates: [],
+      });
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault-1",
+      vaultHash: "vh-app-1",
+      vaultGeneration: 1,
+    });
+
+    const readNoteSpy = vi
+      .spyOn(tauriApi, "readNoteFile")
+      .mockResolvedValueOnce({
+        rel_path: "First.md",
+        content: "# First\n",
+        hash: "h-first",
+        mtime_ms: 1000,
+      })
+      .mockRejectedValueOnce(new Error("EBUSY: transient read failure"));
+
+    const readExtSpy = vi
+      .spyOn(tauriApi, "readExternalMarkdown")
+      .mockResolvedValueOnce({
+        external_id: "fb-second-77",
+        abs_path: "D:/vault-1/Second.md",
+        file_name: "Second.md",
+        content: "# Second via Preserved Fallback\n",
+        hash: "h-second-fb",
+        mtime_ms: 1200,
+      });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(openHandler).not.toBeNull();
+    });
+
+    const multiEnv: tauriApi.PendingOpenEnvelope = {
+      request_id: 77,
+      targets: [
+        {
+          kind: "vault_note",
+          vault_hash: "vh-app-1",
+          rel_path: "First.md",
+          fallback_external_id: "fb-first-77",
+        },
+        {
+          kind: "vault_note",
+          vault_hash: "vh-app-1",
+          rel_path: "Second.md",
+          fallback_external_id: "fb-second-77",
+        },
+      ],
+    };
+
+    // Attempt 1: Target #1 succeeds, Target #2 fails transiently -> MUST NOT ack and MUST NOT revoke fb-second-77
+    await act(async () => {
+      openHandler?.(multiEnv);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(useEditorStore.getState().statusToast?.kind).toBe("error");
+    });
+    expect(ackSpy).not.toHaveBeenCalled();
+    expect(
+      useVaultStore.getState().openTabs.some((t) => t.relPath === "First.md"),
+    ).toBe(true);
+    expect(closeExtSpy).toHaveBeenCalledWith("fb-first-77");
+    expect(closeExtSpy).not.toHaveBeenCalledWith("fb-second-77");
+
+    // Switch Vaults to Vault 2 before replaying requestId=77
+    vi.spyOn(tauriApi, "openVault").mockResolvedValueOnce({
+      root_path: "D:/vault-2",
+      vault_hash: "vh-app-2",
+      app_data_dir: "D:/appdata/vh-app-2",
+    });
+    listPromoSpy.mockResolvedValue({
+      vault_hash: "vh-app-2",
+      candidates: [],
+    });
+    await act(async () => {
+      await useVaultStore.getState().openVault("D:/vault-2");
+    });
+
+    readNoteSpy.mockClear();
+
+    // Replay requestId=77 -> skips Target #1, opens Target #2 via preserved fallback, and acks [77]
+    await act(async () => {
+      openHandler?.(multiEnv);
+    });
+
+    await waitFor(() => {
+      expect(ackSpy).toHaveBeenCalledWith(91, [77]);
+    });
+    expect(readNoteSpy).not.toHaveBeenCalled();
+    expect(readExtSpy).toHaveBeenCalledTimes(1);
+    expect(readExtSpy).toHaveBeenCalledWith("fb-second-77");
+    expect(
+      useVaultStore
+        .getState()
+        .openTabs.some(
+          (t) =>
+            t.sourceKind === "external" && t.externalId === "fb-second-77",
+        ),
+    ).toBe(true);
+  });
+
+  it("defers native media drops during vaultTransitioning, passes expectedVaultHash, and discards stale insertions when vaultGeneration changes mid-flight", async () => {
+    vi.spyOn(tauriApi, "getGlobalSetting").mockResolvedValue(null);
+    vi.spyOn(tauriApi, "getRecentVaults").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listLlmProviders").mockResolvedValue([]);
+    vi.spyOn(tauriApi, "listenVaultFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenExternalFsEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenMdDragState").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "listenOpenMarkdownEvents").mockResolvedValue(() => {});
+    vi.spyOn(tauriApi, "registerOpenListener").mockResolvedValue({
+      accepted: true,
+      listener_id: 12,
+      pending: [],
+    });
+    vi.spyOn(tauriApi, "unregisterOpenListener").mockResolvedValue();
+    vi.spyOn(tauriApi, "registerWindowCloseFlush").mockResolvedValue(() => {});
+
+    let dropMediaHandler: ((paths: string[]) => void) | null = null;
+    vi.spyOn(tauriApi, "listenDropMediaFiles").mockImplementation(async (cb) => {
+      dropMediaHandler = cb;
+      return () => {};
+    });
+
+    const setImageSpy = vi.fn();
+    const runSpy = vi.fn();
+    const mockEditor = {
+      isDestroyed: false,
+      isEditable: true,
+      chain: () => ({
+        focus: () => ({
+          setImage: (args: { src: string }) => {
+            setImageSpy(args);
+            return { run: runSpy };
+          },
+        }),
+      }),
+    } as unknown as Parameters<typeof registerTabEditor>[1];
+
+    useVaultStore.setState({
+      vaultPath: "D:/vault-drop-1",
+      vaultHash: "vh-drop-1",
+      vaultGeneration: 5,
+      vaultTransitioning: true,
+      openTabs: [
+        {
+          id: "tab-drop-1",
+          sourceKind: "vault",
+          relPath: "Notes/DropTarget.md",
+          title: "DropTarget",
+          icon: null,
+          cover: null,
+          fullWidth: false,
+          content: "# Drop Target\n",
+          savedContent: "# Drop Target\n",
+          diskHash: "h-drop",
+          diskMtimeMs: 1000,
+          isDirty: false,
+          isSaving: false,
+          lastSavedAt: null,
+          saveError: null,
+          conflict: null,
+          deletedOnDisk: false,
+        },
+      ],
+      activeTabId: "tab-drop-1",
+    });
+
+    try {
+      const importAssetSpy = vi.spyOn(tauriApi, "importVaultAssetFromPath");
+
+      render(<App />);
+      await waitFor(() => {
+        expect(dropMediaHandler).not.toBeNull();
+        expect(getTabEditor("tab-drop-1", "primary")).not.toBeNull();
+      });
+      registerTabEditor("tab-drop-1", mockEditor, "primary");
+
+      // 1. While vaultTransitioning === true -> shows toast and does NOT call importVaultAssetFromPath
+      await act(async () => {
+        dropMediaHandler?.(["C:/Images/blocked.png"]);
+        await Promise.resolve();
+      });
+      expect(importAssetSpy).not.toHaveBeenCalled();
+      expect(useEditorStore.getState().statusToast?.kind).toBe("info");
+      expect(useEditorStore.getState().statusToast?.message).toContain(
+        "Vault switch",
+      );
+
+      // 2. Deferred importVaultAssetFromPath where vaultGeneration changes mid-flight -> passes expectedVaultHash as 3rd arg and does NOT insert stale image
+      let resolveImport!: (saved: tauriApi.SavedAsset) => void;
+      importAssetSpy.mockImplementationOnce(
+        () =>
+          new Promise<tauriApi.SavedAsset>((resolve) => {
+            resolveImport = resolve;
+          }),
+      );
+      act(() => {
+        useVaultStore.setState({ vaultTransitioning: false });
+      });
+
+      act(() => {
+        dropMediaHandler?.(["C:/Images/raced.png"]);
+      });
+
+      await waitFor(() => {
+        expect(importAssetSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(importAssetSpy).toHaveBeenCalledWith(
+        "Notes/DropTarget.md",
+        "C:/Images/raced.png",
+        "vh-drop-1",
+      );
+
+      // Simulate mid-flight Vault switch advancing vaultGeneration before import resolves
+      act(() => {
+        useVaultStore.setState({ vaultGeneration: 6 });
+      });
+
+      await act(async () => {
+        resolveImport({
+          asset_rel_path: "assets/raced.png",
+          markdown_rel_path: "../assets/raced.png",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(setImageSpy).not.toHaveBeenCalled();
+      expect(runSpy).not.toHaveBeenCalled();
+      expect(
+        useVaultStore
+          .getState()
+          .openTabs.find((t) => t.id === "tab-drop-1")?.content,
+      ).toBe("# Drop Target\n");
+
+      // 3. When Vault identity & active tab remain unchanged and editor is editable -> inserts image cleanly
+      importAssetSpy.mockResolvedValueOnce({
+        asset_rel_path: "assets/fresh.png",
+        markdown_rel_path: "../assets/fresh.png",
+      });
+      await act(async () => {
+        dropMediaHandler?.(["C:/Images/fresh.png"]);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(importAssetSpy).toHaveBeenLastCalledWith(
+        "Notes/DropTarget.md",
+        "C:/Images/fresh.png",
+        "vh-drop-1",
+      );
+      expect(setImageSpy).toHaveBeenCalledWith({ src: "../assets/fresh.png" });
+      expect(runSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      registerTabEditor("tab-drop-1", null, "primary");
+    }
   });
 });

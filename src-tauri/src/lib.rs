@@ -685,19 +685,36 @@ pub mod commands {
     }
 
     /// Stream an image or video file from an OS filesystem path into Vault-root `assets/`
-    /// and return its Markdown-relative link.
+    /// and return its Markdown-relative link, optionally verifying `expected_vault_hash`
+    /// while holding the `ActiveVault` lock.
     #[tauri::command]
     pub async fn import_vault_asset_from_path(
         note_rel_path: String,
         source_abs_path: String,
+        expected_vault_hash: Option<String>,
         state: State<'_, AppState>,
     ) -> Result<SavedAsset, VaultError> {
-        let fs = active_fs(&state)?;
-        tokio::task::spawn_blocking(move || {
-            fs.import_asset_from_path(&note_rel_path, Path::new(&source_abs_path))
-        })
+        import_vault_asset_from_path_with_state(
+            &state,
+            &note_rel_path,
+            &source_abs_path,
+            expected_vault_hash.as_deref(),
+        )
         .await
-        .map_err(|err| VaultError::Io(std::io::Error::other(err.to_string())))?
+    }
+
+    pub async fn import_vault_asset_from_path_with_state(
+        state: &AppState,
+        note_rel_path: &str,
+        source_abs_path: &str,
+        expected_vault_hash: Option<&str>,
+    ) -> Result<SavedAsset, VaultError> {
+        let fs = active_fs_matching_hash(state, expected_vault_hash)?;
+        let note_rel = note_rel_path.to_string();
+        let src_path = PathBuf::from(source_abs_path);
+        tokio::task::spawn_blocking(move || fs.import_asset_from_path(&note_rel, &src_path))
+            .await
+            .map_err(|err| VaultError::Io(std::io::Error::other(err.to_string())))?
     }
 
     /// Export a Vault note and its sandbox-validated media assets into a self-contained `.zip` bundle.
@@ -2749,5 +2766,109 @@ mod tests {
         assert_eq!(md_assoc["name"], "Markdown Document");
         assert_eq!(md_assoc["description"], "Markdown text document");
         assert_eq!(md_assoc["role"], "Editor");
+    }
+
+    #[test]
+    fn test_import_vault_asset_from_path_enforces_expected_vault_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_a_dir = tmp.path().join("vault_a");
+        let vault_b_dir = tmp.path().join("vault_b");
+        let outside_dir = tmp.path().join("outside");
+        let app_dir = tmp.path().join("appdata");
+        std::fs::create_dir_all(&vault_a_dir).unwrap();
+        std::fs::create_dir_all(&vault_b_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let img_bytes = b"\x89PNG\r\n\x1a\nfakepngpayload";
+        let src_img = outside_dir.join("dropped.png");
+        std::fs::write(&src_img, img_bytes).unwrap();
+        let src_img_str = src_img.to_string_lossy().to_string();
+
+        let state = AppState::new(AppPaths::new(app_dir));
+        let fs_a = VaultFs::open(vault_a_dir).unwrap();
+        let fs_b = VaultFs::open(vault_b_dir).unwrap();
+        let vault_a_root = fs_a.root().to_path_buf();
+        let hash_b = AppPaths::vault_hash(fs_b.root());
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::generate_context!())
+            .expect("mock tauri app should build");
+        let info_a = commands::activate_vault(&state, app.handle(), fs_a).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Mismatched expected_vault_hash must fail with VaultMismatch and copy nothing into assets/.
+        let mismatch_err = rt
+            .block_on(commands::import_vault_asset_from_path_with_state(
+                &state,
+                "Guides/Doc.md",
+                &src_img_str,
+                Some(&hash_b),
+            ))
+            .expect_err("mismatched vault hash must be rejected");
+        assert!(matches!(mismatch_err, VaultError::VaultMismatch(_)));
+        assert!(
+            mismatch_err.to_string().contains("VaultMismatch"),
+            "unexpected error string: {mismatch_err}"
+        );
+        assert!(
+            !vault_a_root.join("assets").exists(),
+            "assets/ directory must not be created or populated on VaultMismatch"
+        );
+
+        // 2. Matching expected_vault_hash succeeds and copies the asset into vault_a/assets/.
+        let saved = rt
+            .block_on(commands::import_vault_asset_from_path_with_state(
+                &state,
+                "Guides/Doc.md",
+                &src_img_str,
+                Some(&info_a.vault_hash),
+            ))
+            .expect("matching vault hash must succeed");
+        assert!(saved.asset_rel_path.starts_with("assets/"));
+        assert_eq!(
+            saved.markdown_rel_path,
+            format!("../{}", saved.asset_rel_path)
+        );
+        assert_eq!(
+            std::fs::read(vault_a_root.join(&saved.asset_rel_path)).unwrap(),
+            img_bytes
+        );
+
+        // 3. Omitted expected_vault_hash (None) remains backward compatible.
+        let saved_compat = rt
+            .block_on(commands::import_vault_asset_from_path_with_state(
+                &state,
+                "Guides/Doc.md",
+                &src_img_str,
+                None,
+            ))
+            .expect("omitted expected_vault_hash must stay backward compatible");
+        assert_eq!(saved_compat.asset_rel_path, saved.asset_rel_path);
+
+        // 4. After close_vault, passing an expected_vault_hash fails with VaultMismatch
+        //    and omitting it fails with NoActiveVault.
+        commands::close_vault_with_state(&state);
+        assert!(matches!(
+            rt.block_on(commands::import_vault_asset_from_path_with_state(
+                &state,
+                "Guides/Doc.md",
+                &src_img_str,
+                Some(&info_a.vault_hash),
+            )),
+            Err(VaultError::VaultMismatch(_))
+        ));
+        assert!(matches!(
+            rt.block_on(commands::import_vault_asset_from_path_with_state(
+                &state,
+                "Guides/Doc.md",
+                &src_img_str,
+                None,
+            )),
+            Err(VaultError::NoActiveVault)
+        ));
     }
 }

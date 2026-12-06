@@ -385,8 +385,9 @@ impl VaultFs {
     }
 
     /// Create a new note atomically under `target_dir_rel` using create-only publication
-    /// (`hard_link` from an fsynced sibling temp file, falling back to `create_new` on
-    /// filesystems without hard-link support) so an existing Vault note is never overwritten.
+    /// (`publish_staged_file_no_replace`: `hard_link` from an fsynced sibling temp file,
+    /// falling back on Windows to `MoveFileExW(..., 0)` without `MOVEFILE_REPLACE_EXISTING`)
+    /// so an existing Vault note is never overwritten and partial content is never exposed.
     /// On `AlreadyExists`, automatically advances to `<stem>-2.md`, `<stem>-3.md`, ...
     /// up to a safe cap and returns `(published_rel_path, write_receipt)`.
     pub fn create_note_atomic_unique(
@@ -408,10 +409,31 @@ impl VaultFs {
         target_dir_rel: &str,
         base_stem: &str,
         content: &str,
-        mut before_link: F,
+        before_link: F,
     ) -> Result<(String, WriteReceipt), VaultError>
     where
         F: FnMut(&str, &str),
+    {
+        self.create_note_atomic_unique_with_publisher(
+            target_dir_rel,
+            base_stem,
+            content,
+            before_link,
+            publish_staged_file_no_replace,
+        )
+    }
+
+    fn create_note_atomic_unique_with_publisher<F, P>(
+        &self,
+        target_dir_rel: &str,
+        base_stem: &str,
+        content: &str,
+        mut before_link: F,
+        mut publish_op: P,
+    ) -> Result<(String, WriteReceipt), VaultError>
+    where
+        F: FnMut(&str, &str),
+        P: FnMut(&Path, &Path) -> std::io::Result<()>,
     {
         let (dir_abs, dir_norm) = self.validate_note_target_dir(target_dir_rel)?;
         std::fs::create_dir_all(&dir_abs)?;
@@ -422,7 +444,7 @@ impl VaultFs {
 
         let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir_abs.join(format!(".mynotion-tmp-{}-{seq}.tmp", std::process::id()));
-        let _tmp_guard = TempFileGuard(tmp_path.clone());
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
         {
             let mut tmp_file = std::fs::OpenOptions::new()
@@ -453,8 +475,9 @@ impl VaultFs {
 
             before_link(&candidate_rel, &hash);
 
-            match std::fs::hard_link(&tmp_path, &candidate_abs) {
+            match publish_op(&tmp_path, &candidate_abs) {
                 Ok(()) => {
+                    tmp_guard.disarm();
                     let meta = std::fs::metadata(&candidate_abs)?;
                     let receipt = WriteReceipt {
                         rel_path: candidate_rel.clone(),
@@ -464,40 +487,13 @@ impl VaultFs {
                     return Ok((candidate_rel, receipt));
                 }
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                Err(err)
-                    if err.kind() == ErrorKind::Unsupported
-                        || (cfg!(windows)
-                            && matches!(err.raw_os_error(), Some(1) | Some(50))) =>
-                {
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&candidate_abs)
-                    {
-                        Ok(mut file) => {
-                            if let Err(io_err) = file
-                                .write_all(bytes)
-                                .and_then(|_| file.flush())
-                                .and_then(|_| file.sync_all())
-                            {
-                                drop(file);
-                                let _ = std::fs::remove_file(&candidate_abs);
-                                return Err(VaultError::Io(io_err));
-                            }
-                            drop(file);
-                            let meta = std::fs::metadata(&candidate_abs)?;
-                            let receipt = WriteReceipt {
-                                rel_path: candidate_rel.clone(),
-                                hash,
-                                mtime_ms: metadata_mtime_ms(&meta),
-                            };
-                            return Ok((candidate_rel, receipt));
-                        }
-                        Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
-                            continue;
-                        }
-                        Err(create_err) => return Err(VaultError::Io(create_err)),
-                    }
+                Err(err) if is_atomic_publish_unsupported(&err) => {
+                    return Err(VaultError::Io(std::io::Error::new(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "atomic no-replace note publication is not supported on this filesystem for '{candidate_rel}': {err}"
+                        ),
+                    )));
                 }
                 Err(err) => return Err(VaultError::Io(err)),
             }
@@ -1124,11 +1120,113 @@ fn stream_sha256_and_len(reader: &mut impl Read) -> Result<(String, u64), VaultE
     Ok((out, total_len))
 }
 
-struct TempFileGuard(PathBuf);
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn is_atomic_publish_unsupported(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::Unsupported
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(1) | Some(50)))
+}
+
+#[cfg(windows)]
+fn move_staged_file_no_replace_platform(tmp_path: &Path, dest_abs: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn encode_wide_nul(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "path contains interior NUL character",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let src_wide = encode_wide_nul(tmp_path)?;
+    let dst_wide = encode_wide_nul(dest_abs)?;
+    // SAFETY: `src_wide` and `dst_wide` are valid NUL-terminated UTF-16 buffers that stay
+    // live across the syscall. Passing flags `0` omits `MOVEFILE_REPLACE_EXISTING` and
+    // `MOVEFILE_COPY_ALLOWED`, so Windows atomically renames `tmp_path` to `dest_abs` on the
+    // same volume ONLY when `dest_abs` does not already exist.
+    let moved = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+    if moved != 0 {
+        return Ok(());
+    }
+
+    let err = std::io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(code) if code == ERROR_ALREADY_EXISTS as i32 || code == ERROR_FILE_EXISTS as i32
+    ) {
+        return Err(std::io::Error::new(ErrorKind::AlreadyExists, err));
+    }
+    Err(err)
+}
+
+#[cfg(not(windows))]
+fn move_staged_file_no_replace_platform(_tmp_path: &Path, _dest_abs: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        ErrorKind::Unsupported,
+        "atomic no-replace file publication is not supported when hard_link is unavailable",
+    ))
+}
+
+/// Atomically publish a fully staged sibling temp file into `dest_abs` without overwriting
+/// any existing file at `dest_abs`.
+///
+/// Tries `std::fs::hard_link` first (removing `tmp_path` on success). When hard links are
+/// unsupported (e.g. FAT32/exFAT), falls back on Windows to `MoveFileExW(..., 0)` without
+/// `MOVEFILE_REPLACE_EXISTING`. Never opens `dest_abs` directly for writing.
+fn publish_staged_file_no_replace(tmp_path: &Path, dest_abs: &Path) -> std::io::Result<()> {
+    publish_staged_file_no_replace_with(
+        tmp_path,
+        dest_abs,
+        |src, dst| std::fs::hard_link(src, dst),
+        move_staged_file_no_replace_platform,
+    )
+}
+
+fn publish_staged_file_no_replace_with<H, M>(
+    tmp_path: &Path,
+    dest_abs: &Path,
+    mut hard_link_op: H,
+    mut fallback_move_op: M,
+) -> std::io::Result<()>
+where
+    H: FnMut(&Path, &Path) -> std::io::Result<()>,
+    M: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    match hard_link_op(tmp_path, dest_abs) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(err) if is_atomic_publish_unsupported(&err) => fallback_move_op(tmp_path, dest_abs),
+        Err(err) => Err(err),
     }
 }
 
@@ -1756,5 +1854,144 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".mynotion-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files found: {leftovers:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_publish_staged_file_no_replace_windows_movefileex_fallback_and_collision() {
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+
+        let simulate_hard_link_unsupported = |tmp_path: &Path, dest_abs: &Path| {
+            publish_staged_file_no_replace_with(
+                tmp_path,
+                dest_abs,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        ErrorKind::Unsupported,
+                        "simulated FAT32/exFAT hard_link unsupported",
+                    ))
+                },
+                move_staged_file_no_replace_platform,
+            )
+        };
+
+        // 1. Fresh file publishes complete content atomically via MoveFileExW(..., 0).
+        let fresh_body = "# Fresh FAT32 Note\n\nComplete payload.\n";
+        let (p1, r1) = vault
+            .create_note_atomic_unique_with_publisher(
+                "Imported",
+                "Fresh",
+                fresh_body,
+                |_, _| {},
+                simulate_hard_link_unsupported,
+            )
+            .unwrap();
+        assert_eq!(p1, "Imported/Fresh.md");
+        assert_eq!(r1.rel_path, "Imported/Fresh.md");
+        assert_eq!(r1.hash, sha256_hex(fresh_body.as_bytes()));
+        assert_eq!(vault.read_note("Imported/Fresh.md").unwrap().content, fresh_body);
+
+        // 2. Raced collision on Meeting.md: MoveFileExW(..., 0) fails with ERROR_ALREADY_EXISTS
+        // mapped to ErrorKind::AlreadyExists without overwriting Meeting.md, then advances to
+        // Meeting-2.md and publishes complete content atomically.
+        let raced_abs = vault.root().join("Imported").join("Meeting.md");
+        let mut raced = false;
+        let new_body = "# New Note After MoveFileExW Collision\n";
+        let (p2, r2) = vault
+            .create_note_atomic_unique_with_publisher(
+                "Imported",
+                "Meeting",
+                new_body,
+                |cand_rel, _| {
+                    if !raced && cand_rel == "Imported/Meeting.md" {
+                        raced = true;
+                        std::fs::write(&raced_abs, "# Existing Untouched Note\n").unwrap();
+                    }
+                },
+                simulate_hard_link_unsupported,
+            )
+            .unwrap();
+        assert!(raced);
+        assert_eq!(p2, "Imported/Meeting-2.md");
+        assert_eq!(r2.rel_path, "Imported/Meeting-2.md");
+        assert_eq!(r2.hash, sha256_hex(new_body.as_bytes()));
+        assert_eq!(
+            vault.read_note("Imported/Meeting.md").unwrap().content,
+            "# Existing Untouched Note\n"
+        );
+        assert_eq!(
+            vault.read_note("Imported/Meeting-2.md").unwrap().content,
+            new_body
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(vault.root().join("Imported"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".mynotion-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files found: {leftovers:?}");
+    }
+
+    #[test]
+    fn test_create_note_atomic_unique_returns_error_without_creating_dest_when_atomic_publish_unsupported()
+    {
+        let tmp = tempdir().unwrap();
+        let vault = VaultFs::open(tmp.path().to_path_buf()).unwrap();
+
+        let err = vault
+            .create_note_atomic_unique_with_publisher(
+                "Imported",
+                "NeverPartial",
+                "# Must Never Be Exposed Partially\n",
+                |_, _| {},
+                |tmp_path, dest_abs| {
+                    publish_staged_file_no_replace_with(
+                        tmp_path,
+                        dest_abs,
+                        |_, _| {
+                            Err(std::io::Error::new(
+                                ErrorKind::Unsupported,
+                                "simulated hard_link unsupported",
+                            ))
+                        },
+                        |_, _| {
+                            Err(std::io::Error::new(
+                                ErrorKind::Unsupported,
+                                "simulated no atomic no-replace primitive",
+                            ))
+                        },
+                    )
+                },
+            )
+            .expect_err("must fail when no atomic no-replace publish primitive is supported");
+
+        match err {
+            VaultError::Io(io_err) => {
+                assert_eq!(io_err.kind(), ErrorKind::Unsupported);
+                assert!(
+                    io_err.to_string().contains("atomic no-replace"),
+                    "unexpected error message: {io_err}"
+                );
+            }
+            other => panic!("expected VaultError::Io(Unsupported), got {other:?}"),
+        }
+
+        let dest_abs = vault.root().join("Imported").join("NeverPartial.md");
+        assert!(
+            std::fs::symlink_metadata(&dest_abs).is_err(),
+            "dest_abs must never be created when atomic publish is unsupported"
+        );
+
+        // Both dest_abs and the sibling .mynotion-tmp-* staging file must be absent.
+        let entries: Vec<String> = std::fs::read_dir(vault.root().join("Imported"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "expected no partial note or leftover temp files, found: {entries:?}"
+        );
     }
 }

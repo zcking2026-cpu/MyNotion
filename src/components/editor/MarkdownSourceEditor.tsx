@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 
 export interface MarkdownSourceEditorProps {
   value: string;
@@ -111,7 +111,119 @@ function findFirstLineEnding(text: string): string | null {
   return null;
 }
 
-function preserveLineEndings(next: string, prevRaw: string): string {
+export interface LineEndingEditHint {
+  preStart?: number;
+  preEnd?: number;
+  inputType?: string | null;
+  postSelectionStart?: number | null;
+}
+
+interface PreEditState {
+  start: number | null;
+  end: number | null;
+  inputType: string | null;
+}
+
+function isForwardDeleteInputType(
+  inputType: string | null | undefined,
+): boolean {
+  if (!inputType) {
+    return false;
+  }
+  return (
+    inputType.startsWith("deleteContentForward") ||
+    inputType.startsWith("deleteWordForward") ||
+    inputType.startsWith("deleteSoftLineForward") ||
+    inputType.startsWith("deleteHardLineForward")
+  );
+}
+
+function isBackwardDeleteInputType(
+  inputType: string | null | undefined,
+): boolean {
+  if (!inputType) {
+    return false;
+  }
+  return (
+    inputType.startsWith("deleteContentBackward") ||
+    inputType.startsWith("deleteWordBackward") ||
+    inputType.startsWith("deleteSoftLineBackward") ||
+    inputType.startsWith("deleteHardLineBackward")
+  );
+}
+
+function isHistoryInputType(inputType: string | null | undefined): boolean {
+  return inputType === "historyUndo" || inputType === "historyRedo";
+}
+
+function isValidOffset(
+  value: number | null | undefined,
+  max: number,
+): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= max
+  );
+}
+
+function readNativeInputType(event: Event): string | null {
+  const rawType = (event as Partial<InputEvent>).inputType;
+  return typeof rawType === "string" && rawType.length > 0 ? rawType : null;
+}
+
+function deriveKeyDownInputType(
+  e: React.KeyboardEvent<HTMLTextAreaElement>,
+): string | null {
+  if (e.key === "Delete") {
+    if (e.metaKey) {
+      return "deleteHardLineForward";
+    }
+    if (e.ctrlKey || e.altKey) {
+      return "deleteWordForward";
+    }
+    return "deleteContentForward";
+  }
+  if (e.key === "Backspace") {
+    if (e.metaKey) {
+      return "deleteHardLineBackward";
+    }
+    if (e.ctrlKey || e.altKey) {
+      return "deleteWordBackward";
+    }
+    return "deleteContentBackward";
+  }
+  if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    return "insertLineBreak";
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    const lowerKey = e.key.toLowerCase();
+    if (lowerKey === "z") {
+      return e.shiftKey ? "historyRedo" : "historyUndo";
+    }
+    if (lowerKey === "y" && !e.shiftKey) {
+      return "historyRedo";
+    }
+    if (lowerKey === "x" && !e.shiftKey) {
+      return "deleteByCut";
+    }
+    if (lowerKey === "v") {
+      return "insertFromPaste";
+    }
+    return null;
+  }
+  if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    return "insertText";
+  }
+  return null;
+}
+
+export function preserveLineEndings(
+  next: string,
+  prevRaw: string,
+  hint?: LineEndingEditHint,
+): string {
   const nextNorm = normalizeLineEndings(next);
   if (!prevRaw.includes("\r")) {
     return nextNorm;
@@ -121,29 +233,119 @@ function preserveLineEndings(next: string, prevRaw: string): string {
     return prevRaw;
   }
 
-  let prefixLen = 0;
-  const minLen = Math.min(prevNorm.length, nextNorm.length);
+  const prevLen = prevNorm.length;
+  const nextLen = nextNorm.length;
+  const minLen = Math.min(prevLen, nextLen);
+
+  let maxPrefix = 0;
   while (
-    prefixLen < minLen &&
-    prevNorm.charCodeAt(prefixLen) === nextNorm.charCodeAt(prefixLen)
+    maxPrefix < minLen &&
+    prevNorm.charCodeAt(maxPrefix) === nextNorm.charCodeAt(maxPrefix)
   ) {
-    prefixLen += 1;
+    maxPrefix += 1;
   }
 
-  let suffixLen = 0;
-  const maxSuffix = minLen - prefixLen;
+  let maxSuffix = 0;
   while (
-    suffixLen < maxSuffix &&
-    prevNorm.charCodeAt(prevNorm.length - 1 - suffixLen) ===
-      nextNorm.charCodeAt(nextNorm.length - 1 - suffixLen)
+    maxSuffix < minLen &&
+    prevNorm.charCodeAt(prevLen - 1 - maxSuffix) ===
+      nextNorm.charCodeAt(nextLen - 1 - maxSuffix)
   ) {
-    suffixLen += 1;
+    maxSuffix += 1;
+  }
+
+  let prefixLen = maxPrefix;
+  let suffixLen = Math.min(maxSuffix, minLen - maxPrefix);
+
+  if (maxPrefix + maxSuffix > minLen && hint) {
+    const minPrefix = minLen - maxSuffix;
+    const preStart = isValidOffset(hint.preStart, prevLen)
+      ? hint.preStart
+      : null;
+    const preEnd = isValidOffset(hint.preEnd, prevLen) ? hint.preEnd : null;
+    const postStart = isValidOffset(hint.postSelectionStart, nextLen)
+      ? hint.postSelectionStart
+      : null;
+    const inputType = hint.inputType ?? null;
+    const usePreHint = !isHistoryInputType(inputType);
+
+    let resolved = false;
+
+    if (
+      usePreHint &&
+      preStart !== null &&
+      preEnd !== null &&
+      preEnd > preStart
+    ) {
+      const candPrefix = preStart;
+      const candSuffix = prevLen - preEnd;
+      if (
+        candPrefix <= maxPrefix &&
+        candSuffix <= maxSuffix &&
+        candPrefix + candSuffix <= minLen
+      ) {
+        prefixLen = candPrefix;
+        suffixLen = candSuffix;
+        resolved = true;
+      }
+    }
+
+    if (!resolved && nextLen < prevLen) {
+      const deletedLen = prevLen - nextLen;
+      let candPrefix: number | null = null;
+      if (usePreHint && preStart !== null) {
+        if (isForwardDeleteInputType(inputType)) {
+          candPrefix = preStart;
+        } else if (isBackwardDeleteInputType(inputType)) {
+          candPrefix = preStart - deletedLen;
+        }
+      }
+      if (
+        candPrefix === null ||
+        candPrefix < minPrefix ||
+        candPrefix > maxPrefix
+      ) {
+        candPrefix =
+          postStart !== null &&
+          postStart >= minPrefix &&
+          postStart <= maxPrefix
+            ? postStart
+            : null;
+      }
+      if (candPrefix !== null) {
+        prefixLen = candPrefix;
+        suffixLen = minLen - candPrefix;
+        resolved = true;
+      }
+    }
+
+    if (!resolved && nextLen > prevLen) {
+      const insertedLen = nextLen - prevLen;
+      let candPrefix: number | null = null;
+      if (
+        usePreHint &&
+        preStart !== null &&
+        preStart >= minPrefix &&
+        preStart <= maxPrefix
+      ) {
+        candPrefix = preStart;
+      } else if (postStart !== null) {
+        const postCandidate = postStart - insertedLen;
+        if (postCandidate >= minPrefix && postCandidate <= maxPrefix) {
+          candPrefix = postCandidate;
+        }
+      }
+      if (candPrefix !== null) {
+        prefixLen = candPrefix;
+        suffixLen = minLen - candPrefix;
+      }
+    }
   }
 
   const normToRaw = buildNormToRawOffsets(prevRaw);
   const rawPrefix = prevRaw.slice(0, normToRaw[prefixLen]);
-  const rawSuffix = prevRaw.slice(normToRaw[prevNorm.length - suffixLen]);
-  const insertedNorm = nextNorm.slice(prefixLen, nextNorm.length - suffixLen);
+  const rawSuffix = prevRaw.slice(normToRaw[prevLen - suffixLen]);
+  const insertedNorm = nextNorm.slice(prefixLen, nextLen - suffixLen);
 
   if (!insertedNorm.includes("\n")) {
     return `${rawPrefix}${insertedNorm}${rawSuffix}`;
@@ -173,6 +375,11 @@ export function MarkdownSourceEditor({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const preEditRef = useRef<PreEditState>({
+    start: null,
+    end: null,
+    inputType: null,
+  });
 
   const normalizedValue = useMemo(() => normalizeLineEndings(value), [value]);
 
@@ -188,10 +395,39 @@ export function MarkdownSourceEditor({
     [lineCount],
   );
 
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) {
+      return;
+    }
+    const handleNativeBeforeInput = (event: Event) => {
+      if (readOnly) {
+        return;
+      }
+      const inputType = readNativeInputType(event);
+      const start =
+        typeof el.selectionStart === "number" ? el.selectionStart : null;
+      const end = typeof el.selectionEnd === "number" ? el.selectionEnd : null;
+      const prev = preEditRef.current;
+      preEditRef.current = {
+        start,
+        end,
+        inputType:
+          inputType ??
+          (prev.start === start && prev.end === end ? prev.inputType : null),
+      };
+    };
+    el.addEventListener("beforeinput", handleNativeBeforeInput);
+    return () => {
+      el.removeEventListener("beforeinput", handleNativeBeforeInput);
+    };
+  }, [readOnly]);
+
   useLayoutEffect(() => {
     const pending = pendingSelectionRef.current;
     const el = textareaRef.current;
     if (!pending || !el) {
+      preEditRef.current.inputType = null;
       return;
     }
     pendingSelectionRef.current = null;
@@ -202,12 +438,33 @@ export function MarkdownSourceEditor({
     }
   }, [value]);
 
+  const syncSelection = (el: HTMLTextAreaElement) => {
+    const start =
+      typeof el.selectionStart === "number" ? el.selectionStart : null;
+    const end = typeof el.selectionEnd === "number" ? el.selectionEnd : null;
+    const prev = preEditRef.current;
+    if (prev.start !== start || prev.end !== end) {
+      preEditRef.current = { start, end, inputType: null };
+    }
+  };
+
+  const capturePreEdit = (
+    el: HTMLTextAreaElement,
+    inputType: string | null,
+  ) => {
+    const start =
+      typeof el.selectionStart === "number" ? el.selectionStart : null;
+    const end = typeof el.selectionEnd === "number" ? el.selectionEnd : null;
+    preEditRef.current = { start, end, inputType };
+  };
+
   const emitRawChangeWithSelection = (
     nextRaw: string,
     nextStart: number,
     nextEnd: number,
   ) => {
     pendingSelectionRef.current = { start: nextStart, end: nextEnd };
+    preEditRef.current = { start: nextStart, end: nextEnd, inputType: null };
     onChange(nextRaw);
   };
 
@@ -224,7 +481,11 @@ export function MarkdownSourceEditor({
     const el = e.currentTarget;
     const elNorm = normalizeLineEndings(el.value);
     const baseRaw =
-      elNorm === normalizedValue ? value : preserveLineEndings(el.value, value);
+      elNorm === normalizedValue
+        ? value
+        : preserveLineEndings(el.value, value, {
+            postSelectionStart: el.selectionStart,
+          });
     const baseNorm = normalizeLineEndings(baseRaw);
     const start = Math.min(Math.max(0, el.selectionStart ?? 0), baseNorm.length);
     const end = Math.min(Math.max(start, el.selectionEnd ?? 0), baseNorm.length);
@@ -339,8 +600,74 @@ export function MarkdownSourceEditor({
         } else {
           emitRawChangeWithSelection(nextRaw, start + 1, start + 1);
         }
+        return;
       }
     }
+
+    preEditRef.current = {
+      start,
+      end,
+      inputType: deriveKeyDownInputType(e),
+    };
+  };
+
+  const handleBeforeInput = (e: React.SyntheticEvent<HTMLTextAreaElement>) => {
+    if (readOnly) {
+      return;
+    }
+    const el = e.currentTarget;
+    const inputType = readNativeInputType(e.nativeEvent);
+    const start =
+      typeof el.selectionStart === "number" ? el.selectionStart : null;
+    const end = typeof el.selectionEnd === "number" ? el.selectionEnd : null;
+    const prev = preEditRef.current;
+    preEditRef.current = {
+      start,
+      end,
+      inputType:
+        inputType ??
+        (prev.start === start && prev.end === end ? prev.inputType : null),
+    };
+  };
+
+  const handleCut = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (readOnly) {
+      return;
+    }
+    capturePreEdit(e.currentTarget, "deleteByCut");
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (readOnly) {
+      return;
+    }
+    capturePreEdit(e.currentTarget, "insertFromPaste");
+  };
+
+  const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const el = e.target;
+    const postSelectionStart =
+      typeof el.selectionStart === "number" ? el.selectionStart : null;
+    const postSelectionEnd =
+      typeof el.selectionEnd === "number"
+        ? el.selectionEnd
+        : postSelectionStart;
+    const pre = preEditRef.current;
+
+    const nextRaw = preserveLineEndings(el.value, value, {
+      preStart: pre.start ?? undefined,
+      preEnd: pre.end ?? undefined,
+      inputType: pre.inputType,
+      postSelectionStart,
+    });
+
+    preEditRef.current = {
+      start: postSelectionStart,
+      end: postSelectionEnd,
+      inputType: null,
+    };
+
+    onChange(nextRaw);
   };
 
   const handleScroll = (e: React.UIEvent<HTMLTextAreaElement>) => {
@@ -378,8 +705,15 @@ export function MarkdownSourceEditor({
         readOnly={readOnly}
         placeholder={placeholder}
         value={normalizedValue}
-        onChange={(e) => onChange(preserveLineEndings(e.target.value, value))}
+        onBeforeInput={handleBeforeInput}
+        onChange={handleChange}
         onKeyDown={handleKeyDown}
+        onCut={handleCut}
+        onPaste={handlePaste}
+        onSelect={(e) => syncSelection(e.currentTarget)}
+        onFocus={(e) => syncSelection(e.currentTarget)}
+        onMouseUp={(e) => syncSelection(e.currentTarget)}
+        onKeyUp={(e) => syncSelection(e.currentTarget)}
         onScroll={handleScroll}
         className="min-w-0 flex-1 resize-none overflow-auto whitespace-pre bg-[var(--mn-bg)] px-4 py-4 font-mono text-[13px] leading-[22px] text-[var(--mn-text)] placeholder:text-[var(--mn-muted)]/50 focus:outline-none"
       />
