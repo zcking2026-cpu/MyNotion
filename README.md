@@ -15,7 +15,7 @@ A local-first desktop Markdown workspace and standalone `.md` editor built with 
   - Packaged `bundle.fileAssociations` for `.md` and `.markdown`.
   - Per-user HKCU registration/unregistration in **Settings → General → Markdown File Association** (no administrator privileges required), plus a shortcut to Windows **Default Apps** to set MyNotion as your default `.md` editor.
   - Single-instance forwarding (`tauri-plugin-single-instance`) focuses the existing window and opens newly double-clicked or right-clicked files cleanly.
-- **Conflict-Safe Atomic I/O & Draft Protection**:
+- **Atomic Saves with Conflict Detection & Draft Protection**:
   - Hash-verified atomic saves with conflict recovery (**Reload**, **Keep Mine**, **Restore**), disk file watching, and window-close / external-tab close guards to prevent silent draft loss.
   - Plain external Markdown files without YAML frontmatter (such as Git `README.md`) automatically hide page header and property chrome so no unwanted frontmatter is injected.
   - One-click **Import to Vault** copies a standalone file and its validated sibling relative images into the active Vault using collision-safe atomic publication.
@@ -32,8 +32,8 @@ A local-first desktop Markdown workspace and standalone `.md` editor built with 
 - Query notes by folder and YAML frontmatter properties into **Table** and **Kanban** views with filtering, sorting, grouping, inline property editing, drag-and-drop lane transitions, and embedded ```` ```database ```` blocks inside notes.
 
 ### 4. Built-In AI Workspace, In-Note AI & MCP Integration
-- **Full-Canvas AI Workspace** (`Ctrl+Shift+I`, customizable): Multi-provider LLM support (OpenAI-compatible, Anthropic, Ollama) with OS keyring secret isolation, `@` note/MCP resource context, `/` prompt picker, citations, and approval-gated Vault tools with snapshot revert.
-- **In-Note AI** (`Ctrl+J`, customizable): Discuss mode with clickable section anchors and inline red/green diff review with per-hunk accept/reject (works on both Vault notes and standalone external files).
+- **Full-Canvas AI Workspace** (`Ctrl+Shift+I`, customizable; requires an open Vault): Multi-provider LLM support (OpenAI-compatible, Anthropic, Ollama) with OS keyring secret isolation, `@` note/MCP resource context, `/` prompt picker, citations, and approval-gated Vault tools with snapshot revert.
+- **In-Note AI** (`Ctrl+J`, customizable; available in **Visual** mode): Discuss mode with clickable section anchors and inline red/green diff review with per-hunk accept/reject (works on both Vault notes and standalone external files).
 - **MCP Client**: Supports `stdio` and HTTP/OAuth 2.1 MCP servers (Tools, Resources, and Prompts) with per-Vault approval policies.
 
 ---
@@ -52,7 +52,7 @@ A local-first desktop Markdown workspace and standalone `.md` editor built with 
   - `src/stores/`: Zustand state stores (`vaultStore`, `editorStore`, `aiStore`, `inNoteAiStore`, `mcpStore`).
 - **Security Invariants**:
   - Vault operations enforce strict canonical path containment inside the active Vault root.
-  - Standalone external files use opaque Rust-minted UUID grants (`external_id`), handle-bound parent directory verification, 10 MiB UTF-8 bounds, and single-file asset-protocol scoping — never broadening Vault sandboxes or allowing arbitrary path reads from the renderer.
+  - Standalone external files use opaque Rust-minted UUID grants (`external_id`), handle-bound parent directory verification, 10 MiB UTF-8 bounds, and single-file asset-protocol scoping — never broadening Vault sandboxes or allowing arbitrary path reads from the renderer. Closing a standalone tab revokes its document grant and evicts its frontend media cache, while previously authorized individual asset-protocol media permissions persist until process exit.
 
 ---
 
@@ -67,23 +67,24 @@ A local-first desktop Markdown workspace and standalone `.md` editor built with 
 | `Ctrl+\` | Toggle workspace dual-tab split pane |
 | `Ctrl+,` | Open Settings |
 | `Alt+Left` / `Alt+Right` | Navigate Back / Forward across notes and external files |
-| `Ctrl+J` | Open In-Note AI (default, customizable in Settings) |
-| `Ctrl+Shift+I` | Open AI Workspace (default, customizable in Settings) |
+| `Ctrl+J` | Open In-Note AI in **Visual** mode (default, customizable in Settings; Vault notes and standalone files) |
+| `Ctrl+Shift+I` | Open AI Workspace (default, customizable in Settings; requires an open Vault) |
 
 ---
 
 ## Windows `.md` Association Setup
 
-1. Launch `mynotion.exe` and open **Settings → General → Markdown File Association**.
-2. Click **Register `.md` / `.markdown` Association** so MyNotion appears in Windows Explorer's **Open with** menu for `.md` and `.markdown` files.
-3. To set MyNotion as your default double-click editor, click **Open Windows Default Apps**, search for `.md`, and select **MyNotion**.
+1. Launch `mynotion.exe`. On a first/clean launch, choose **Open `.md` File** on the Welcome Screen (or open/create a Vault) to enter the workspace.
+2. Press `Ctrl+,` (or click **Settings** in the Sidebar) and open **General → Markdown File Association (Windows)**.
+3. Click **Register for `.md` & `.markdown`** (or **Update registration** if you moved the portable `mynotion.exe` to a new folder) so MyNotion appears in Windows Explorer's **Open with** menu for `.md` and `.markdown` files.
+4. To set MyNotion as your default double-click editor, click **Open Default Apps**, search for `.md`, and select **MyNotion**.
 
 ---
 
 ## Development & Build
 
 ### Prerequisites
-- **Node.js** 20+ and **pnpm**
+- **Node.js** `24.15.0+` (24.x LTS recommended; locked frontend/Vitest/`jsdom` dependencies require `^22.22.2 || ^24.15.0 || >=26.0.0`) and **pnpm**
 - **Rust** (stable toolchain, 2021 edition)
 - **Tauri v2** platform prerequisites (on Windows: Microsoft Edge WebView2 + Visual Studio C++ Build Tools)
 
